@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 {
     "name": "Monta-Odoo Integration",
-    "version": "1.2.08",
-    "summary": "Integrate Odoo with Monta WMS — orders, EDD, and inbound forecasts.",
+    "version": "1.3.00",
+    "summary": "Integrate Odoo with Monta WMS — orders, EDD, BUN/portal imports, inbound receipts, and stock drift checks.",
     "description": """
 Monta-Odoo Integration
 ======================
