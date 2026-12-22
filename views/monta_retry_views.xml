@@ -144,3 +144,4 @@ action = model.action_open_shipped_open_24h_pickings()
               sequence="42"
               groups="base.group_user"/>
 </odoo>
+

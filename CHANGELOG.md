@@ -23,3 +23,4 @@
 - **Deferred Delivery Validation on Push (Change 2):**
   - Outgoing deliveries pushed to Monta (including `PNLMD/OUT` subscription renewals from Location `224`) remain open at push time (`validate_only_on_monta_shipped = True`) and validate with Monta's actual shipped quantities and shipped date once Monta confirms `Shipped`.
   - Enforced `subscription_state == '3_progress'`, valid Mollie mandate check, and cancelled-picking duplicate protection across both `account.move._post()` and `_cron_monta_subscription_delivery_sync()`.
+

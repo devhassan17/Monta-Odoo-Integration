@@ -246,3 +246,4 @@ class MontaConfirmationRetry(models.Model):
         if due:
             _logger.info("[Monta Retry] Processed %d due confirmation retries (%d resolved).", len(due), resolved)
         return len(due)
+

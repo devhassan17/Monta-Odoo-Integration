@@ -7,3 +7,4 @@
         <field name="comment">Allows manually editing quantities or validating Monta/IN incoming receipts outside automated Monta /inbounds sync.</field>
     </record>
 </odoo>
+

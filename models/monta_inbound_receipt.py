@@ -695,3 +695,4 @@ class StockMoveMontaInboundGuard(models.Model):
                         category="manual_receipt_override",
                     )
         return super().write(vals)
+

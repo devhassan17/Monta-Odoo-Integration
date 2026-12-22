@@ -344,3 +344,4 @@ class MontaStockDiff(models.Model):
                 "next": {"type": "ir.actions.client", "tag": "soft_reload"},
             },
         }
+

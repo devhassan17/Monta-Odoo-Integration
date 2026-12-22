@@ -114,3 +114,4 @@ action = model.action_open_stale_monta_in_receipts()
               sequence="32"
               groups="base.group_user"/>
 </odoo>
+
