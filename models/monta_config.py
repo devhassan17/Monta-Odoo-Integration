@@ -141,6 +141,16 @@ class MontaConfig(models.Model):
         string="Alert Emails",
         help="Comma-separated email addresses notified on Monta stock drift, unforecasted inbounds, or SKU conflicts.",
     )
+    stock_diff_pct_threshold = fields.Float(
+        string="Stock Drift Alert Threshold (%)",
+        default=5.0,
+        help="Notify Supply Chain & Finance when a SKU's difference exceeds this percentage (default: 5%).",
+    )
+    stock_diff_eur_threshold = fields.Float(
+        string="Stock Drift Alert Threshold (€)",
+        default=250.0,
+        help="Notify Supply Chain & Finance when a SKU's value difference at standard cost exceeds this amount (default: €250).",
+    )
 
     # -------------------------
     # Bundles (BUN) & Monta-Originated Outbound Import Settings
@@ -482,3 +492,8 @@ class MontaConfig(models.Model):
                 "sticky": has_err,
             },
         }
+
+    def action_run_stock_diff_now(self):
+        """Manual trigger button in Monta Configuration to run report-only stock drift check."""
+        self.ensure_one()
+        return self.env["monta.stock.diff"].action_run_check_from_ui()

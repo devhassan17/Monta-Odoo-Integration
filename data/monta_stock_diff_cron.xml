@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <record id="ir_cron_monta_nightly_stock_diff" model="ir.cron">
+            <field name="name">Monta: Nightly Stock Drift Check (Report Only)</field>
+            <field name="model_id" ref="model_monta_stock_diff"/>
+            <field name="state">code</field>
+            <field name="code">model._cron_run_nightly_stock_diff()</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">days</field>
+            <field name="active" eval="True"/>
+            <field name="user_id" ref="base.user_root"/>
+        </record>
+    </data>
+</odoo>

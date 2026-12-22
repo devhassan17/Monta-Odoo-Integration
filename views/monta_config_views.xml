@@ -32,6 +32,10 @@
                             type="object"
                             string="Pull Monta Inbounds Now"
                             class="btn-secondary"/>
+                    <button name="action_run_stock_diff_now"
+                            type="object"
+                            string="Run Stock Diff Check"
+                            class="btn-secondary"/>
                 </header>
                 <sheet>
                     <group>
@@ -74,6 +78,8 @@
                             <field name="sku_require_explicit_primary" widget="boolean_toggle"/>
                             <field name="alert_user_ids" widget="many2many_tags"/>
                             <field name="alert_emails" placeholder="finance@moyeecoffee.com, supplychain@moyeecoffee.com"/>
+                            <field name="stock_diff_pct_threshold"/>
+                            <field name="stock_diff_eur_threshold"/>
                             <button name="action_auto_assign_primary_skus"
                                     type="object"
                                     string="Auto-Mark 1-to-1 SKUs as Primary"

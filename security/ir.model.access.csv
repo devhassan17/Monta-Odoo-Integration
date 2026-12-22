@@ -18,3 +18,6 @@ access_monta_inbound_event_admin,access_monta_inbound_event_admin,model_monta_in
 
 access_monta_confirmation_retry_user,access_monta_confirmation_retry_user,model_monta_confirmation_retry,base.group_user,1,0,0,0
 access_monta_confirmation_retry_admin,access_monta_confirmation_retry_admin,model_monta_confirmation_retry,base.group_system,1,1,1,1
+
+access_monta_stock_diff_user,access_monta_stock_diff_user,model_monta_stock_diff,base.group_user,1,0,0,0
+access_monta_stock_diff_admin,access_monta_stock_diff_admin,model_monta_stock_diff,base.group_system,1,1,1,1

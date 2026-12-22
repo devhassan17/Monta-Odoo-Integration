@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_monta_stock_diff_list" model="ir.ui.view">
+        <field name="name">monta.stock.diff.list</field>
+        <field name="model">monta.stock.diff</field>
+        <field name="arch" type="xml">
+            <list string="Monta vs Odoo Location 224 Stock Drift (Report-Only)" create="0" edit="0"
+                  default_order="date desc, exceeds_threshold desc, sku asc"
+                  decoration-danger="exceeds_threshold == True"
+                  decoration-warning="diff_qty != 0 and exceeds_threshold == False">
+                <header>
+                    <button name="action_run_check_from_ui"
+                            type="object"
+                            string="Run Stock Diff Check Now"
+                            display="always"
+                            class="btn-primary"/>
+                </header>
+                <field name="date"/>
+                <field name="sku"/>
+                <field name="product_id"/>
+                <field name="location_id" optional="hide"/>
+                <field name="odoo_qty"/>
+                <field name="monta_qty"/>
+                <field name="diff_qty"/>
+                <field name="diff_pct"/>
+                <field name="standard_cost" optional="show"/>
+                <field name="currency_id" column_invisible="True"/>
+                <field name="diff_eur"/>
+                <field name="monta_breakdown"/>
+                <field name="exceeds_threshold" widget="badge"
+                       decoration-danger="exceeds_threshold == True"
+                       optional="show"/>
+                <field name="note" optional="show"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_monta_stock_diff_form" model="ir.ui.view">
+        <field name="name">monta.stock.diff.form</field>
+        <field name="model">monta.stock.diff</field>
+        <field name="arch" type="xml">
+            <form string="Monta Stock Diff Detail" create="0" edit="0">
+                <sheet>
+                    <group>
+                        <group string="Product &amp; Location">
+                            <field name="date" readonly="1"/>
+                            <field name="checked_at" readonly="1"/>
+                            <field name="company_id" readonly="1"/>
+                            <field name="location_id" readonly="1"/>
+                            <field name="sku" readonly="1"/>
+                            <field name="product_id" readonly="1"/>
+                        </group>
+                        <group string="Drift Summary">
+                            <field name="odoo_qty" readonly="1"/>
+                            <field name="monta_qty" readonly="1"/>
+                            <field name="diff_qty" readonly="1"/>
+                            <field name="diff_pct" readonly="1"/>
+                            <field name="standard_cost" readonly="1"/>
+                            <field name="currency_id" invisible="1"/>
+                            <field name="diff_eur" readonly="1"/>
+                            <field name="exceeds_threshold" readonly="1"/>
+                        </group>
+                    </group>
+                    <group string="Monta Stock Breakdown">
+                        <group>
+                            <field name="monta_in_warehouse" readonly="1"/>
+                            <field name="monta_reserved" readonly="1"/>
+                            <field name="monta_in_transit" readonly="1"/>
+                        </group>
+                        <group>
+                            <field name="monta_quarantine" readonly="1"/>
+                            <field name="monta_blocked" readonly="1"/>
+                            <field name="monta_breakdown" readonly="1"/>
+                        </group>
+                    </group>
+                    <group string="Notes" invisible="not note">
+                        <field name="note" nolabel="1" readonly="1"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_monta_stock_diff_search" model="ir.ui.view">
+        <field name="name">monta.stock.diff.search</field>
+        <field name="model">monta.stock.diff</field>
+        <field name="arch" type="xml">
+            <search string="Search Stock Drift">
+                <field name="sku"/>
+                <field name="product_id"/>
+                <field name="date"/>
+                <filter string="Non-Zero Drift" name="non_zero" domain="[('diff_qty', '!=', 0)]"/>
+                <filter string="Exceeds Threshold (&gt;5% or &gt;€250)" name="alerts_only" domain="[('exceeds_threshold', '=', True)]"/>
+                <group expand="0" string="Group By">
+                    <filter string="Date" name="grp_date" context="{'group_by': 'date'}"/>
+                    <filter string="Threshold Alert" name="grp_alert" context="{'group_by': 'exceeds_threshold'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_monta_stock_diff" model="ir.actions.act_window">
+        <field name="name">Monta Stock Drift Check</field>
+        <field name="res_model">monta.stock.diff</field>
+        <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_monta_stock_diff_search"/>
+        <field name="context">{'search_default_non_zero': 1}</field>
+    </record>
+
+    <menuitem id="menu_monta_stock_diff"
+              name="Stock Drift Check"
+              parent="monta_menu_root"
+              action="action_monta_stock_diff"
+              sequence="38"
+              groups="base.group_user"/>
+</odoo>
