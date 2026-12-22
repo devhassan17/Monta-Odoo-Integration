@@ -34,6 +34,7 @@ between Odoo and Monta WMS via Monta's API.
         "views/monta_order_status_views.xml",
         "views/monta_sale_log_views.xml",
         "views/monta_inbound_views.xml",
+        "views/monta_retry_views.xml",
         "views/product_views.xml",
         "views/sale_order_monta_sync_button.xml",
         "views/stock_picking_views.xml",

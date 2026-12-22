@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Failed Confirmations & Exponential Back-Off Retry Queue -->
+    <record id="view_monta_confirmation_retry_list" model="ir.ui.view">
+        <field name="name">monta.confirmation.retry.list</field>
+        <field name="model">monta.confirmation.retry</field>
+        <field name="arch" type="xml">
+            <list string="Monta Failed Confirmations &amp; Retries" create="0" default_order="last_attempt_at desc"
+                  decoration-warning="state == 'pending'"
+                  decoration-danger="state == 'failed_permanent'"
+                  decoration-success="state == 'resolved'">
+                <header>
+                    <button name="action_retry_now"
+                            type="object"
+                            string="Retry Selected Now"
+                            class="btn-primary"/>
+                </header>
+                <field name="picking_id"/>
+                <field name="sale_order_id" optional="show"/>
+                <field name="operation_type"/>
+                <field name="monta_ref"/>
+                <field name="attempt_count"/>
+                <field name="first_failed_at"/>
+                <field name="last_attempt_at"/>
+                <field name="next_retry_at"/>
+                <field name="state" widget="badge"
+                       decoration-warning="state == 'pending'"
+                       decoration-danger="state == 'failed_permanent'"
+                       decoration-success="state == 'resolved'"/>
+                <field name="last_error"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_monta_confirmation_retry_form" model="ir.ui.view">
+        <field name="name">monta.confirmation.retry.form</field>
+        <field name="model">monta.confirmation.retry</field>
+        <field name="arch" type="xml">
+            <form string="Monta Confirmation Retry" create="0">
+                <header>
+                    <button name="action_retry_now"
+                            type="object"
+                            string="Retry Now"
+                            class="btn-primary"
+                            invisible="state == 'resolved'"/>
+                    <field name="state" widget="statusbar"/>
+                </header>
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="picking_id" readonly="1"/>
+                            <field name="sale_order_id" readonly="1"/>
+                            <field name="operation_type" readonly="1"/>
+                            <field name="monta_ref" readonly="1"/>
+                        </group>
+                        <group>
+                            <field name="attempt_count" readonly="1"/>
+                            <field name="max_attempts"/>
+                            <field name="first_failed_at" readonly="1"/>
+                            <field name="last_attempt_at" readonly="1"/>
+                            <field name="next_retry_at" readonly="1"/>
+                            <field name="resolved_at" readonly="1" invisible="not resolved_at"/>
+                        </group>
+                    </group>
+                    <group string="Last Error">
+                        <field name="last_error" nolabel="1" readonly="1"/>
+                    </group>
+                    <group string="Retry Context (JSON)">
+                        <field name="payload_json" widget="text" nolabel="1" readonly="1"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_monta_confirmation_retry_search" model="ir.ui.view">
+        <field name="name">monta.confirmation.retry.search</field>
+        <field name="model">monta.confirmation.retry</field>
+        <field name="arch" type="xml">
+            <search string="Search Monta Retries">
+                <field name="picking_id"/>
+                <field name="monta_ref"/>
+                <field name="last_error"/>
+                <filter string="Open / Failing" name="open_only" domain="[('state', 'in', ('pending', 'failed_permanent'))]"/>
+                <filter string="Permanent Failures" name="perm_only" domain="[('state', '=', 'failed_permanent')]"/>
+                <group expand="0" string="Group By">
+                    <filter string="State" name="grp_state" context="{'group_by': 'state'}"/>
+                    <filter string="Operation" name="grp_op" context="{'group_by': 'operation_type'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_monta_confirmation_retry" model="ir.actions.act_window">
+        <field name="name">Failed Confirmations &amp; Retries</field>
+        <field name="res_model">monta.confirmation.retry</field>
+        <field name="view_mode">list,form</field>
+        <field name="search_view_id" ref="view_monta_confirmation_retry_search"/>
+        <field name="context">{'search_default_open_only': 1}</field>
+    </record>
+
+    <!-- Pickings Shipped in Monta Still Open in Odoo After 24 Hours -->
+    <record id="view_monta_shipped_open_24h_list" model="ir.ui.view">
+        <field name="name">stock.picking.monta.shipped.open.24h.list</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <list string="Shipped in Monta — Still Open in Odoo (&gt;24h)" create="0"
+                  decoration-danger="monta_hours_open_since_shipped &gt;= 48"
+                  decoration-warning="monta_hours_open_since_shipped &gt;= 24">
+                <field name="name"/>
+                <field name="sale_id"/>
+                <field name="partner_id"/>
+                <field name="location_id"/>
+                <field name="monta_webshop_order_id"/>
+                <field name="monta_status"/>
+                <field name="monta_shipped_at"/>
+                <field name="monta_hours_open_since_shipped" string="Hours Open"/>
+                <field name="state" widget="badge"/>
+                <field name="monta_confirm_error"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_server_monta_shipped_open_24h" model="ir.actions.server">
+        <field name="name">Shipped in Monta, Open &gt;24h</field>
+        <field name="model_id" ref="stock.model_stock_picking"/>
+        <field name="state">code</field>
+        <field name="code">
+action = model.action_open_shipped_open_24h_pickings()
+        </field>
+    </record>
+
+    <menuitem id="menu_monta_shipped_open_24h"
+              name="Shipped, Open &gt;24h"
+              parent="monta_menu_root"
+              action="action_server_monta_shipped_open_24h"
+              sequence="25"
+              groups="base.group_user"/>
+
+    <menuitem id="menu_monta_confirmation_retry"
+              name="Failed Calls &amp; Retries"
+              parent="monta_menu_root"
+              action="action_monta_confirmation_retry"
+              sequence="42"
+              groups="base.group_user"/>
+</odoo>

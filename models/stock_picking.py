@@ -56,6 +56,11 @@ class StockPicking(models.Model):
         string="Days Past Scheduled Date",
         compute="_compute_monta_receipt_flags",
     )
+    monta_hours_open_since_shipped = fields.Float(
+        string="Hours Open Since Monta Shipped",
+        compute="_compute_monta_receipt_flags",
+        digits=(10, 1),
+    )
 
     def _compute_monta_receipt_flags(self):
         cfg = self.env["monta.config"].sudo().get_singleton()
@@ -84,6 +89,13 @@ class StockPicking(models.Model):
                 p.monta_days_overdue = max(0, (now - p.scheduled_date).days)
             else:
                 p.monta_days_overdue = 0
+
+            if p.state not in ("done", "cancel") and p.monta_shipped_at and p.monta_shipped_at < now:
+                p.monta_hours_open_since_shipped = round((now - p.monta_shipped_at).total_seconds() / 3600.0, 1)
+            elif p.state not in ("done", "cancel") and "shipped" in (p.monta_status or "").lower() and p.write_date and p.write_date < now:
+                p.monta_hours_open_since_shipped = round((now - p.write_date).total_seconds() / 3600.0, 1)
+            else:
+                p.monta_hours_open_since_shipped = 0.0
 
     def button_validate(self):
         if not self.env.context.get("monta_automated_inbound") and not self.env.is_superuser():
@@ -141,6 +153,37 @@ class StockPicking(models.Model):
         return {
             "type": "ir.actions.act_window",
             "name": _("Stale Open Monta/IN Receipts (>14 Days)"),
+            "res_model": "stock.picking",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": domain,
+            "target": "current",
+        }
+
+    @api.model
+    def action_open_shipped_open_24h_pickings(self):
+        """Open list of outgoing Odoo pickings reported as Shipped in Monta but still open >24 hours."""
+        from datetime import timedelta
+        cutoff = fields.Datetime.now() - timedelta(hours=24)
+        domain = [
+            ("picking_type_code", "=", "outgoing"),
+            ("state", "not in", ("done", "cancel")),
+            "|",
+            "&",
+            ("monta_shipped_at", "!=", False),
+            ("monta_shipped_at", "<=", cutoff),
+            "&",
+            ("monta_shipped_at", "=", False),
+            "&",
+            "|",
+            ("monta_status", "ilike", "shipped"),
+            ("monta_status", "ilike", "delivered"),
+            ("write_date", "<=", cutoff),
+        ]
+        view = self.env.ref("Monta-Odoo-Integration.view_monta_shipped_open_24h_list", raise_if_not_found=False)
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Shipped in Monta — Still Open in Odoo (>24h)"),
             "res_model": "stock.picking",
             "view_mode": "list,form",
             "views": [(view.id if view else False, "list"), (False, "form")],
@@ -701,6 +744,9 @@ class StockPicking(models.Model):
             else:
                 Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_status)
 
+            if "monta.confirmation.retry" in self.env:
+                self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+
             self.write({
                 "monta_pushed": True,
                 "monta_last_push": fields.Datetime.now(),
@@ -766,6 +812,14 @@ class StockPicking(models.Model):
         self.message_post(body=msg_err_post)
         if sale_order:
             sale_order.message_post(body=msg_err_post)
+
+        if "monta.confirmation.retry" in self.env:
+            self.env["monta.confirmation.retry"].sudo().record_failure(
+                picking=self,
+                operation_type="outbound_push",
+                monta_ref=webshop_order_id,
+                error_message=f"HTTP {status}: {json.dumps(body or {})}",
+            )
 
         return False
 

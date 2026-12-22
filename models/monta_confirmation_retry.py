@@ -1,0 +1,248 @@
+# -*- coding: utf-8 -*-
+import json
+import logging
+from datetime import timedelta
+
+from odoo import api, fields, models, _
+
+_logger = logging.getLogger(__name__)
+
+_BASE_BACKOFF_MINUTES = 15
+
+
+class MontaConfirmationRetry(models.Model):
+    _name = "monta.confirmation.retry"
+    _description = "Failed Monta Shipment & Receipt Confirmations (Exponential Back-Off)"
+    _order = "last_attempt_at desc, id desc"
+    _rec_name = "picking_id"
+
+    picking_id = fields.Many2one(
+        "stock.picking",
+        string="Picking",
+        required=True,
+        ondelete="cascade",
+        index=True,
+    )
+    sale_order_id = fields.Many2one(
+        "sale.order",
+        related="picking_id.sale_id",
+        string="Sales Order",
+        store=True,
+    )
+    operation_type = fields.Selection(
+        selection=[
+            ("outbound_push", "Outbound Order Push"),
+            ("shipment_confirm", "Outbound Shipment Validation"),
+            ("receipt_confirm", "Inbound Receipt Validation"),
+        ],
+        string="Operation",
+        required=True,
+        index=True,
+    )
+    monta_ref = fields.Char(string="Monta Reference", index=True)
+    state = fields.Selection(
+        selection=[
+            ("pending", "Pending Retry"),
+            ("resolved", "Resolved"),
+            ("failed_permanent", "Permanent Failure"),
+        ],
+        string="State",
+        default="pending",
+        required=True,
+        index=True,
+    )
+    attempt_count = fields.Integer(string="Attempts", default=1)
+    max_attempts = fields.Integer(string="Max Attempts", default=6)
+    first_failed_at = fields.Datetime(
+        string="First Failed At",
+        default=fields.Datetime.now,
+        required=True,
+    )
+    last_attempt_at = fields.Datetime(
+        string="Last Attempt At",
+        default=fields.Datetime.now,
+    )
+    next_retry_at = fields.Datetime(
+        string="Next Retry At",
+        index=True,
+    )
+    resolved_at = fields.Datetime(string="Resolved At")
+    last_error = fields.Text(string="Last Error")
+    payload_json = fields.Text(string="Retry Context (JSON)")
+
+    @api.model
+    def _compute_backoff_next_dt(self, attempts):
+        exponent = max(0, min(int(attempts or 1) - 1, 7))
+        delay_mins = _BASE_BACKOFF_MINUTES * (2 ** exponent)
+        return fields.Datetime.now() + timedelta(minutes=delay_mins)
+
+    @api.model
+    def record_failure(self, picking, operation_type, monta_ref, error_message, payload=None):
+        """
+        Log or increment a failed shipment/receipt confirmation with exponential back-off.
+        Safe to call from inside another failure handler.
+        """
+        if not picking:
+            return self.browse()
+
+        now = fields.Datetime.now()
+        existing = self.sudo().search([
+            ("picking_id", "=", picking.id),
+            ("operation_type", "=", operation_type),
+            ("state", "in", ("pending", "failed_permanent")),
+        ], limit=1)
+
+        serialized = json.dumps(payload or {}, default=str, ensure_ascii=False)
+
+        if existing:
+            new_attempts = existing.attempt_count + 1
+            is_perm = new_attempts >= existing.max_attempts
+            vals = {
+                "attempt_count": new_attempts,
+                "last_attempt_at": now,
+                "last_error": error_message,
+                "monta_ref": monta_ref or existing.monta_ref,
+                "state": "failed_permanent" if is_perm else "pending",
+                "next_retry_at": False if is_perm else self._compute_backoff_next_dt(new_attempts),
+            }
+            if payload:
+                vals["payload_json"] = serialized
+            existing.write(vals)
+            if is_perm:
+                cfg = self.env["monta.config"].sudo().get_singleton()
+                if cfg:
+                    cfg.notify_alert(
+                        subject=f"Monta Retry Exhausted: {picking.name} ({operation_type})",
+                        body_text=f"Picking {picking.name} ({monta_ref}) failed {new_attempts} times:\n{error_message}",
+                        target_record=picking,
+                    )
+            return existing
+
+        return self.sudo().create({
+            "picking_id": picking.id,
+            "operation_type": operation_type,
+            "monta_ref": monta_ref or picking.monta_webshop_order_id or picking.name,
+            "state": "pending",
+            "attempt_count": 1,
+            "first_failed_at": now,
+            "last_attempt_at": now,
+            "next_retry_at": self._compute_backoff_next_dt(1),
+            "last_error": error_message,
+            "payload_json": serialized,
+        })
+
+    @api.model
+    def mark_resolved(self, picking, operation_type):
+        if not picking:
+            return
+        open_recs = self.sudo().search([
+            ("picking_id", "=", picking.id),
+            ("operation_type", "=", operation_type),
+            ("state", "!=", "resolved"),
+        ])
+        if open_recs:
+            open_recs.write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+            })
+
+    def action_retry_now(self):
+        """Manual UI trigger to execute retry immediately for selected records."""
+        for rec in self:
+            rec._execute_single_retry()
+        return True
+
+    def _execute_single_retry(self):
+        self.ensure_one()
+        picking = self.picking_id
+        if not picking or picking.state in ("done", "cancel"):
+            self.sudo().write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+            })
+            return True
+
+        try:
+            payload = json.loads(self.payload_json or "{}")
+        except Exception:
+            payload = {}
+
+        try:
+            with self.env.cr.savepoint():
+                if self.operation_type == "outbound_push":
+                    ok = picking.with_context(monta_create_delivery=True).action_push_to_monta()
+                    if ok:
+                        self.mark_resolved(picking, "outbound_push")
+                        return True
+                    return False
+
+                if self.operation_type == "shipment_confirm":
+                    ok = picking._monta_validate_on_shipped_confirmation(
+                        webshop_order_id=self.monta_ref,
+                        meta=payload.get("meta") or {},
+                    )
+                    return bool(ok)
+
+                if self.operation_type == "receipt_confirm":
+                    InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
+                    cfg = self.env["monta.config"].sudo().get_singleton()
+                    company = picking.company_id or InboundSvc._resolve_target_company(cfg)
+                    dest_loc = InboundSvc._resolve_monta_dest_location(cfg, company)
+                    po = picking.purchase_id
+
+                    raw_items = payload.get("items") or []
+                    rebuilt = []
+                    for it in raw_items:
+                        prod = self.env["product.product"].sudo().browse(int(it.get("product_id") or 0))
+                        ev = self.env["monta.inbound.event"].sudo().browse(int(it.get("event_id") or 0))
+                        rec_dt = (
+                            fields.Datetime.from_string(it["received_dt"])
+                            if it.get("received_dt")
+                            else fields.Datetime.now()
+                        )
+                        if prod.exists():
+                            rebuilt.append({
+                                "event": ev,
+                                "product": prod,
+                                "qty": float(it.get("qty") or 0.0),
+                                "received_dt": rec_dt,
+                            })
+                    if not rebuilt:
+                        raise ValueError("No valid receipt line items stored for retry.")
+
+                    InboundSvc._apply_grouped_picking_receipt(cfg, company, dest_loc, po, picking, rebuilt)
+                    for it in rebuilt:
+                        if it["event"].exists():
+                            it["event"].sudo().write({"state": "booked", "note": "Resolved on retry"})
+                    self.mark_resolved(picking, "receipt_confirm")
+                    return True
+        except Exception as exc:
+            self.record_failure(
+                picking=picking,
+                operation_type=self.operation_type,
+                monta_ref=self.monta_ref,
+                error_message=str(exc),
+                payload=payload,
+            )
+            return False
+        return False
+
+    @api.model
+    def process_due_retries(self, limit=50):
+        now = fields.Datetime.now()
+        due = self.sudo().search([
+            ("state", "=", "pending"),
+            "|",
+            ("next_retry_at", "=", False),
+            ("next_retry_at", "<=", now),
+        ], limit=limit, order="next_retry_at asc, id asc")
+
+        resolved = 0
+        for rec in due:
+            if rec._execute_single_retry():
+                resolved += 1
+        if due:
+            _logger.info("[Monta Retry] Processed %d due confirmation retries (%d resolved).", len(due), resolved)
+        return len(due)

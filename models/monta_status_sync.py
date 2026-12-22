@@ -70,6 +70,12 @@ class SaleOrder(models.Model):
             self.env["monta.inbound.receipt.service"].sudo().run_inbound_receipt_sync()
         except Exception:
             _logger.exception("[Monta] Inbound receipt sync failed inside cron_monta_sync_status")
+
+        # 5. Process due confirmation retries with exponential back-off
+        try:
+            self.env["monta.confirmation.retry"].sudo().process_due_retries()
+        except Exception:
+            _logger.exception("[Monta] Confirmation retry processing failed inside cron_monta_sync_status")
         
         _logger.info("[Monta] Cron sync finished")
         return True

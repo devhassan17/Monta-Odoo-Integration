@@ -20,3 +20,4 @@ from . import stock_picking
 from . import stock_warehouse_ext
 from . import monta_subscription_sync
 from . import monta_inbound_receipt
+from . import monta_confirmation_retry
