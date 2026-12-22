@@ -43,6 +43,27 @@ class MontaConfig(models.Model):
 
     # Inbound Forecast settings
     inbound_enable = fields.Boolean(string="Enable Inbound Forecast", default=False)
+    inbound_receipt_sync_enable = fields.Boolean(
+        string="Enable Monta Inbound Receipt Pull (/inbounds)",
+        default=False,
+        help="Automatically pull received goods from Monta GET /inbounds?sinceid= and validate open Monta/IN receipts.",
+    )
+    inbound_last_id = fields.Integer(
+        string="Last Processed Monta Inbound ID",
+        default=0,
+        help="Cursor for Monta GET /inbounds?sinceid=<id>.",
+    )
+    inbound_picking_type_id = fields.Many2one(
+        "stock.picking.type",
+        string="Monta Incoming Picking Type (Monta/IN)",
+        domain="[('code', '=', 'incoming')]",
+        help="Incoming picking type representing Monta/IN receipts.",
+    )
+    inbound_restrict_manual_edit = fields.Boolean(
+        string="Restrict Manual Monta/IN Edits & Validation",
+        default=True,
+        help="Prevent users without the Monta manual receipt override group from validating or editing Monta/IN receipts by hand.",
+    )
     warehouse_tz = fields.Char(string="Warehouse Timezone", default="Europe/Amsterdam")
     inbound_warehouse_display_name = fields.Char(string="Inbound Warehouse Display Name")
 
@@ -436,6 +457,25 @@ class MontaConfig(models.Model):
                 "title": _("Monta BUN / Outbound Import"),
                 "message": _(
                     "Fetched: %(fetched)d | Created: %(created)d | Skipped (Existing): %(skipped_existing)d | Errors: %(errors)d",
+                    **summary,
+                ),
+                "type": "warning" if has_err else "success",
+                "sticky": has_err,
+            },
+        }
+
+    def action_run_inbound_receipt_sync_now(self):
+        """Manual trigger button in Monta Configuration to pull received Monta /inbounds."""
+        self.ensure_one()
+        summary = self.env["monta.inbound.receipt.service"].sudo().run_inbound_receipt_sync()
+        has_err = bool(summary.get("errors"))
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("Monta Inbound Receipt Sync"),
+                "message": _(
+                    "Fetched: %(fetched)d | Booked: %(booked)d | Draft Unforecasted: %(draft_unforecasted)d | Ignored Returns: %(ignored)d | Errors: %(errors)d",
                     **summary,
                 ),
                 "type": "warning" if has_err else "success",

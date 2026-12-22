@@ -28,6 +28,10 @@
                             type="object"
                             string="Run BUN Import Now"
                             class="btn-primary"/>
+                    <button name="action_run_inbound_receipt_sync_now"
+                            type="object"
+                            string="Pull Monta Inbounds Now"
+                            class="btn-secondary"/>
                 </header>
                 <sheet>
                     <group>
@@ -59,7 +63,10 @@
                         
                         <group string="Inbound Settings">
                             <field name="inbound_enable" widget="boolean_toggle"/>
-                            <!-- Additional inbound settings can be shown here later if needed -->
+                            <field name="inbound_receipt_sync_enable" widget="boolean_toggle"/>
+                            <field name="inbound_picking_type_id"/>
+                            <field name="inbound_restrict_manual_edit" widget="boolean_toggle"/>
+                            <field name="inbound_last_id"/>
                         </group>
 
                         <group string="SKU Matching &amp; Alerts">

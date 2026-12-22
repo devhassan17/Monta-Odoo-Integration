@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="group_monta_manual_receipt_override" model="res.groups">
+        <field name="name">Monta: Allow Manual Monta/IN Receipt Edit &amp; Validation</field>
+        <field name="category_id" ref="base.module_category_inventory_inventory"/>
+        <field name="implied_ids" eval="[(4, ref('stock.group_stock_user'))]"/>
+        <field name="comment">Allows manually editing quantities or validating Monta/IN incoming receipts outside automated Monta /inbounds sync.</field>
+    </record>
+</odoo>

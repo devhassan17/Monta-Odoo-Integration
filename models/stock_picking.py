@@ -36,6 +36,117 @@ class StockPicking(models.Model):
         string="Last Monta Confirmation Error",
         copy=False,
     )
+    monta_over_delivery = fields.Boolean(
+        string="Monta Over-Delivery Flagged",
+        default=False,
+        copy=False,
+        index=True,
+    )
+    monta_unforecasted_inbound = fields.Boolean(
+        string="Unforecasted Monta Inbound",
+        default=False,
+        copy=False,
+        index=True,
+    )
+    is_monta_managed_receipt = fields.Boolean(
+        string="Is Monta/IN Managed Receipt",
+        compute="_compute_monta_receipt_flags",
+    )
+    monta_days_overdue = fields.Integer(
+        string="Days Past Scheduled Date",
+        compute="_compute_monta_receipt_flags",
+    )
+
+    def _compute_monta_receipt_flags(self):
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        monta_loc = cfg.bun_location_id if cfg else self.env["stock.location"]
+        monta_in_type = cfg.inbound_picking_type_id if cfg else self.env["stock.picking.type"]
+        now = fields.Datetime.now()
+
+        monta_loc_ids = set()
+        if monta_loc:
+            monta_loc_ids = set(
+                self.env["stock.location"].sudo().search([("id", "child_of", monta_loc.id)]).ids
+            )
+
+        for p in self:
+            is_managed = False
+            if p.picking_type_code == "incoming":
+                if monta_in_type and p.picking_type_id.id == monta_in_type.id:
+                    is_managed = True
+                elif monta_loc_ids and p.location_dest_id.id in monta_loc_ids:
+                    is_managed = True
+                elif p.picking_type_id and "monta" in (p.picking_type_id.warehouse_id.name or "").lower():
+                    is_managed = True
+            p.is_monta_managed_receipt = is_managed
+
+            if p.scheduled_date and p.state not in ("done", "cancel") and p.scheduled_date < now:
+                p.monta_days_overdue = max(0, (now - p.scheduled_date).days)
+            else:
+                p.monta_days_overdue = 0
+
+    def button_validate(self):
+        if not self.env.context.get("monta_automated_inbound") and not self.env.is_superuser():
+            cfg = self.env["monta.config"].sudo().get_singleton()
+            if cfg and cfg.inbound_restrict_manual_edit:
+                managed_in = self.filtered(lambda p: p.is_monta_managed_receipt)
+                if managed_in:
+                    from odoo.exceptions import UserError
+                    if not self.env.user.has_group(
+                        "Monta-Odoo-Integration.group_monta_manual_receipt_override"
+                    ):
+                        raise UserError(
+                            _(
+                                "Monta/IN receipt '%s' is validated automatically when Monta reports received inbounds. "
+                                "Manual validation requires the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                            )
+                            % ", ".join(managed_in.mapped("name"))
+                        )
+                    self.env["monta.sale.log"].sudo().log_event(
+                        name=f"Manual Override Validation on Monta/IN Receipt ({', '.join(managed_in.mapped('name'))})",
+                        payload={"user": self.env.user.login, "pickings": managed_in.mapped("name")},
+                        level="info",
+                        picking=managed_in[:1],
+                        category="manual_receipt_override",
+                    )
+        return super(StockPicking, self).button_validate()
+
+    @api.model
+    def action_open_stale_monta_in_receipts(self):
+        """Open list of Monta/IN incoming receipts still open >14 days past scheduled_date."""
+        from datetime import timedelta
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        cutoff = fields.Datetime.now() - timedelta(days=14)
+        domain = [
+            ("picking_type_code", "=", "incoming"),
+            ("state", "not in", ("done", "cancel")),
+            ("scheduled_date", "!=", False),
+            ("scheduled_date", "<", cutoff),
+        ]
+        or_clauses = []
+        if cfg and cfg.inbound_picking_type_id:
+            or_clauses.append(("picking_type_id", "=", cfg.inbound_picking_type_id.id))
+        if cfg and cfg.bun_location_id:
+            or_clauses.append(("location_dest_id", "child_of", cfg.bun_location_id.id))
+        or_clauses.append(("picking_type_id.warehouse_id.name", "ilike", "monta"))
+
+        if len(or_clauses) == 2:
+            domain.extend(["|"] + or_clauses)
+        elif len(or_clauses) == 3:
+            domain.extend(["|", "|"] + or_clauses)
+        else:
+            domain.extend(or_clauses)
+
+        view = self.env.ref("Monta-Odoo-Integration.view_monta_stale_receipts_list", raise_if_not_found=False)
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Stale Open Monta/IN Receipts (>14 Days)"),
+            "res_model": "stock.picking",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": domain,
+            "target": "current",
+        }
 
     def _monta_log_not_sent_reason(self, reason):
         """Helper to post plain text chatter logs on picking and Sales Order when skipped/blocked."""

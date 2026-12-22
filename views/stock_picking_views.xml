@@ -13,6 +13,22 @@
                         class="oe_highlight"
                         invisible="monta_pushed == True or monta_bun_import == True or picking_type_code != 'outgoing'"/>
             </xpath>
+            <xpath expr="//sheet" position="before">
+                <field name="is_monta_managed_receipt" invisible="1"/>
+                <field name="monta_over_delivery" invisible="1"/>
+                <field name="monta_unforecasted_inbound" invisible="1"/>
+                <div class="alert alert-warning mb-0" role="alert"
+                     invisible="is_monta_managed_receipt == False or state in ('done', 'cancel')">
+                    <strong>Monta Managed Receipt (Monta/IN):</strong>
+                    This receipt is validated automatically from Monta warehouse scans (<code>/inbounds</code>).
+                    Do not edit quantities or validate manually unless authorized.
+                </div>
+                <div class="alert alert-danger mb-0" role="alert"
+                     invisible="monta_over_delivery == False">
+                    <strong>Monta Over-Delivery Flagged:</strong>
+                    Monta reported more units received than expected on the Purchase Order. Purchasing has been notified.
+                </div>
+            </xpath>
             <xpath expr="//sheet/group" position="after">
                 <group string="Monta Integration" name="monta_integration" invisible="picking_type_code != 'outgoing'">
                     <group>

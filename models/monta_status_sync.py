@@ -64,6 +64,12 @@ class SaleOrder(models.Model):
             self.env["monta.outbound.import.service"].sudo().run_outbound_import()
         except Exception:
             _logger.exception("[Monta] Outbound/BUN import failed inside cron_monta_sync_status")
+
+        # 4. Pull received Monta /inbounds PO receipts
+        try:
+            self.env["monta.inbound.receipt.service"].sudo().run_inbound_receipt_sync()
+        except Exception:
+            _logger.exception("[Monta] Inbound receipt sync failed inside cron_monta_sync_status")
         
         _logger.info("[Monta] Cron sync finished")
         return True

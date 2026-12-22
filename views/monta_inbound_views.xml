@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Monta Inbound Events (Idempotency & Receipt Audit) -->
+    <record id="view_monta_inbound_event_list" model="ir.ui.view">
+        <field name="name">monta.inbound.event.list</field>
+        <field name="model">monta.inbound.event</field>
+        <field name="arch" type="xml">
+            <list string="Monta Inbound Receipts" create="0" edit="0" default_order="monta_inbound_id desc"
+                  decoration-success="state == 'booked'"
+                  decoration-warning="state in ('draft_unforecasted', 'needs_review')"
+                  decoration-danger="state == 'error'"
+                  decoration-muted="state == 'ignored_return'">
+                <field name="monta_inbound_id"/>
+                <field name="received_at"/>
+                <field name="inbound_type"/>
+                <field name="forecast_reference"/>
+                <field name="sku"/>
+                <field name="product_id"/>
+                <field name="quantity"/>
+                <field name="picking_id"/>
+                <field name="purchase_order_id"/>
+                <field name="state" widget="badge"
+                       decoration-success="state == 'booked'"
+                       decoration-warning="state in ('draft_unforecasted', 'needs_review')"
+                       decoration-danger="state == 'error'"
+                       decoration-info="state == 'ignored_return'"/>
+                <field name="note" optional="show"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_monta_inbound_event_form" model="ir.ui.view">
+        <field name="name">monta.inbound.event.form</field>
+        <field name="model">monta.inbound.event</field>
+        <field name="arch" type="xml">
+            <form string="Monta Inbound Event" create="0" edit="0">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="monta_inbound_id" readonly="1"/>
+                            <field name="inbound_type" readonly="1"/>
+                            <field name="received_at" readonly="1"/>
+                            <field name="state" widget="badge" readonly="1"/>
+                            <field name="quarantaine" readonly="1"/>
+                        </group>
+                        <group>
+                            <field name="forecast_reference" readonly="1"/>
+                            <field name="inbound_reference" readonly="1"/>
+                            <field name="sku" readonly="1"/>
+                            <field name="product_id" readonly="1"/>
+                            <field name="quantity" readonly="1"/>
+                            <field name="purchase_order_id" readonly="1"/>
+                            <field name="picking_id" readonly="1"/>
+                        </group>
+                    </group>
+                    <group string="Notes" invisible="not note">
+                        <field name="note" nolabel="1" readonly="1"/>
+                    </group>
+                    <group string="Raw Monta Payload">
+                        <field name="raw_json" widget="text" nolabel="1" readonly="1"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_monta_inbound_events" model="ir.actions.act_window">
+        <field name="name">Monta Inbound Events</field>
+        <field name="res_model">monta.inbound.event</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+    <!-- Stale Open Monta/IN Receipts (> 14 Days Past Scheduled Date) -->
+    <record id="view_monta_stale_receipts_list" model="ir.ui.view">
+        <field name="name">stock.picking.monta.stale.receipts.list</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <list string="Stale Open Monta/IN Receipts (&gt;14 Days Overdue)" create="0"
+                  decoration-danger="monta_days_overdue &gt; 30"
+                  decoration-warning="monta_days_overdue &gt; 14">
+                <field name="name"/>
+                <field name="partner_id" string="Vendor"/>
+                <field name="origin" string="PO / Forecast Ref"/>
+                <field name="scheduled_date"/>
+                <field name="monta_days_overdue" string="Days Past Scheduled"/>
+                <field name="location_dest_id"/>
+                <field name="state" widget="badge"/>
+                <field name="monta_over_delivery" optional="show"/>
+                <field name="monta_confirm_error" optional="show"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_server_monta_stale_in_receipts" model="ir.actions.server">
+        <field name="name">Stale Monta/IN Receipts (&gt;14d)</field>
+        <field name="model_id" ref="stock.model_stock_picking"/>
+        <field name="state">code</field>
+        <field name="code">
+action = model.action_open_stale_monta_in_receipts()
+        </field>
+    </record>
+
+    <menuitem id="menu_monta_inbound_events"
+              name="Inbound Receipts"
+              parent="monta_menu_root"
+              action="action_monta_inbound_events"
+              sequence="30"
+              groups="base.group_user"/>
+
+    <menuitem id="menu_monta_stale_in_receipts"
+              name="Stale Monta/IN (&gt;14d)"
+              parent="monta_menu_root"
+              action="action_server_monta_stale_in_receipts"
+              sequence="32"
+              groups="base.group_user"/>
+</odoo>
