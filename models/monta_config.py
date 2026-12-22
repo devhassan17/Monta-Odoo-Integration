@@ -95,6 +95,26 @@ class MontaConfig(models.Model):
         help="If specified, only these customers will see Delivery Points. Leave empty to allow all customers."
     )
 
+    # SKU Matching & Alert Recipients
+    sku_require_explicit_primary = fields.Boolean(
+        string="Require Explicit Primary Flag on All SKUs",
+        default=False,
+        help="If enabled, every inbound/stock SKU must have 'Primary Monta Product' explicitly checked on product.product. "
+             "Duplicate SKUs always require a Primary Monta Product regardless of this toggle.",
+    )
+    alert_user_ids = fields.Many2many(
+        "res.users",
+        "monta_config_alert_user_rel",
+        "config_id",
+        "user_id",
+        string="Alert Users (Supply Chain & Finance)",
+        help="Users notified via Odoo activities when SKU conflicts, unforecasted receipts, failed confirmations, or stock drift occur.",
+    )
+    alert_emails = fields.Char(
+        string="Alert Emails",
+        help="Comma-separated email addresses notified on Monta stock drift, unforecasted inbounds, or SKU conflicts.",
+    )
+
     # -------------------------
     # Singleton helpers
     # -------------------------
@@ -161,4 +181,122 @@ class MontaConfig(models.Model):
             "view_mode": "form",
             "target": "current",
             "res_id": cfg.id,
+        }
+
+    # -------------------------
+    # Alerting & SKU Primary helpers
+    # -------------------------
+    def notify_alert(self, subject, body_text, target_record=None):
+        """
+        Send non-blocking alert notifications (Odoo Todo activities + optional email)
+        to configured Supply Chain / Finance recipients. Never auto-adjusts stock.
+        """
+        cfg = self.get_singleton()
+        from odoo.tools import html_escape
+
+        # 1. Create mail.activity on target_record if it inherits mail.activity.mixin
+        if target_record and hasattr(target_record, "activity_schedule") and cfg.alert_user_ids:
+            for user in cfg.alert_user_ids:
+                try:
+                    with self.env.cr.savepoint():
+                        existing = self.env["mail.activity"].sudo().search([
+                            ("res_model", "=", target_record._name),
+                            ("res_id", "=", target_record.id),
+                            ("user_id", "=", user.id),
+                            ("summary", "=", subject[:120]),
+                        ], limit=1)
+                        if not existing:
+                            target_record.sudo().activity_schedule(
+                                "mail.mail_activity_data_todo",
+                                user_id=user.id,
+                                summary=subject[:120],
+                                note=f"<p>{html_escape(body_text or '')}</p>",
+                            )
+                except Exception:
+                    pass
+        elif target_record and hasattr(target_record, "message_post"):
+            try:
+                with self.env.cr.savepoint():
+                    partner_ids = cfg.alert_user_ids.mapped("partner_id").ids if cfg.alert_user_ids else []
+                    target_record.sudo().message_post(
+                        body=f"⚠️ <b>{html_escape(subject)}</b><br/>{html_escape(body_text or '')}",
+                        partner_ids=partner_ids,
+                    )
+            except Exception:
+                pass
+
+        # 2. Optional outbound email
+        emails_raw = (cfg.alert_emails or "").strip()
+        user_emails = [u.email.strip() for u in cfg.alert_user_ids if u.email and u.email.strip()]
+        extra_emails = [e.strip() for e in emails_raw.split(",") if e.strip()]
+        all_emails = sorted(set(user_emails + extra_emails))
+        if all_emails and "mail.mail" in self.env:
+            try:
+                with self.env.cr.savepoint():
+                    self.env["mail.mail"].sudo().create({
+                        "subject": f"[Monta Alert] {subject}",
+                        "email_to": ",".join(all_emails),
+                        "body_html": f"<p><strong>{html_escape(subject)}</strong></p><pre>{html_escape(body_text or '')}</pre>",
+                    })
+            except Exception:
+                pass
+        return True
+
+    def action_auto_assign_primary_skus(self):
+        """
+        Mark unambiguous 1-to-1 active storable products in the target company as
+        monta_primary=True, and log any duplicate SKUs for manual selection.
+        """
+        self.ensure_one()
+        from collections import defaultdict
+        from ..utils.sku import resolve_sku
+
+        company = self.allowed_company_ids[:1] or self.env.company
+        Product = self.env["product.product"].sudo()
+        products = Product.search([
+            ("active", "=", True),
+            ("company_id", "in", [company.id, False]),
+        ]).filtered(Product._is_eligible_monta_stock_product)
+
+        by_sku = defaultdict(list)
+        for p in products:
+            sku, _src = resolve_sku(p, env=self.env, allow_synthetic=False)
+            if sku:
+                by_sku[sku].append(p)
+
+        assigned = 0
+        duplicates = []
+        for sku, prods in sorted(by_sku.items()):
+            if any(p.monta_primary for p in prods):
+                continue
+            if len(prods) == 1:
+                prods[0].write({"monta_primary": True})
+                assigned += 1
+            else:
+                comp_only = [p for p in prods if p.company_id.id == company.id]
+                if len(comp_only) == 1:
+                    comp_only[0].write({"monta_primary": True})
+                    assigned += 1
+                else:
+                    duplicates.append({"sku": sku, "product_ids": [p.id for p in prods]})
+
+        self.env["monta.sale.log"].sudo().log_event(
+            name=f"Auto-Assign Primary SKUs: {assigned} marked, {len(duplicates)} duplicate SKUs",
+            payload={"company": company.display_name, "assigned": assigned, "duplicates": duplicates},
+            level="error" if duplicates else "info",
+            category="sku_matching",
+        )
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("Primary Monta SKUs Updated"),
+                "message": _(
+                    "Marked %(assigned)d unambiguous SKUs as Primary. %(dups)d duplicate SKUs require manual choice (see Monta Logs).",
+                    assigned=assigned,
+                    dups=len(duplicates),
+                ),
+                "type": "warning" if duplicates else "success",
+                "sticky": bool(duplicates),
+            },
         }

@@ -53,6 +53,18 @@
                             <field name="inbound_enable" widget="boolean_toggle"/>
                             <!-- Additional inbound settings can be shown here later if needed -->
                         </group>
+
+                        <group string="SKU Matching &amp; Alerts">
+                            <field name="match_loose" widget="boolean_toggle"/>
+                            <field name="sku_require_explicit_primary" widget="boolean_toggle"/>
+                            <field name="alert_user_ids" widget="many2many_tags"/>
+                            <field name="alert_emails" placeholder="finance@moyeecoffee.com, supplychain@moyeecoffee.com"/>
+                            <button name="action_auto_assign_primary_skus"
+                                    type="object"
+                                    string="Auto-Mark 1-to-1 SKUs as Primary"
+                                    class="btn-secondary"
+                                    colspan="2"/>
+                        </group>
                     </group>
                 </sheet>
             </form>
