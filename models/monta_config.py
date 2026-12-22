@@ -116,6 +116,123 @@ class MontaConfig(models.Model):
     )
 
     # -------------------------
+    # Bundles (BUN) & Monta-Originated Outbound Import Settings
+    # -------------------------
+    bun_import_enable = fields.Boolean(
+        string="Enable Bundles (BUN) Import",
+        default=False,
+        help="Pull shipped BUN orders from Monta and book them in Odoo without pushing back to Monta.",
+    )
+    bun_prefix = fields.Char(
+        string="BUN Order Prefix",
+        default="BUN",
+        required=True,
+        help="Prefix of Bundles WebshopOrderId values in Monta (default: BUN).",
+    )
+    bun_booking_mode = fields.Selection(
+        selection=[
+            ("sale_order_per_bun", "One Sale Order per BUN Order (Ticket #7414)"),
+            ("picking_to_monthly_so", "Delivery Picking Only (+ Optional Link to Monthly Bundles SO)"),
+        ],
+        string="BUN Booking Mode",
+        default="sale_order_per_bun",
+        required=True,
+    )
+    bun_company_id = fields.Many2one(
+        "res.company",
+        string="BUN Target Company",
+        default=lambda self: self.env.company,
+        help="Target Odoo company for BUN orders (Moyee Coffee, live ID 1).",
+    )
+    bun_partner_id = fields.Many2one(
+        "res.partner",
+        string="Bundles Partner",
+        help="Customer for BUN orders (Bundles Nederland B.V., live ID 2780).",
+    )
+    bun_pricelist_id = fields.Many2one(
+        "product.pricelist",
+        string="Bundles Pricelist",
+        help="Pricelist used to price BUN coffee lines and disambiguate duplicate SKUs (live ID 364).",
+    )
+    bun_payment_term_id = fields.Many2one(
+        "account.payment.term",
+        string="Bundles Payment Term",
+        help="30-day payment term applied to BUN Sale Orders.",
+    )
+    bun_transport_product_id = fields.Many2one(
+        "product.product",
+        string="Transport Product (VERVOER)",
+        help="Service product added as 1 × VERVOER on every BUN order (live ID 3326).",
+    )
+    bun_coffee_tax_id = fields.Many2one(
+        "account.tax",
+        string="Coffee Line Tax",
+        help="Forced tax on BUN coffee lines (9% ST excl., live ID 757).",
+    )
+    bun_transport_tax_id = fields.Many2one(
+        "account.tax",
+        string="Transport Line Tax",
+        help="Forced tax on BUN VERVOER line (9% ST S excl., live ID 758).",
+    )
+    bun_location_id = fields.Many2one(
+        "stock.location",
+        string="Monta Stock Location (224)",
+        domain="[('usage', '=', 'internal')]",
+        help="Internal Monta stock location in Odoo (Monta/Stock, live ID 224).",
+    )
+    bun_warehouse_id = fields.Many2one(
+        "stock.warehouse",
+        string="BUN Warehouse",
+        help="Optional warehouse for BUN orders (e.g. Warehouse 40 / HQ).",
+    )
+    bun_picking_type_id = fields.Many2one(
+        "stock.picking.type",
+        string="BUN Outgoing Picking Type",
+        domain="[('code', '=', 'outgoing')]",
+        help="Optional dedicated outgoing picking type for BUN/portal deliveries.",
+    )
+    bun_monthly_sale_order_id = fields.Many2one(
+        "sale.order",
+        string="Monthly Bundles Sale Order",
+        help="Used only in 'Delivery Picking Only' mode to link delivered quantities for monthly invoicing without creating a second delivery.",
+    )
+    bun_auto_validate_delivery = fields.Boolean(
+        string="Auto-Validate BUN Deliveries",
+        default=True,
+        help="If enabled, validates BUN deliveries out of Monta/Stock automatically on Monta's shipped date (when stock is sufficient). If disabled, leaves them Ready.",
+    )
+    bun_start_date = fields.Datetime(
+        string="BUN Import Start Date",
+        default="2026-12-01 00:00:00",
+        help="Only orders shipped on or after this timestamp are imported (default: 2026-12-01 00:00:00; November is already booked).",
+    )
+    bun_last_sync = fields.Datetime(
+        string="Last Successful BUN Sync",
+        readonly=True,
+    )
+    bun_first_raw_logged = fields.Boolean(
+        string="First Raw BUN Response Logged",
+        default=False,
+    )
+
+    # Non-BUN Monta Portal Outbound Orders
+    portal_import_enable = fields.Boolean(
+        string="Import Other Monta-Originated Orders",
+        default=False,
+        help="Also book deliveries out of Monta/Stock for shipped orders entered directly in Monta Portal that have no matching Odoo order.",
+    )
+    portal_auto_validate_delivery = fields.Boolean(
+        string="Auto-Validate Portal Deliveries",
+        default=False,
+        help="Validate Monta Portal deliveries automatically (if stock is available) or leave them Ready for review.",
+    )
+    portal_default_partner_id = fields.Many2one(
+        "res.partner",
+        string="Default Portal Order Partner",
+        help="Fallback contact for Monta Portal orders when customer email does not match an Odoo contact.",
+    )
+
+    # -------------------------
     # Singleton helpers
     # -------------------------
     @api.model
@@ -298,5 +415,24 @@ class MontaConfig(models.Model):
                 ),
                 "type": "warning" if duplicates else "success",
                 "sticky": bool(duplicates),
+            },
+        }
+
+    def action_run_bun_import_now(self):
+        """Manual trigger button in Monta Configuration to run shipped BUN / Portal outbound import."""
+        self.ensure_one()
+        summary = self.env["monta.outbound.import.service"].sudo().run_outbound_import()
+        has_err = bool(summary.get("errors"))
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("Monta BUN / Outbound Import"),
+                "message": _(
+                    "Fetched: %(fetched)d | Created: %(created)d | Skipped (Existing): %(skipped_existing)d | Errors: %(errors)d",
+                    **summary,
+                ),
+                "type": "warning" if has_err else "success",
+                "sticky": has_err,
             },
         }

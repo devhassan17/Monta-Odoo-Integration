@@ -23,9 +23,16 @@
         <field name="model">monta.config</field>
         <field name="arch" type="xml">
             <form string="Monta Configuration">
+                <header>
+                    <button name="action_run_bun_import_now"
+                            type="object"
+                            string="Run BUN Import Now"
+                            class="btn-primary"/>
+                </header>
                 <sheet>
                     <group>
                         <group string="API Credentials">
+                            <field name="enabled" widget="boolean_toggle"/>
                             <field name="base_url"/>
                             <field name="username"/>
                             <field name="password" password="True"/>
@@ -66,9 +73,56 @@
                                     colspan="2"/>
                         </group>
                     </group>
+
+                    <notebook>
+                        <page string="Bundles (BUN) &amp; Outbound Import" name="bun_outbound_import">
+                            <group>
+                                <group string="Bundles (BUN) Import">
+                                    <field name="bun_import_enable" widget="boolean_toggle"/>
+                                    <field name="bun_booking_mode"/>
+                                    <field name="bun_prefix"/>
+                                    <field name="bun_company_id"/>
+                                    <field name="bun_partner_id"/>
+                                    <field name="bun_pricelist_id"/>
+                                    <field name="bun_payment_term_id"/>
+                                    <field name="bun_monthly_sale_order_id"
+                                           invisible="bun_booking_mode != 'picking_to_monthly_so'"/>
+                                </group>
+                                <group string="Products, Taxes &amp; Warehouse">
+                                    <field name="bun_transport_product_id"/>
+                                    <field name="bun_coffee_tax_id"/>
+                                    <field name="bun_transport_tax_id"/>
+                                    <field name="bun_location_id"/>
+                                    <field name="bun_warehouse_id"/>
+                                    <field name="bun_picking_type_id"/>
+                                    <field name="bun_auto_validate_delivery" widget="boolean_toggle"/>
+                                    <field name="bun_start_date"/>
+                                    <field name="bun_last_sync" readonly="1"/>
+                                </group>
+                            </group>
+                            <group string="Other Monta-Originated (Portal) Outbound Orders">
+                                <group>
+                                    <field name="portal_import_enable" widget="boolean_toggle"/>
+                                    <field name="portal_auto_validate_delivery" widget="boolean_toggle"
+                                           invisible="portal_import_enable == False"/>
+                                </group>
+                                <group>
+                                    <field name="portal_default_partner_id"
+                                           invisible="portal_import_enable == False"/>
+                                </group>
+                            </group>
+                        </page>
+                    </notebook>
                 </sheet>
             </form>
         </field>
+    </record>
+
+    <record id="action_server_monta_run_bun_import" model="ir.actions.server">
+        <field name="name">Monta: Run BUN / Outbound Import Now</field>
+        <field name="model_id" ref="model_monta_config"/>
+        <field name="state">code</field>
+        <field name="code">action = env['monta.config'].get_singleton().action_run_bun_import_now()</field>
     </record>
 
 </odoo>

@@ -6,17 +6,20 @@
         <field name="inherit_id" ref="stock.view_picking_form"/>
         <field name="arch" type="xml">
             <xpath expr="//header" position="inside">
+                <field name="monta_bun_import" invisible="1"/>
                 <button name="action_send_renewal_to_monta" 
                         string="Push to Monta" 
                         type="object" 
                         class="oe_highlight"
-                        invisible="monta_pushed == True or picking_type_code != 'outgoing'"/>
+                        invisible="monta_pushed == True or monta_bun_import == True or picking_type_code != 'outgoing'"/>
             </xpath>
             <xpath expr="//sheet/group" position="after">
                 <group string="Monta Integration" name="monta_integration" invisible="picking_type_code != 'outgoing'">
                     <group>
                         <field name="monta_pushed" readonly="1"/>
+                        <field name="monta_bun_import" readonly="1"/>
                         <field name="monta_webshop_order_id" readonly="1"/>
+                        <field name="monta_eorder_guid" readonly="1" invisible="not monta_eorder_guid"/>
                         <field name="monta_last_push" readonly="1"/>
                     </group>
                     <group>

@@ -60,7 +60,9 @@ class SaleOrderLine(models.Model):
         return res
 
     def _action_launch_stock_rule(self, *args, **kwargs):
-        """Bypass stock rules (prevent picking generation) for subscription orders ONLY in Monta-enabled companies."""
+        """Bypass stock rules (prevent picking generation) for subscription orders ONLY in Monta-enabled companies, or when linking pre-shipped BUN deliveries."""
+        if self.env.context.get("monta_skip_stock_rule"):
+            return True
         sub_lines = self.env['sale.order.line']
         normal_lines = self.env['sale.order.line']
         Config = self.env['monta.config'].sudo()

@@ -13,6 +13,14 @@ class StockPicking(models.Model):
     monta_pushed = fields.Boolean(string="Pushed to Monta", default=False, copy=False)
     monta_webshop_order_id = fields.Char(string="Monta Webshop Order ID", copy=False, index=True)
     monta_last_push = fields.Datetime(string="Monta Last Push", copy=False)
+    monta_bun_import = fields.Boolean(
+        string="Imported from Monta (BUN/Portal)",
+        default=False,
+        copy=False,
+        index=True,
+    )
+    monta_eorder_guid = fields.Char(string="Monta Eorder GUID", copy=False, index=True)
+    monta_eorder_id = fields.Integer(string="Monta Eorder ID", copy=False, index=True)
 
     monta_status = fields.Char(string="Monta Status", copy=False, index=True)
     monta_status_code = fields.Char(string="Monta Status Code", copy=False)
@@ -30,6 +38,11 @@ class StockPicking(models.Model):
     def _is_monta_push_eligible(self):
         """Check if this picking should be pushed to Monta."""
         self.ensure_one()
+        if self.env.context.get("monta_skip_push"):
+            return False
+        if self.monta_bun_import or (self.sale_id and self.sale_id.monta_bun_import):
+            _logger.info("[Monta Eligible] %s: Monta-imported (BUN/Portal) order -- never push back to Monta.", self.name)
+            return False
         if self.picking_type_code != 'outgoing':
             _logger.debug("[Monta Eligible] %s: NOT outgoing -- skip.", self.name)
             return False
@@ -42,6 +55,9 @@ class StockPicking(models.Model):
         cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
         if not cfg:
             _logger.info("[Monta Eligible] %s: no Monta config for company %s -- skip.", self.name, self.company_id.name)
+            return False
+        if cfg.bun_picking_type_id and self.picking_type_id.id == cfg.bun_picking_type_id.id:
+            _logger.info("[Monta Eligible] %s: uses BUN picking type -- never push back to Monta.", self.name)
             return False
         if self.sale_id.name and self.sale_id.name.startswith("BC"):
             _logger.debug("[Monta Eligible] %s: BC order -- skip.", self.name)
@@ -478,6 +494,8 @@ class StockPicking(models.Model):
     def action_cancel(self):
         res = super(StockPicking, self).action_cancel()
         for picking in self:
+            if picking.monta_bun_import or (picking.sale_id and picking.sale_id.monta_bun_import):
+                continue
             if picking.monta_pushed:
                 # Attempt to cancel in Monta if pushed
                 try:

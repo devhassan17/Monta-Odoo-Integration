@@ -36,6 +36,7 @@ class SaleOrder(models.Model):
         # 1. Sync Sale Orders (Initial deliveries)
         domain = [
             ("state", "in", ["sale", "done"]), 
+            ("monta_bun_import", "=", False),
             ("create_date", ">", cutoff),
             ("monta_status", "not in", ("Delivered", "delivered", "Cancelled", "cancelled", "Error", "error", "Blocked", "blocked")),
         ]
@@ -47,12 +48,19 @@ class SaleOrder(models.Model):
         pick_domain = [
             ("picking_type_code", "=", "outgoing"),
             ("monta_pushed", "=", True),
+            ("monta_bun_import", "=", False),
             ("create_date", ">", cutoff),
             ("monta_status", "not in", ("Delivered", "delivered", "Cancelled", "cancelled", "Error", "error", "Blocked", "blocked")),
         ]
         pickings = self.env["stock.picking"].search(pick_domain, limit=batch_limit, order="write_date desc")
         _logger.info("[Monta] Cron sync starting for %d pickings", len(pickings))
         pickings._monta_sync_batch()
+
+        # 3. Pull Monta-originated shipped outbound orders (BUN & Portal)
+        try:
+            self.env["monta.outbound.import.service"].sudo().run_outbound_import()
+        except Exception:
+            _logger.exception("[Monta] Outbound/BUN import failed inside cron_monta_sync_status")
         
         _logger.info("[Monta] Cron sync finished")
         return True
@@ -280,6 +288,7 @@ class StockPicking(models.Model):
         domain = [
             ("picking_type_code", "=", "outgoing"),
             ("monta_pushed", "=", True),
+            ("monta_bun_import", "=", False),
             ("monta_status", "not in", ["Shipped", "Delivered"]),
         ]
         pickings = self.search(domain, limit=batch_limit, order="write_date desc")

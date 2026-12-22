@@ -33,6 +33,18 @@ class SaleOrder(models.Model):
     monta_last_push = fields.Datetime(copy=False)
     monta_needs_sync = fields.Boolean(default=False, copy=False)
     monta_retry_count = fields.Integer(default=0, copy=False)
+    monta_bun_import = fields.Boolean(
+        string="Imported from Monta (BUN/Portal)",
+        default=False,
+        copy=False,
+        index=True,
+        help="True for orders imported from Monta after shipping (e.g. Bundles BUN). Must never be pushed back to Monta.",
+    )
+    monta_eorder_guid = fields.Char(
+        string="Monta Eorder GUID",
+        copy=False,
+        index=True,
+    )
 
 
     # ---------------------------------------------------------
@@ -423,7 +435,7 @@ class SaleOrder(models.Model):
     def _monta_create(self):
         self.ensure_one()
 
-        if self.name and self.name.startswith("BC"):
+        if self.monta_bun_import or (self.name and self.name.startswith("BC")):
             self.with_context(skip_monta_write_hook=True).write({"monta_needs_sync": False})
             return
 
@@ -553,7 +565,7 @@ class SaleOrder(models.Model):
 
         if needs_sync:
             for order in self:
-                if order.name and order.name.startswith("BC"):
+                if order.monta_bun_import or (order.name and order.name.startswith("BC")):
                     continue
                 if order.monta_sync_state == "sent":
                     continue
@@ -575,6 +587,8 @@ class SaleOrder(models.Model):
     def action_cancel(self):
         res = super().action_cancel()
         for order in self:
+            if order.monta_bun_import:
+                continue
             if order._is_company_allowed():
                 order._monta_delete(note="Cancelled")
         return res
@@ -588,6 +602,8 @@ class SaleOrder(models.Model):
         Supports force send using context key: force_send_to_monta=True
         """
         for order in self:
+            if order.monta_bun_import:
+                continue
             if not order._is_company_allowed():
                 continue
 
