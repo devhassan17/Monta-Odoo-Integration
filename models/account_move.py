@@ -133,6 +133,13 @@ class AccountMove(models.Model):
                     _logger.info("[Monta Invoice Hook] Invoice %s: Could not resolve a qualifying subscription SO.", move.name)
                     continue
 
+                if not self._monta_has_valid_mollie_mandate(so):
+                    _logger.info(
+                        "[Monta Invoice Hook] Invoice %s on SO %s skipped — customer lacks a valid Mollie mandate.",
+                        move.name, so.name,
+                    )
+                    continue
+
                 _logger.info(
                     "[Monta Invoice Hook] Invoice %s posted for SO %s -- creating delivery.",
                     move.name, so.name,
@@ -207,22 +214,23 @@ class AccountMove(models.Model):
             _logger.info("[Monta Invoice Hook] No Sale Order found for invoice %s.", move.name)
             return None
 
-        # Must be a subscription SO — regular orders already get Odoo-native delivery at SO confirmation.
-        # plan_id is the most reliable indicator; fall back to is_subscription / subscription_state.
+        # Must be an active in-progress subscription SO (do not ship paused/draft/churned subscriptions)
         f = so._fields
-        is_sub = (
-            ('plan_id' in f and bool(so.plan_id))
-            or ('is_subscription' in f and so.is_subscription)
-            or ('subscription_state' in f and getattr(so, 'subscription_state', '') in (
-                '1_draft', '2_renewal', '3_progress', '4_paused',
-            ))
-        )
+        if 'subscription_state' in f:
+            is_sub = getattr(so, 'subscription_state', '') == '3_progress'
+        else:
+            is_sub = (
+                ('plan_id' in f and bool(so.plan_id))
+                or ('is_subscription' in f and so.is_subscription)
+            )
         if not is_sub:
             _logger.info(
-                "[Monta Invoice Hook] SO %s: not a subscription — skipping "
-                "(Odoo native delivery already handles regular orders).",
+                "[Monta Invoice Hook] SO %s: not an active in-progress subscription — skipping.",
                 so.name,
             )
+            return None
+
+        if so.monta_bun_import:
             return None
 
         # Skip BC orders
@@ -252,10 +260,10 @@ class AccountMove(models.Model):
         Looks for a delivery with origin containing 'Subscription Renewal - {invoice_name}'.
         """
         invoice_ref = move.name if move else "Renewal"
+        # Include cancelled pickings so a manually cancelled renewal delivery is never auto-recreated
         existing = self.env["stock.picking"].sudo().search([
             ("sale_id", "=", so.id),
             ("picking_type_code", "=", "outgoing"),
-            ("state", "!=", "cancel"),
             ("origin", "like", f"Subscription Renewal - {invoice_ref}"),
         ], limit=1)
 

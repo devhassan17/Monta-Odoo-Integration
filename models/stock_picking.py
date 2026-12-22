@@ -26,6 +26,16 @@ class StockPicking(models.Model):
     monta_status_code = fields.Char(string="Monta Status Code", copy=False)
     monta_track_trace = fields.Char(string="Monta Track & Trace", copy=False)
     monta_delivery_date = fields.Date(string="Monta Delivery Date", copy=False)
+    monta_shipped_at = fields.Datetime(
+        string="Monta Shipped Timestamp",
+        copy=False,
+        index=True,
+        help="Exact timestamp when Monta reported this order as Shipped.",
+    )
+    monta_confirm_error = fields.Text(
+        string="Last Monta Confirmation Error",
+        copy=False,
+    )
 
     def _monta_log_not_sent_reason(self, reason):
         """Helper to post plain text chatter logs on picking and Sales Order when skipped/blocked."""
@@ -334,6 +344,170 @@ class StockPicking(models.Model):
                 move.quantity = move.product_uom_qty
         return self.with_context(skip_backorder=True, picking_label_report=False).button_validate()
 
+    def _monta_validate_on_shipped_confirmation(self, webshop_order_id=None, meta=None):
+        """
+        Validate an open Monta-pushed picking once Monta confirms it is Shipped,
+        using Monta's actual shipped quantities and Monta's shipped timestamp.
+        Never drives stock negative silently: if stock in source location is short,
+        leaves the picking open and records the confirmation error.
+        """
+        self.ensure_one()
+        if self.state in ("done", "cancel"):
+            return True
+
+        from collections import defaultdict
+        from ..services.monta_client import MontaClient
+        from ..utils.sku import resolve_sku
+
+        meta = meta or {}
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id) or self.env["monta.config"].sudo().get_singleton()
+        OutboundSvc = self.env["monta.outbound.import.service"].sudo()
+        Log = self.env["monta.sale.log"].sudo()
+
+        ref = (webshop_order_id or self.monta_webshop_order_id or (self.sale_id and self.sale_id.name) or "").strip()
+        order_payload = {}
+        if meta.get("status_raw"):
+            try:
+                parsed_raw = json.loads(meta["status_raw"]) if isinstance(meta["status_raw"], str) else meta["status_raw"]
+                if isinstance(parsed_raw, dict):
+                    order_payload = parsed_raw.get("order") or {}
+            except Exception:
+                order_payload = {}
+        if ref and not order_payload.get("WebshopOrderId"):
+            order_payload["WebshopOrderId"] = ref
+
+        tz_name = (cfg.warehouse_tz if cfg else "Europe/Amsterdam") or "Europe/Amsterdam"
+        raw_shipped_dt = (
+            order_payload.get("Shipped")
+            or order_payload.get("ShippedDate")
+            or meta.get("delivery_date")
+        )
+        shipped_dt = OutboundSvc._parse_monta_dt_to_utc_naive(raw_shipped_dt, tz_name) or fields.Datetime.now()
+        if not self.monta_shipped_at:
+            self.sudo().write({"monta_shipped_at": shipped_dt})
+
+        client = MontaClient(self.env, company=self.company_id)
+        shipped_by_sku = {}
+        try:
+            shipped_by_sku = OutboundSvc.extract_shipped_sku_quantities(client, order_payload)
+        except Exception as exc:
+            _logger.warning("[Monta] Could not fetch colli/lines for %s (%s), falling back to move demand: %s", self.name, ref, exc)
+
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+        if not active_moves:
+            return True
+
+        # Determine target shipped qty per move
+        remaining_sku_pool = dict(shipped_by_sku)
+        move_target_qty = {}
+        for move in active_moves:
+            sku, _src = resolve_sku(move.product_id, env=self.env, allow_synthetic=False)
+            if shipped_by_sku and sku and sku in remaining_sku_pool:
+                avail_shipped = remaining_sku_pool[sku]
+                alloc = min(move.product_uom_qty, avail_shipped) if len(active_moves.filtered(lambda m: m.product_id == move.product_id)) > 1 else avail_shipped
+                move_target_qty[move.id] = max(0.0, float(alloc))
+                remaining_sku_pool[sku] = max(0.0, avail_shipped - alloc)
+            elif shipped_by_sku and sku and sku not in shipped_by_sku:
+                # Line was not shipped by Monta
+                move_target_qty[move.id] = 0.0
+            else:
+                # Fallback when no line-level breakdown was returned
+                move_target_qty[move.id] = move.product_uom_qty
+
+        # Check available on-hand stock at picking.location_id (e.g. location 224)
+        req_by_prod = defaultdict(float)
+        for move in active_moves:
+            q = move_target_qty.get(move.id, 0.0)
+            if q > 0:
+                req_by_prod[move.product_id] += q
+
+        shortages = []
+        for prod, req_q in req_by_prod.items():
+            on_hand = OutboundSvc._get_on_hand_at_location(prod, self.location_id)
+            if on_hand + 1e-6 < req_q:
+                shortages.append(
+                    f"{prod.display_name}: shipped {req_q}, on-hand at {self.location_id.display_name} is {on_hand}"
+                )
+
+        if shortages:
+            err = f"Cannot auto-validate shipped picking {self.name} ({ref}) — insufficient stock: " + "; ".join(shortages)
+            self.sudo().write({"monta_confirm_error": err})
+            Log.log_event(
+                name=f"Shipped Picking Validation Blocked [{self.name}]",
+                payload={"picking": self.name, "monta_ref": ref, "shortages": shortages},
+                level="error",
+                sale_order=self.sale_id,
+                picking=self,
+                category="shipment_confirm",
+            )
+            if "monta.confirmation.retry" in self.env:
+                self.env["monta.confirmation.retry"].sudo().record_failure(
+                    picking=self,
+                    operation_type="shipment_confirm",
+                    monta_ref=ref,
+                    error_message=err,
+                    payload={"meta": meta},
+                )
+            return False
+
+        try:
+            self._monta_ensure_untracked_products()
+            is_short_shipment = False
+            for move in active_moves:
+                tgt = move_target_qty.get(move.id, move.product_uom_qty)
+                if tgt + 1e-6 < move.product_uom_qty:
+                    is_short_shipment = True
+                move.sudo().quantity = tgt
+
+            res = self.sudo().with_context(
+                skip_backorder=not is_short_shipment,
+                picking_label_report=False,
+                monta_skip_push=True,
+            ).button_validate()
+            # If Odoo returned a backorder confirmation wizard dict on a short shipment, process it automatically
+            if isinstance(res, dict) and res.get("res_model") == "stock.backorder.confirmation":
+                wiz_id = res.get("res_id")
+                wiz = (
+                    self.env["stock.backorder.confirmation"].sudo().browse(wiz_id)
+                    if wiz_id
+                    else self.env["stock.backorder.confirmation"].sudo().with_context(res.get("context") or {}).create({
+                        "pick_ids": [(4, self.id)],
+                    })
+                )
+                wiz.process()
+
+            self.sudo().write({
+                "date_done": shipped_dt,
+                "monta_confirm_error": False,
+            })
+            self.move_ids.filtered(lambda m: m.state == "done").sudo().write({"date": shipped_dt})
+            if self.move_line_ids:
+                self.move_line_ids.filtered(lambda ml: ml.state == "done").sudo().write({"date": shipped_dt})
+
+            if "monta.confirmation.retry" in self.env:
+                self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "shipment_confirm")
+            return True
+        except Exception as exc:
+            err = f"Validation error on shipped picking {self.name} ({ref}): {exc}"
+            self.sudo().write({"monta_confirm_error": err})
+            Log.log_event(
+                name=f"Shipped Picking Validation Error [{self.name}]",
+                payload={"picking": self.name, "monta_ref": ref, "error": str(exc)},
+                level="error",
+                sale_order=self.sale_id,
+                picking=self,
+                category="shipment_confirm",
+            )
+            if "monta.confirmation.retry" in self.env:
+                self.env["monta.confirmation.retry"].sudo().record_failure(
+                    picking=self,
+                    operation_type="shipment_confirm",
+                    monta_ref=ref,
+                    error_message=err,
+                    payload={"meta": meta},
+                )
+            return False
+
     def action_push_to_monta(self, sale_order=None):
         """Pushes the picking to Monta."""
         self.ensure_one()
@@ -434,8 +608,28 @@ class StockPicking(models.Model):
             if sale_order:
                 sale_order.message_post(body=msg_success)
 
-            # Immediately validate in Odoo so user doesn't have to click it
-            self._monta_auto_validate_immediately()
+            # Change 2: Do NOT validate at creation/push when deferred validation is active
+            # (especially for subscription renewals and deliveries from Monta/Stock 224).
+            is_renewal_picking = is_renewal or is_sub or ("Subscription Renewal" in (self.origin or ""))
+            from_monta_loc = bool(
+                cfg and cfg.bun_location_id and self.location_id.id == cfg.bun_location_id.id
+            )
+            defer_validation = bool(
+                (cfg and cfg.validate_only_on_monta_shipped)
+                or is_renewal_picking
+                or from_monta_loc
+            )
+            if defer_validation:
+                _logger.info(
+                    "[Monta] Deferring validation of %s until Monta confirms Shipped status.",
+                    self.name,
+                )
+                try:
+                    self.action_assign()
+                except Exception:
+                    pass
+            else:
+                self._monta_auto_validate_immediately()
             
             return True
 

@@ -47,6 +47,7 @@
                             <field name="enable_route_filter" widget="boolean_toggle"/>
                             <field name="monta_route_ids" widget="many2many_tags" invisible="enable_route_filter == False"/>
                             <field name="route_filter_skip_subscriptions" widget="boolean_toggle" invisible="enable_route_filter == False"/>
+                            <field name="validate_only_on_monta_shipped" widget="boolean_toggle"/>
                         </group>
 
                         <group string="Website Delivery Settings">

@@ -67,6 +67,12 @@ class MontaConfig(models.Model):
         help="When enabled, the Route Filter is NOT applied to subscription orders (new subscriptions and renewals). "
              "They will always be pushed to Monta regardless of the route configuration.",
     )
+    validate_only_on_monta_shipped = fields.Boolean(
+        string="Validate Deliveries Only on Monta Shipped Confirmation",
+        default=True,
+        help="Keep Monta-pushed deliveries (including PNLMD/OUT subscription renewals) open at push time, "
+             "and validate them with Monta's actual shipped quantities and shipped timestamp once Monta reports Shipped.",
+    )
     # Delivery Options Visibility
     enable_next_day_delivery = fields.Boolean(
         string="Enable Next Day Delivery",

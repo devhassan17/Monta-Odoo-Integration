@@ -45,11 +45,14 @@ class SaleOrder(models.Model):
         orders._monta_sync_batch()
         
         # 2. Sync Pickings (Crucial for Subscription Renewals!)
+        # Always include open pushed pickings (state not in done/cancel) so deferred renewals validate reliably.
         pick_domain = [
             ("picking_type_code", "=", "outgoing"),
             ("monta_pushed", "=", True),
             ("monta_bun_import", "=", False),
             ("create_date", ">", cutoff),
+            "|",
+            ("state", "not in", ("done", "cancel")),
             ("monta_status", "not in", ("Delivered", "delivered", "Cancelled", "cancelled", "Error", "error", "Blocked", "blocked")),
         ]
         pickings = self.env["stock.picking"].search(pick_domain, limit=batch_limit, order="write_date desc")
@@ -171,15 +174,13 @@ class SaleOrder(models.Model):
                     }
                     base_pickings.write(vals_pick)
 
-                    # Auto-validate picking if status indicates shipped
+                    # Auto-validate picking when Monta confirms Shipped / Delivered
                     shipped_lower = (raw_status or "").lower()
+                    is_shipped_now = ("shipped" in shipped_lower) or ("delivered" in shipped_lower) or (status == "shipped") or (status == "delivered")
                     for picking in base_pickings:
-                        if "shipped" in shipped_lower and picking.state not in ("done", "cancel"):
-                            _logger.info("[Monta propagation] Auto-validating picking %s because it is Shipped in Monta", picking.name)
-                            for move in picking.move_ids:
-                                if move.state not in ("done", "cancel"):
-                                    move.quantity = move.product_uom_qty
-                            picking.with_context(skip_backorder=True, picking_label_report=False).button_validate()
+                        if is_shipped_now and picking.state not in ("done", "cancel"):
+                            _logger.info("[Monta propagation] Validating picking %s with Monta shipped quantities", picking.name)
+                            picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
             except Exception as e:
                 _logger.exception("[Monta] SO status propagation to pickings failed for %s: %s", so.name, e)
 
@@ -223,14 +224,15 @@ class SaleOrder(models.Model):
                             "monta_delivery_date": rp_meta.get("delivery_date") or meta.get("delivery_date"),
                         })
 
-                        # Auto-validate if shipped
+                        # Auto-validate renewal picking with Monta shipped quantities & shipped timestamp
                         rp_lower = (rp_display or "").lower()
-                        if "shipped" in rp_lower and rp.state not in ("done", "cancel"):
-                            _logger.info("[Monta] Auto-validating renewal picking %s because it is Shipped in Monta", rp.name)
-                            for move in rp.move_ids:
-                                if move.state not in ("done", "cancel"):
-                                    move.quantity = move.product_uom_qty
-                            rp.with_context(skip_backorder=True, picking_label_report=False).button_validate()
+                        rp_is_shipped = ("shipped" in rp_lower) or ("delivered" in rp_lower) or (rp_status in ("shipped", "delivered"))
+                        if rp_is_shipped and rp.state not in ("done", "cancel"):
+                            _logger.info("[Monta] Validating renewal picking %s with Monta shipped quantities", rp.name)
+                            rp._monta_validate_on_shipped_confirmation(
+                                webshop_order_id=rp.monta_webshop_order_id,
+                                meta=rp_meta,
+                            )
 
                         Snapshot.upsert_for_renewal(
                             so,
@@ -373,15 +375,12 @@ class StockPicking(models.Model):
                         vals_so["monta_delivery_message"] = meta.get("delivery_message")
                     picking.sale_id.write(vals_so)
                 
-                # Auto-validate if shipped
+                # Auto-validate picking with Monta shipped quantities & shipped timestamp
                 shipped_lower = (raw_status or "").lower()
-                if "shipped" in shipped_lower and picking.state not in ("done", "cancel"):
-                    _logger.info("[Monta] Auto-validating picking %s because it is Shipped in Monta", picking.name)
-                    # For Odoo 18, we set quantities on move lines first to avoid backorder prompt
-                    for move in picking.move_ids:
-                        if move.state not in ("done", "cancel"):
-                            move.quantity = move.product_uom_qty
-                    picking.with_context(skip_backorder=True, picking_label_report=False).button_validate()
+                is_shipped_now = ("shipped" in shipped_lower) or ("delivered" in shipped_lower) or (status in ("shipped", "delivered"))
+                if is_shipped_now and picking.state not in ("done", "cancel"):
+                    _logger.info("[Monta] Validating picking %s with Monta shipped quantities", picking.name)
+                    picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
             except Exception as e:
                 _logger.exception("[Monta] Picking %s (%s) -> write/validate failed: %s", picking.name, ref, e)
 

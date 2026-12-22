@@ -78,6 +78,8 @@ class MontaSubscriptionSync(models.Model):
 
         for so in orders:
             try:
+                if not self._monta_has_valid_mollie_mandate(so):
+                    continue
                 # Find renewal invoices with no delivery yet and create them
                 pending_invoices = self._monta_get_unprocessed_renewal_invoices(so)
 
@@ -285,12 +287,18 @@ class MontaSubscriptionSync(models.Model):
         # If a delivery was created by a previous cron run but the Monta push
         # failed (monta_pushed=False), we must NOT create another delivery for
         # the same period — that would produce a duplicate.
+        # ALL outgoing deliveries for this SO (including cancelled ones, so manually
+        # cancelled renewal deliveries are NEVER re-created automatically if the cron is enabled).
         all_outgoing_deliveries = so.picking_ids.filtered(
-            lambda p: p.picking_type_code == "outgoing" and p.state != "cancel"
+            lambda p: p.picking_type_code == "outgoing"
         )
 
         unprocessed = []
         for invoice in renewal_invoices:
+            if getattr(invoice, "payment_state", "") == "reversed":
+                continue
+            if hasattr(invoice, "reversal_move_ids") and invoice.reversal_move_ids:
+                continue
             inv_created = invoice.create_date
             if not inv_created:
                 continue
@@ -357,7 +365,6 @@ class MontaSubscriptionSync(models.Model):
             existing = self.env["stock.picking"].sudo().search([
                 ("sale_id", "=", so.id),
                 ("picking_type_code", "=", "outgoing"),
-                ("state", "!=", "cancel"),
                 ("origin", "like", invoice_ref),
             ], limit=1)
             if existing:
