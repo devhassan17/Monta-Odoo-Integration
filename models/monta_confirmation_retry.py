@@ -157,6 +157,17 @@ class MontaConfirmationRetry(models.Model):
                             ),
                             target_record=picking,
                         )
+                    elif (
+                        operation_type == "outbound_push"
+                        and getattr(cfg, "enable_error_classification_and_tickets", False)
+                        and hasattr(picking, "_monta_create_support_ticket")
+                    ):
+                        picking._monta_create_support_ticket(
+                            kind="push_retry_exhausted",
+                            reason=f"Delivery failed to send to Monta after {new_attempts} automatic retries.",
+                            action_hint="Check the Monta error on the delivery, fix any issue, and click 'Push to Monta'.",
+                            details=error_message,
+                        )
                     else:
                         cfg.notify_alert(
                             subject=f"Monta Retry Exhausted: {picking.name} ({operation_type})",

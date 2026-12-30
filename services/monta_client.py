@@ -28,6 +28,59 @@ class MontaClient:
         timeout = int(cfg.timeout or DEFAULT_TIMEOUT)
         return base, user, pwd, timeout
 
+    @staticmethod
+    def _summarize_payload_for_log(payload):
+        """Return a non-PII one-line summary for Odoo server logs (never logs addresses/emails/phones)."""
+        if not isinstance(payload, dict):
+            return ""
+        parts = []
+        if payload.get("WebshopOrderId"):
+            parts.append(f"WebshopOrderId={payload.get('WebshopOrderId')}")
+        if payload.get("Reference"):
+            parts.append(f"Reference={payload.get('Reference')}")
+        if isinstance(payload.get("Lines"), list):
+            parts.append(f"Lines={len(payload['Lines'])}")
+        return " | ".join(parts)
+
+    @staticmethod
+    def _sanitize_error_body_for_log(body, raw_text=""):
+        """Extract concise non-PII error messages for server logs (strips ConsumerDetails/addresses)."""
+        parts = []
+        if isinstance(body, dict):
+            reasons = body.get("OrderInvalidReasons") or body.get("OrderDeleteInvalidReasons")
+            if isinstance(reasons, list):
+                for r in reasons:
+                    if isinstance(r, dict):
+                        code = r.get("Code", r.get("code"))
+                        msg = (r.get("Message") or r.get("message") or "").strip()
+                        if msg:
+                            parts.append(f"[Code {code}] {msg}" if code is not None else msg)
+                    elif r:
+                        parts.append(str(r).strip())
+            errs = body.get("errors") or body.get("Errors") or body.get("ModelState")
+            if isinstance(errs, dict):
+                for field_name, msgs in errs.items():
+                    if isinstance(msgs, list):
+                        for m in msgs:
+                            parts.append(f"{field_name}: {m}")
+                    elif msgs:
+                        parts.append(f"{field_name}: {msgs}")
+            elif isinstance(errs, list):
+                for e in errs:
+                    parts.append(str(e).strip())
+            if not parts:
+                for k in ("Message", "message", "title", "detail", "error", "note"):
+                    val = body.get(k)
+                    if val and isinstance(val, (str, int, float)):
+                        parts.append(str(val).strip())
+        if parts:
+            return "; ".join(parts)[:300]
+        # Never dump raw JSON containing ConsumerDetails/addresses
+        low = (raw_text or "").lower()
+        if any(k in low for k in ("consumerdetails", "deliveryaddress", "invoiceaddress", "emailaddress", "phonenumber", "postalcode")):
+            return "(error response redacted from server log — see Monta Logs)"
+        return (raw_text or "")[:300]
+
     def request(self, order, method, path, payload=None, headers=None):
         conf = self._conf()
         if not conf:
@@ -42,12 +95,13 @@ class MontaClient:
             req_headers.update(headers)
 
         start = time.time()
-        _logger.info("[Monta API] %s %s | User: %s", method_u, url, user)
-        if payload:
-             import json
-             _logger.info("[Monta API] Request Payload: %s", json.dumps(payload))
+        payload_summary = self._summarize_payload_for_log(payload)
+        if payload_summary:
+            _logger.info("[Monta API] %s %s | User: %s | %s", method_u, url, user, payload_summary)
+        else:
+            _logger.info("[Monta API] %s %s | User: %s", method_u, url, user)
 
-        # Request log
+        # Request log (full payload stays ONLY in monta.sale.log)
         if order:
             try:
                 order._create_monta_log(
@@ -86,12 +140,11 @@ class MontaClient:
             msg = "[Monta API] %s %s | Status: %s | Time: %.2fs" % (method_u, url, resp.status_code, elapsed)
             (_logger.info if resp.ok else _logger.error)(msg)
             if not resp.ok:
-                _logger.error("[Monta API] Error Response Body: %s", resp.text)
-            else:
-                import json
-                _logger.info("[Monta API] Response Body: %s", json.dumps(body))
+                err_summary = self._sanitize_error_body_for_log(body, resp.text or "")
+                if err_summary:
+                    _logger.error("[Monta API] Error Summary: %s", err_summary)
 
-            # Response log
+            # Response log (full body stays ONLY in monta.sale.log)
             if order:
                 try:
                     order._create_monta_log(

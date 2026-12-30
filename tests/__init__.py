@@ -11,5 +11,6 @@ from . import test_step1_parcel_status
 from . import test_step2_no_double_renewals
 from . import test_step3_done_and_cancel
 from . import test_step4_paid_renewals
+from . import test_step5_errors_and_retries
 
 

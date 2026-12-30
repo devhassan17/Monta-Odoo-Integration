@@ -64,6 +64,24 @@
                             <field name="use_fixed_renewal_order_id" widget="boolean_toggle"/>
                             <field name="require_accepted_payment" widget="boolean_toggle"/>
                             <field name="require_accepted_payment_since" invisible="not require_accepted_payment_since"/>
+                            <field name="enable_error_classification_and_tickets" widget="boolean_toggle"/>
+                            <field name="support_ticket_helpdesk_available" invisible="1"/>
+                            <field name="support_ticket_team_ref"
+                                   invisible="not enable_error_classification_and_tickets or not support_ticket_helpdesk_available"/>
+                            <div class="alert alert-info mb-2" role="alert" colspan="2"
+                                 invisible="not enable_error_classification_and_tickets or support_ticket_helpdesk_available">
+                                Odoo Helpdesk is not installed. Internal alerts (Alert Users / Alert Emails) will be used instead of tickets.
+                            </div>
+                            <div class="alert alert-warning mb-2" role="alert" colspan="2"
+                                 invisible="not enable_error_classification_and_tickets or not support_ticket_stage_template_warning">
+                                <field name="support_ticket_stage_template_warning" readonly="1" nolabel="1"/>
+                            </div>
+                            <field name="pending_ticket_after_hours"
+                                   invisible="not enable_error_classification_and_tickets"/>
+                            <field name="pending_ticket_ref" readonly="1"
+                                   invisible="not pending_ticket_ref"/>
+                            <field name="last_auth_alert_at" readonly="1"
+                                   invisible="not last_auth_alert_at"/>
                         </group>
 
                         <group string="Website Delivery Settings">

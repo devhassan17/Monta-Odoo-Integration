@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+from datetime import timedelta
+
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
 
@@ -123,6 +125,58 @@ class MontaConfig(models.Model):
         string="Require Accepted Payment Baseline",
         help="Timestamp when 'Require Accepted Payment for Renewals' was first enabled. "
              "Invoices created before this timestamp are kept off the 'Invoice without coffee' list.",
+    )
+    enable_error_classification_and_tickets = fields.Boolean(
+        string="Smart Push Errors & Support Tickets",
+        default=False,
+        help="When ON: permanent Monta refusals (postcode, street/house number, state, unknown SKU, etc.) "
+             "stop retrying at once and create an internal support ticket without emailing the customer; "
+             "auth/settings errors (401/403, invalid origin, URL guard) send one internal alert; "
+             "deliveries pending too long are grouped into one shared support ticket.",
+    )
+    support_ticket_team_ref = fields.Selection(
+        selection="_selection_helpdesk_teams",
+        string="Support Ticket Team",
+        help="Helpdesk team that receives Monta support tickets (shows 'Team (Company)' for allowed companies only).",
+    )
+    support_ticket_helpdesk_available = fields.Boolean(
+        string="Helpdesk Installed",
+        compute="_compute_support_ticket_team_warnings",
+    )
+    support_ticket_stage_template_warning = fields.Char(
+        string="Helpdesk Stage Email Template Warning",
+        compute="_compute_support_ticket_team_warnings",
+    )
+    pending_ticket_after_hours = fields.Integer(
+        string="Pending Ticket Threshold (Hours)",
+        default=4,
+        help="Create or update the single shared 'N deliveries wait for Monta' ticket once deliveries "
+             "stay pending longer than this many hours (default: 4).",
+    )
+    pending_ticket_id = fields.Integer(
+        string="Pending Deliveries Ticket ID",
+        copy=False,
+        readonly=True,
+    )
+    pending_ticket_ref = fields.Char(
+        string="Pending Deliveries Ticket",
+        copy=False,
+        readonly=True,
+    )
+    pending_ticket_last_updated_at = fields.Datetime(
+        string="Pending Ticket Last Updated At",
+        copy=False,
+        readonly=True,
+    )
+    last_auth_alert_at = fields.Datetime(
+        string="Last Auth/Settings Alert At",
+        copy=False,
+        readonly=True,
+    )
+    last_auth_alert_kind = fields.Char(
+        string="Last Auth/Settings Alert Kind",
+        copy=False,
+        readonly=True,
     )
     # Delivery Options Visibility
     enable_next_day_delivery = fields.Boolean(
@@ -384,6 +438,137 @@ class MontaConfig(models.Model):
                 if not rec.require_accepted_payment_since:
                     super(MontaConfig, rec).write({"require_accepted_payment_since": now})
         return super(MontaConfig, self).write(vals)
+
+    @api.model
+    def _selection_helpdesk_teams(self):
+        """
+        Dynamically list helpdesk.team records as 'Name (Company)' without adding
+        'helpdesk' to module depends. Restricts to allowed_company_ids when configured.
+        """
+        if "helpdesk.team" not in self.env:
+            return []
+        try:
+            Team = self.env["helpdesk.team"].sudo()
+            cfg = self[:1] if self else self.sudo().search([], limit=1)
+            domain = []
+            if cfg and cfg.allowed_company_ids and "company_id" in Team._fields:
+                domain = [("company_id", "in", cfg.allowed_company_ids.ids)]
+            teams = Team.search(domain)
+            sorted_teams = teams.sorted(
+                key=lambda t: (
+                    (t.name or "").lower(),
+                    (t.company_id.name or "").lower() if getattr(t, "company_id", False) else "",
+                    t.id,
+                )
+            )
+            result = []
+            for t in sorted_teams:
+                comp = getattr(t, "company_id", False)
+                label = f"{t.name} ({comp.name})" if comp and comp.name else (t.name or f"Team #{t.id}")
+                result.append((str(t.id), label))
+            return result
+        except Exception:
+            return []
+
+    @api.model
+    def _get_helpdesk_team_first_stage(self, team):
+        """Return the first (lowest sequence) helpdesk.stage for team, or empty recordset."""
+        if not team or "helpdesk.stage" not in self.env:
+            return None
+        try:
+            stages = getattr(team, "stage_ids", False)
+            if stages:
+                return stages.sorted(key=lambda s: (getattr(s, "sequence", 0) or 0, s.id))[:1]
+            Stage = self.env["helpdesk.stage"].sudo()
+            if "team_ids" in Stage._fields:
+                return Stage.search([("team_ids", "in", [team.id])], order="sequence asc, id asc", limit=1)
+            return Stage.search([], order="sequence asc, id asc", limit=1)
+        except Exception:
+            return None
+
+    def _resolve_support_ticket_team(self, company=None):
+        """
+        Resolve the helpdesk.team record for support tickets.
+        If the chosen team belongs to another company than the delivery's company,
+        prefer a same-named team in the delivery's company so company_id matches.
+        """
+        cfg = self.get_singleton()
+        if "helpdesk.team" not in self.env or not cfg or not cfg.support_ticket_team_ref:
+            return None
+        try:
+            team_id = int(cfg.support_ticket_team_ref)
+        except (TypeError, ValueError):
+            return None
+        Team = self.env["helpdesk.team"].sudo()
+        team = Team.browse(team_id)
+        if not team.exists():
+            return None
+        if company and getattr(team, "company_id", False) and team.company_id.id != company.id:
+            if "company_id" in Team._fields:
+                same_name = Team.search([
+                    ("name", "=", team.name),
+                    ("company_id", "=", company.id),
+                ], limit=1)
+                if same_name:
+                    return same_name
+        return team
+
+    @api.depends("support_ticket_team_ref")
+    def _compute_support_ticket_team_warnings(self):
+        has_helpdesk = ("helpdesk.ticket" in self.env) and ("helpdesk.team" in self.env)
+        for rec in self:
+            rec.support_ticket_helpdesk_available = has_helpdesk
+            warning = False
+            if has_helpdesk and rec.support_ticket_team_ref:
+                team = rec._resolve_support_ticket_team()
+                if team:
+                    first_stage = rec._get_helpdesk_team_first_stage(team)
+                    tmpl = getattr(first_stage, "template_id", False) if first_stage else False
+                    if tmpl:
+                        extra = ""
+                        email_to = (getattr(tmpl, "email_to", "") or "").strip()
+                        if email_to and "{{" not in email_to and "${" not in email_to:
+                            extra = f" Static email_to detected ({email_to})."
+                        warning = (
+                            f"First stage '{first_stage.name}' has email template '{tmpl.name}'. "
+                            f"Monta suppresses stage emails and sets no customer/followers on tickets, "
+                            f"but verify no custom automation sends emails on this team.{extra}"
+                        )
+            rec.support_ticket_stage_template_warning = warning
+
+    def notify_settings_alert(self, kind_key, subject, body_text, target_record=None, throttle_hours=4):
+        """
+        Send ONE deduplicated internal alert for Monta credential/configuration issues
+        (HTTP 401/403, Code 2 invalid origin, instance URL guard, missing config).
+        Throttled per kind_key so a batch of 100 orders sends one alert, never 100.
+        """
+        cfg = self.get_singleton()
+        now = fields.Datetime.now()
+        last_at = cfg.last_auth_alert_at
+        last_kind = (cfg.last_auth_alert_kind or "").strip()
+        if (
+            last_at
+            and last_kind == (kind_key or "")
+            and (now - last_at) < timedelta(hours=max(1, int(throttle_hours or 4)))
+        ):
+            return False
+
+        cfg.sudo().write({
+            "last_auth_alert_at": now,
+            "last_auth_alert_kind": kind_key or "settings_error",
+        })
+        cfg.notify_alert(subject=subject, body_text=body_text, target_record=target_record)
+        return True
+
+    def clear_settings_alert(self):
+        """Reset settings/auth alert throttle once Monta accepts a push again."""
+        cfg = self.get_singleton()
+        if cfg and (cfg.last_auth_alert_at or cfg.last_auth_alert_kind):
+            cfg.sudo().write({
+                "last_auth_alert_at": False,
+                "last_auth_alert_kind": False,
+            })
+        return True
 
     def _monta_internal_alert_users(self):
         """Return only active internal Odoo users from alert_user_ids (never portal/customer users)."""

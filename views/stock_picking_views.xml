@@ -7,11 +7,17 @@
         <field name="arch" type="xml">
             <xpath expr="//header" position="inside">
                 <field name="monta_bun_import" invisible="1"/>
+                <field name="monta_ticket_id" invisible="1"/>
                 <button name="action_send_renewal_to_monta" 
                         string="Push to Monta" 
                         type="object" 
                         class="oe_highlight"
                         invisible="monta_pushed == True or monta_bun_import == True or picking_type_code != 'outgoing' or state in ('done', 'cancel') or monta_cancel_state == 'pending'"/>
+                <button name="action_open_monta_ticket"
+                        string="Open Support Ticket"
+                        type="object"
+                        class="btn-secondary"
+                        invisible="not monta_ticket_id"/>
             </xpath>
             <xpath expr="//sheet" position="before">
                 <field name="is_monta_managed_receipt" invisible="1"/>
@@ -75,6 +81,8 @@
                         <field name="monta_delivery_date" readonly="1"/>
                         <field name="monta_push_error" readonly="1" invisible="not monta_push_error"/>
                         <field name="monta_cancel_error" readonly="1" invisible="not monta_cancel_error"/>
+                        <field name="monta_ticket_ref" readonly="1" invisible="not monta_ticket_ref"/>
+                        <field name="monta_ticket_sku" readonly="1" invisible="not monta_ticket_sku"/>
                     </group>
                 </group>
             </xpath>

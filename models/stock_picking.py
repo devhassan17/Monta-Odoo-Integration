@@ -11,13 +11,27 @@ try:
 except ImportError:
     ZoneInfo = None
 
+from html import escape as _stdlib_html_escape
 from odoo import SUPERUSER_ID, api, fields, models, tools, _
+try:
+    from odoo.exceptions import UserError, ValidationError
+except ImportError:
+    class UserError(Exception):
+        pass
+    class ValidationError(Exception):
+        pass
+try:
+    from odoo.tools import html_escape
+except ImportError:
+    def html_escape(text):
+        return _stdlib_html_escape(str(text or ""), quote=True)
 
 _logger = logging.getLogger(__name__)
 
 _EXTRA_SUFFIX_RE = re.compile(r"-EXTRA(\d+)$", re.IGNORECASE)
 _COPY_EXTRA_HINT = "Mark this as an extra delivery to send it again."
 _DAILY_UNSHIPPED_ACTIVITY_SUMMARY = "Monta: Sent deliveries not shipped after 2 business days"
+_MONTA_TICKET_ACTIVITY_SUMMARY = "Monta: New error on existing ticket"
 _CANCEL_NOT_VERIFIED_MARKERS = (
     "not yet verified",
     "not verified",
@@ -29,6 +43,162 @@ _CANCEL_ALREADY_CANCELLED_MARKERS = (
     "reeds geannuleerd",
     "al geannuleerd",
 )
+
+# Real Monta API v6 OrderInvalidReasons codes from Moyee production history (checked FIRST)
+_MONTA_ERROR_CODE_MAP = {
+    2: (
+        "settings",
+        "settings_origin",
+        "Monta origin setting is invalid (Code 2).",
+        "Check the 'Origin' value in Monta Configuration (this is a configuration issue, not an order error).",
+    ),
+    7: (
+        "permanent",
+        "push_postcode",
+        "Invalid or missing postal code (Code 7).",
+        "Check and correct the customer's postal code and country on the delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    9: (
+        "permanent",
+        "push_street",
+        "Invalid or missing house number (Code 9).",
+        "Check and correct the street and house number on the delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    16: (
+        "permanent",
+        "push_sku",
+        "Unknown SKU in Monta (Code 16).",
+        "Verify the product's Internal Reference / Monta SKU matches Monta (or fix the product on the order), then click 'Push to Monta' on the affected deliveries.",
+    ),
+    36: (
+        "permanent",
+        "push_email",
+        "Invalid email address (Code 36).",
+        "Check and correct the customer's email address on the contact/delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    38: (
+        "permanent",
+        "push_postcode",
+        "City and postal code are equal (Code 38).",
+        "Correct the city and postal code on the delivery address (both currently hold the same value), then click 'Push to Monta' on the delivery.",
+    ),
+}
+
+# Field-name classification for ASP.NET {"errors": {"ConsumerDetails.InvoiceAddress.Street": [...]}} (checked SECOND)
+_MONTA_FIELD_TOKEN_RULES = (
+    (
+        {"origin"},
+        "settings",
+        "settings_origin",
+        "Monta origin setting is invalid.",
+        "Check the 'Origin' value in Monta Configuration (this is a configuration issue, not an order error).",
+    ),
+    (
+        {"postalcode", "postal_code", "postcode", "zip", "zipcode"},
+        "permanent",
+        "push_postcode",
+        "Invalid or missing postal code.",
+        "Check and correct the customer's postal code and country on the delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        {"street", "housenumber", "house_number", "housenumberaddition", "city", "countrycode", "country_code", "deliveryaddress", "invoiceaddress", "address"},
+        "permanent",
+        "push_street",
+        "Invalid or missing street / house number / address.",
+        "Check and correct the street, house number, city, or country on the delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        {"state", "statecode", "province", "region", "statename"},
+        "permanent",
+        "push_state",
+        "Missing or invalid state/province.",
+        "Fill in the state/province on the delivery address (required for this destination country), then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        {"sku", "lines", "orderlines", "orderedquantity", "product", "ean"},
+        "permanent",
+        "push_sku",
+        "Unknown or missing product SKU.",
+        "Verify the product's Internal Reference / Monta SKU matches Monta (or fix the product on the order), then click 'Push to Monta' on the affected deliveries.",
+    ),
+    (
+        {"emailaddress", "email"},
+        "permanent",
+        "push_email",
+        "Invalid or missing email address.",
+        "Check and correct the customer's email address on the contact/delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        {"phonenumber", "phone", "firstname", "lastname", "consumerdetails", "shippercode", "shippercodes", "shipperoptions", "currency"},
+        "permanent",
+        "push_data",
+        "Invalid customer or shipping data.",
+        "Review the customer details and shipping options on the order/delivery, fix the invalid value, and click 'Push to Monta'.",
+    ),
+)
+
+# Whole-word message fallback rules (checked THIRD — strictly \b word boundaries so 'state' never matches 'status')
+_MONTA_MESSAGE_WORD_RULES = (
+    (
+        re.compile(r"\b(?:invalid\s+origin|unknown\s+origin|origin\s+(?:is\s+)?(?:invalid|not\s+found|unknown|required))\b", re.IGNORECASE),
+        "settings",
+        "settings_origin",
+        "Monta origin setting is invalid.",
+        "Check the 'Origin' value in Monta Configuration (this is a configuration issue, not an order error).",
+    ),
+    (
+        re.compile(r"\b(?:postal\s*code|postcode|zip\s*code|zipcode|zip)\b", re.IGNORECASE),
+        "permanent",
+        "push_postcode",
+        "Invalid or missing postal code.",
+        "Check and correct the customer's postal code and country on the delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        re.compile(r"\b(?:sku|unknown\s+product|product\s+not\s+found|product\s+does\s+not\s+exist|onbekend\s+product|artikel|ean|order\s*lines?|orderedquantity|missing\s+a\s+real\s+sku|no\s+resolvable\s+components)\b", re.IGNORECASE),
+        "permanent",
+        "push_sku",
+        "Unknown or missing product SKU.",
+        "Verify the product's Internal Reference / Monta SKU matches Monta (or fix the product on the order), then click 'Push to Monta' on the affected deliveries.",
+    ),
+    (
+        re.compile(r"\b(?:state|state\s*code|province|provincie|region)\b", re.IGNORECASE),
+        "permanent",
+        "push_state",
+        "Missing or invalid state/province.",
+        "Fill in the state/province on the delivery address (required for this destination country), then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        re.compile(r"\b(?:street|straat|house\s*number|huisnummer|city|plaats|woonplaats|country\s*code|delivery\s*address|invoice\s*address|adres)\b", re.IGNORECASE),
+        "permanent",
+        "push_street",
+        "Invalid or missing street / house number / address.",
+        "Check and correct the street, house number, city, or country on the delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        re.compile(r"\b(?:e-?mail(?:\s*address)?)\b", re.IGNORECASE),
+        "permanent",
+        "push_email",
+        "Invalid or missing email address.",
+        "Check and correct the customer's email address on the contact/delivery address, then click 'Push to Monta' on the delivery.",
+    ),
+    (
+        re.compile(r"\b(?:phone\s*number|first\s*name|last\s*name|consumer\s*details|shipper\s*code|shipper\s*option|pickup\s*point|currency)\b", re.IGNORECASE),
+        "permanent",
+        "push_data",
+        "Invalid customer or shipping data.",
+        "Review the customer details and shipping options on the order/delivery, fix the invalid value, and click 'Push to Monta'.",
+    ),
+)
+
+_SKU_EXTRACT_PATTERNS = (
+    re.compile(r"\bsku\s*(?:is|=|:)?\s*['\"`]?([A-Za-z0-9][A-Za-z0-9_./-]{1,60})['\"`]?", re.IGNORECASE),
+    re.compile(r"\b(?:product|material|artikel)\s+(?:with\s+sku\s+)?['\"`]([A-Za-z0-9][A-Za-z0-9_./-]{1,60})['\"`]", re.IGNORECASE),
+    re.compile(r"['\"`]([A-Za-z0-9][A-Za-z0-9_./-]{1,60})['\"`]\s+(?:not\s+found|does\s+not\s+exist|is\s+unknown|is\s+invalid)", re.IGNORECASE),
+)
+_SKU_STOPWORDS = frozenset({
+    "sku", "is", "not", "found", "unknown", "invalid", "missing", "required",
+    "product", "does", "exist", "the", "a", "an", "for", "with", "in", "on", "of", "to",
+})
 
 
 def _monta_lock_key_int64(tag, value):
@@ -123,6 +293,38 @@ class StockPicking(models.Model):
     )
     monta_push_last_error_kind = fields.Char(
         string="Monta Last Pending Error Kind",
+        copy=False,
+    )
+    monta_push_first_failed_at = fields.Datetime(
+        string="Monta Push First Failed At",
+        copy=False,
+        index=True,
+    )
+    monta_push_needs_get_check = fields.Boolean(
+        string="Monta Push Needs GET Check",
+        default=False,
+        copy=False,
+    )
+    monta_ticket_id = fields.Integer(
+        string="Monta Support Ticket ID",
+        copy=False,
+        index=True,
+    )
+    monta_ticket_ref = fields.Char(
+        string="Monta Support Ticket",
+        copy=False,
+    )
+    monta_ticket_kind = fields.Char(
+        string="Monta Ticket Kind",
+        copy=False,
+    )
+    monta_ticket_sku = fields.Char(
+        string="Monta Ticket SKU",
+        copy=False,
+        index=True,
+    )
+    monta_ticket_last_reason = fields.Text(
+        string="Monta Ticket Last Reason",
         copy=False,
     )
     monta_bun_import = fields.Boolean(
@@ -925,14 +1127,17 @@ class StockPicking(models.Model):
         record_retry=False,
     ):
         self.ensure_one()
-        self.sudo().write({
+        write_vals = {
             "monta_pushed": False,
             "monta_push_state": "error",
             "monta_push_error": error_msg,
             "monta_push_attempts": 0,
             "monta_push_next_retry_at": False,
             "monta_push_last_error_kind": False,
-        })
+        }
+        if "monta_push_first_failed_at" in self._fields:
+            write_vals["monta_push_first_failed_at"] = False
+        self.sudo().write(write_vals)
         if webshop_order_id and sale_order:
             Status = self.env["monta.order.status"].sudo()
             vals_err = {
@@ -948,9 +1153,9 @@ class StockPicking(models.Model):
                 Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_err)
 
         msg = f"❌ Monta Integration: Delivery {self.name} not sent to Monta: {error_msg}"
-        self.message_post(body=msg)
+        self.message_post(body=msg, subtype_xmlid="mail.mt_note")
         if sale_order:
-            sale_order.message_post(body=msg)
+            sale_order.message_post(body=msg, subtype_xmlid="mail.mt_note")
 
         if "monta.sale.log" in self.env:
             try:
@@ -974,10 +1179,911 @@ class StockPicking(models.Model):
             )
 
     @api.model
+    def _monta_parse_error_items(cls, body):
+        """
+        Parse Monta error responses in BOTH formats:
+          1. OrderInvalidReasons: [{"Code": 7, "Message": "..."}]
+          2. ASP.NET dict errors: {"errors": {"ConsumerDetails.InvoiceAddress.Street": ["..."]}}
+             (also Errors / ModelState dicts, list errors, and top-level Message/title/detail/error/note).
+        Returns list of dicts: [{"code": int|None, "field": str|None, "message": str}, ...].
+        Never includes ConsumerDetails/address dict dumps.
+        """
+        items = []
+        if not body:
+            return items
+
+        def _parse_int(val):
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+
+        if isinstance(body, dict):
+            # Format 1: OrderInvalidReasons (and OrderDeleteInvalidReasons)
+            for list_key in ("OrderInvalidReasons", "OrderDeleteInvalidReasons"):
+                val = body.get(list_key)
+                if isinstance(val, list):
+                    for entry in val:
+                        if isinstance(entry, dict):
+                            code = _parse_int(entry.get("Code", entry.get("code", entry.get("ErrorCode"))))
+                            msg = str(entry.get("Message") or entry.get("message") or "").strip()
+                            fld = str(entry.get("Field") or entry.get("field") or "").strip() or None
+                            if msg or code is not None:
+                                items.append({"code": code, "field": fld, "message": msg})
+                        elif entry:
+                            items.append({"code": None, "field": None, "message": str(entry).strip()})
+
+            # Format 2: ASP.NET dict errors / Errors / ModelState: {field_name: [messages]}
+            for err_key in ("errors", "Errors", "ModelState", "modelState"):
+                val = body.get(err_key)
+                if isinstance(val, dict):
+                    for field_name, msgs in val.items():
+                        fname = str(field_name or "").strip() or None
+                        if isinstance(msgs, list):
+                            for m in msgs:
+                                s = str(m or "").strip()
+                                if s or fname:
+                                    items.append({"code": None, "field": fname, "message": s})
+                        elif msgs:
+                            items.append({"code": None, "field": fname, "message": str(msgs).strip()})
+                elif isinstance(val, list):
+                    for entry in val:
+                        if isinstance(entry, dict):
+                            code = _parse_int(entry.get("Code", entry.get("code")))
+                            msg = str(entry.get("Message") or entry.get("message") or entry.get("Error") or "").strip()
+                            fld = str(entry.get("Field") or entry.get("field") or "").strip() or None
+                            if msg or code is not None:
+                                items.append({"code": code, "field": fld, "message": msg})
+                        elif entry:
+                            items.append({"code": None, "field": None, "message": str(entry).strip()})
+
+            # Top-level fallback messages (only if no structured items found, or add note/error)
+            if not items:
+                top_code = _parse_int(body.get("Code", body.get("code")))
+                for mk in ("Message", "message", "detail", "Detail", "error", "Error", "note", "title", "Title", "raw"):
+                    mv = body.get(mk)
+                    if mv and isinstance(mv, (str, int, float)):
+                        s = str(mv).strip()
+                        if s:
+                            items.append({"code": top_code, "field": None, "message": s})
+                            break
+        elif isinstance(body, list):
+            for entry in body:
+                if isinstance(entry, dict):
+                    code = _parse_int(entry.get("Code", entry.get("code")))
+                    msg = str(entry.get("Message") or entry.get("message") or "").strip()
+                    if msg or code is not None:
+                        items.append({"code": code, "field": None, "message": msg})
+                elif entry:
+                    items.append({"code": None, "field": None, "message": str(entry).strip()})
+        else:
+            s = str(body).strip()
+            if s:
+                items.append({"code": None, "field": None, "message": s})
+
+        return items
+
+    @api.model
+    def _monta_format_sanitized_error(cls, status, body, fallback=""):
+        """Format a concise, PII-free error string from status + body."""
+        items = cls._monta_parse_error_items(body)
+        parts = []
+        for it in items:
+            code = it.get("code")
+            fld = it.get("field")
+            msg = (it.get("message") or "").strip()
+            if code is not None and msg:
+                parts.append(f"[Code {code}] {msg}")
+            elif code is not None:
+                parts.append(f"[Code {code}]")
+            elif fld and msg:
+                parts.append(f"{fld}: {msg}")
+            elif msg:
+                parts.append(msg)
+            elif fld:
+                parts.append(fld)
+        text = "; ".join(parts).strip() or (fallback or "").strip()
+        # Strip any accidental raw JSON PII blob (keep ASP.NET field names like ConsumerDetails.InvoiceAddress.Street)
+        if any(k in text.lower() for k in ('"consumerdetails":', '"deliveryaddress":', '"invoiceaddress":')):
+            text = "Monta API returned an error (details in Monta Logs)."
+        if len(text) > 500:
+            text = text[:497] + "..."
+        if status:
+            return f"HTTP {status}: {text}" if text else f"HTTP {status}"
+        return text or "Unknown Monta error"
+
+    def _monta_extract_unknown_sku(self, error_items, payload=None):
+        """
+        Extract the offending SKU for Correction 3 (one open ticket per unknown SKU).
+        Checks:
+          1. Known SKUs from payload['Lines'] (or picking moves) appearing in Monta's message.
+          2. Regex extraction after 'SKU' or quoted product codes in Monta's message.
+          3. Single-SKU fallback if the delivery only has one distinct SKU.
+        """
+        candidate_skus = []
+        if isinstance(payload, dict) and isinstance(payload.get("Lines"), list):
+            for ln in payload["Lines"]:
+                s = str((ln or {}).get("Sku") or "").strip()
+                if s and s not in candidate_skus:
+                    candidate_skus.append(s)
+        if not candidate_skus and self and len(self) == 1:
+            try:
+                from ..utils.sku import resolve_sku
+                for m in self.move_ids:
+                    if m.product_id:
+                        s, _src = resolve_sku(m.product_id, env=self.env, allow_synthetic=False)
+                        if s and s not in candidate_skus:
+                            candidate_skus.append(s)
+            except Exception:
+                pass
+
+        messages = [str(it.get("message") or "") for it in (error_items or []) if it.get("message")]
+        combined = " ; ".join(messages)
+
+        # 1. Exact match against one of the delivery's SKUs mentioned in Monta's error text
+        if combined and candidate_skus:
+            for sku in sorted(candidate_skus, key=len, reverse=True):
+                if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(sku)}(?![A-Za-z0-9_.-])", combined, re.IGNORECASE):
+                    return sku
+
+        # 2. Extract SKU directly from Monta's message text
+        for msg in messages:
+            for pat in _SKU_EXTRACT_PATTERNS:
+                m = pat.search(msg)
+                if m:
+                    tok = (m.group(1) or "").strip(".,;:'\"`()[]{}")
+                    if tok and tok.lower() not in _SKU_STOPWORDS:
+                        return tok
+
+        # 3. Single-SKU delivery fallback
+        if len(candidate_skus) == 1:
+            return candidate_skus[0]
+        return None
+
+    def _monta_classify_push_error(self, status, body, payload=None):
+        """
+        Classify a failed POST /order (or local pre-flight error) into:
+          - 'settings'  : our own config/credentials (401, 403, Code 2 origin invalid,
+                          Blocked: instance URL guard, Blocked: company not allowed, Monta not configured)
+                          -> ONE internal alert, NO ticket per order.
+          - 'temporary' : timeout/network (0), 408, 429, 5xx -> retry with backoff.
+          - 'permanent' : clear refusal -> stop at once, NO retry, create support ticket.
+
+        Classification priority for 4xx refusals (Corrections 1 & 2):
+          1. Code first (7 postcode, 9 house number, 16 unknown SKU, 36 email, 38 city==postcode, 2 origin)
+          2. Field name second (from ASP.NET {"errors": {"ConsumerDetails.InvoiceAddress.Street": [...]}})
+          3. Whole words in Message third (\bstate\b never matches 'status')
+          4. Unknown 4xx -> permanent ('push_unknown_refusal'), stop at once + ticket.
+        """
+        sanitized = self._monta_format_sanitized_error(status, body)
+        items = self._monta_parse_error_items(body)
+        all_text_low = " ".join(
+            (str(it.get("field") or "") + " " + str(it.get("message") or ""))
+            for it in items
+        ).lower()
+        if isinstance(body, dict):
+            all_text_low += " " + str(body.get("note") or "").lower() + " " + str(body.get("error") or "").lower()
+
+        # 0. Auth / local config / guard errors (Correction 5)
+        if status in (401, 403):
+            return {
+                "category": "settings",
+                "kind": f"auth_{status}",
+                "plain_reason": f"Monta refused our API login (HTTP {status}).",
+                "action_hint": "Check Username and Password in Monta Configuration (this is a login issue, not an order error).",
+                "sanitized_detail": sanitized,
+                "sku": None,
+            }
+        if status == 0:
+            if "blocked: instance url guard" in all_text_low:
+                return {
+                    "category": "settings",
+                    "kind": "settings_url_guard",
+                    "plain_reason": "Sending is blocked by Allowed Odoo Base URLs (instance URL guard).",
+                    "action_hint": "Check 'Allowed Odoo Base URLs' in Monta Configuration (this is our setting, not an order error).",
+                    "sanitized_detail": sanitized,
+                    "sku": None,
+                }
+            if "blocked: company not allowed" in all_text_low:
+                return {
+                    "category": "settings",
+                    "kind": "settings_company_guard",
+                    "plain_reason": "Sending is blocked because the company is not in Allowed Companies.",
+                    "action_hint": "Check 'Allowed Companies' in Monta Configuration.",
+                    "sanitized_detail": sanitized,
+                    "sku": None,
+                }
+            if "monta not configured" in all_text_low or "monta configuration missing" in all_text_low:
+                return {
+                    "category": "settings",
+                    "kind": "settings_not_configured",
+                    "plain_reason": "Monta is not configured or is disabled for this company.",
+                    "action_hint": "Check Monta Configuration (Enabled, Base URL, Credentials, Allowed Companies).",
+                    "sanitized_detail": sanitized,
+                    "sku": None,
+                }
+
+        # 1. Temporary / transient errors
+        if status in (0, 408, 429) or (isinstance(status, int) and status >= 500):
+            return {
+                "category": "temporary",
+                "kind": self._monta_classify_pending_error_kind(status_code=status),
+                "plain_reason": f"Temporary connection or server issue with Monta ({sanitized}).",
+                "action_hint": "Odoo will retry automatically with the same order number.",
+                "sanitized_detail": sanitized,
+                "sku": None,
+            }
+
+        # 2. Priority 1: Monta OrderInvalidReasons Code FIRST
+        for it in items:
+            code = it.get("code")
+            if code in _MONTA_ERROR_CODE_MAP:
+                cat, kind, plain, hint = _MONTA_ERROR_CODE_MAP[code]
+                sku = self._monta_extract_unknown_sku(items, payload=payload) if kind == "push_sku" else None
+                return {
+                    "category": cat,
+                    "kind": kind,
+                    "plain_reason": plain,
+                    "action_hint": hint,
+                    "sanitized_detail": sanitized,
+                    "sku": sku,
+                }
+
+        # 3. Priority 2: Field name SECOND (ASP.NET {"errors": {"ConsumerDetails.InvoiceAddress.Street": [...]}})
+        for it in items:
+            fld = (it.get("field") or "").strip()
+            if not fld:
+                continue
+            tokens = [t.lower() for t in re.split(r"[.\[\]\s]+", fld) if t]
+            # Check leaf field name first (most specific, e.g. 'Street' before 'InvoiceAddress')
+            for tok in reversed(tokens):
+                for token_set, cat, kind, plain, hint in _MONTA_FIELD_TOKEN_RULES:
+                    if tok in token_set:
+                        sku = self._monta_extract_unknown_sku(items, payload=payload) if kind == "push_sku" else None
+                        return {
+                            "category": cat,
+                            "kind": kind,
+                            "plain_reason": plain,
+                            "action_hint": hint,
+                            "sanitized_detail": sanitized,
+                            "sku": sku,
+                        }
+
+        # 4. Priority 3: Whole-word matching in Message THIRD
+        msg_text = " ; ".join(str(it.get("message") or "") for it in items if it.get("message"))
+        if msg_text:
+            for pattern, cat, kind, plain, hint in _MONTA_MESSAGE_WORD_RULES:
+                if pattern.search(msg_text):
+                    sku = self._monta_extract_unknown_sku(items, payload=payload) if kind == "push_sku" else None
+                    return {
+                        "category": cat,
+                        "kind": kind,
+                        "plain_reason": plain,
+                        "action_hint": hint,
+                        "sanitized_detail": sanitized,
+                        "sku": sku,
+                    }
+
+        # 5. Unknown 4xx refusal -> stop at once + create ticket
+        return {
+            "category": "permanent",
+            "kind": "push_unknown_refusal",
+            "plain_reason": f"Monta refused this order with an unrecognized error ({sanitized}).",
+            "action_hint": "Review the Monta error message, correct the order/address/product if needed, and click 'Push to Monta' on the delivery (or contact IT/Monta).",
+            "sanitized_detail": sanitized,
+            "sku": None,
+        }
+
+    # ------------------------------------------------------------------
+    # Support Ticket Helpers (reusable for Steps 5, 6, and 7 — no helpdesk depends)
+    # ------------------------------------------------------------------
+    def _monta_ticket_is_open(self, ticket):
+        """Return True if ticket exists and its stage is NOT folded (note: 'Solved' may be unfolded!)."""
+        if not ticket:
+            return False
+        try:
+            if not ticket.exists():
+                return False
+            stage = getattr(ticket, "stage_id", False)
+            if stage and bool(getattr(stage, "fold", False)):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _monta_schedule_ticket_followup_activity(self, ticket, note_text):
+        """
+        Correction 6: When a new error is added to an existing open ticket (e.g. sitting in
+        an unfolded 'Solved - waiting for customer' stage), schedule ONE Odoo To-Do activity
+        for the assigned user — ONLY if no open activity of ours exists on that ticket.
+        """
+        if not ticket or "mail.activity" not in self.env:
+            return False
+        try:
+            with self.env.cr.savepoint():
+                assigned_user = getattr(ticket, "user_id", False)
+                if not assigned_user:
+                    return False
+                if not getattr(assigned_user, "active", True) or bool(getattr(assigned_user, "share", False)):
+                    return False
+                if hasattr(assigned_user, "has_group") and not assigned_user.has_group("base.group_user"):
+                    return False
+
+                Activity = self.env["mail.activity"].sudo()
+                existing = Activity.search([
+                    ("res_model", "=", "helpdesk.ticket"),
+                    ("res_id", "=", ticket.id),
+                    ("summary", "=", _MONTA_TICKET_ACTIVITY_SUMMARY),
+                ], limit=1)
+                if existing:
+                    return False
+
+                if hasattr(ticket, "activity_schedule"):
+                    ticket.sudo().with_context(
+                        mail_activity_quick_update=True,
+                        mail_notify_noemail=True,
+                    ).activity_schedule(
+                        "mail.mail_activity_data_todo",
+                        user_id=assigned_user.id,
+                        summary=_MONTA_TICKET_ACTIVITY_SUMMARY,
+                        note=f"<p>{html_escape(note_text or '')}</p>",
+                    )
+                    return True
+                # Fallback direct create if activity_schedule unavailable in custom harness
+                model_rec = self.env["ir.model"].sudo().search([("model", "=", "helpdesk.ticket")], limit=1) if "ir.model" in self.env else False
+                act_vals = {
+                    "res_model": "helpdesk.ticket",
+                    "res_id": ticket.id,
+                    "user_id": assigned_user.id,
+                    "summary": _MONTA_TICKET_ACTIVITY_SUMMARY,
+                    "note": f"<p>{html_escape(note_text or '')}</p>",
+                }
+                if model_rec:
+                    act_vals["res_model_id"] = model_rec.id
+                Activity.create(act_vals)
+                return True
+        except Exception:
+            _logger.exception("[Monta Ticket] Failed scheduling follow-up activity on ticket %s", getattr(ticket, "id", None))
+            return False
+
+    def _monta_post_ticket_internal_note(self, ticket, body_html, schedule_activity=False, activity_note=None):
+        """Post an internal-only note on a helpdesk.ticket (zero customer email, zero autofollow)."""
+        if not ticket:
+            return False
+        try:
+            with self.env.cr.savepoint():
+                if hasattr(ticket, "message_post"):
+                    ticket.sudo().with_context(
+                        mail_post_autofollow=False,
+                        mail_notify_force_send=False,
+                        mail_notify_noemail=True,
+                    ).message_post(
+                        body=body_html,
+                        subtype_xmlid="mail.mt_note",
+                        message_type="comment",
+                        partner_ids=[],
+                    )
+                if schedule_activity:
+                    self._monta_schedule_ticket_followup_activity(ticket, activity_note or body_html)
+                return True
+        except Exception:
+            _logger.exception("[Monta Ticket] Failed posting internal note on ticket %s", getattr(ticket, "id", None))
+            return False
+
+    def _monta_create_raw_helpdesk_ticket(self, cfg, team, company, subject, body_html):
+        """
+        Create one helpdesk.ticket with ZERO possibility of emailing a customer:
+          - partner_id=False, partner_email=False, partner_name=False, partner_phone=False, email_cc=False
+          - NO sale_order_id passed (prevents helpdesk_sale hooks from populating partner_id)
+          - Context disables tracking & auto-subscribe (suppresses first-stage email template)
+          - Inspects first-stage template (logs warning if static email_to is set; never edits templates)
+          - Clears any followers/partner fields populated by third-party hooks right after create()
+          - Creates ticket in the delivery's company (Correction 7)
+        """
+        Ticket = self.env["helpdesk.ticket"].sudo()
+        if company and hasattr(Ticket, "with_company"):
+            Ticket = Ticket.with_company(company)
+
+        # Inspect first stage template (read-only check; never modifies templates)
+        first_stage = cfg._get_helpdesk_team_first_stage(team) if hasattr(cfg, "_get_helpdesk_team_first_stage") else None
+        if first_stage and getattr(first_stage, "template_id", False):
+            tmpl = first_stage.template_id
+            email_to = (getattr(tmpl, "email_to", "") or "").strip()
+            if email_to and "{{" not in email_to and "${" not in email_to:
+                _logger.warning(
+                    "[Monta Ticket] Team '%s' first stage '%s' has template '%s' with static email_to='%s' (suppressed via tracking_disable).",
+                    team.name, first_stage.name, tmpl.name, email_to,
+                )
+
+        vals = {
+            "name": subject[:200],
+            "team_id": team.id,
+            "description": body_html,
+        }
+        if "partner_id" in Ticket._fields:
+            vals["partner_id"] = False
+        for fld in ("partner_email", "partner_name", "partner_phone", "email_cc"):
+            if fld in Ticket._fields:
+                vals[fld] = False
+        if company and "company_id" in Ticket._fields:
+            vals["company_id"] = company.id
+        if first_stage and "stage_id" in Ticket._fields:
+            vals["stage_id"] = first_stage.id
+
+        safe_ctx = {
+            "mail_create_nosubscribe": True,
+            "mail_create_nolog": True,
+            "mail_notrack": True,
+            "tracking_disable": True,
+            "mail_auto_subscribe_no_notify": True,
+            "mail_notify_noemail": True,
+            "no_reset_password": True,
+        }
+        ticket = Ticket.with_context(**safe_ctx).create(vals)
+
+        # Defense-in-depth post-create cleanup if any other module populated partner or followers
+        cleanup_vals = {}
+        if "partner_id" in ticket._fields and ticket.partner_id:
+            cleanup_vals["partner_id"] = False
+        for fld in ("partner_email", "partner_name", "partner_phone", "email_cc"):
+            if fld in ticket._fields and getattr(ticket, fld, False):
+                cleanup_vals[fld] = False
+        if cleanup_vals:
+            ticket.sudo().with_context(**safe_ctx).write(cleanup_vals)
+
+        if "message_follower_ids" in ticket._fields and ticket.message_follower_ids:
+            ticket.sudo().message_follower_ids.unlink()
+
+        return ticket
+
+    @api.model
+    def _monta_ticket_display_ref(self, ticket):
+        ref = getattr(ticket, "ticket_ref", False) or getattr(ticket, "name", False)
+        if ref and str(ref).strip() and str(ref).strip() != str(getattr(ticket, "name", "")).strip():
+            return f"#{ref}"
+        return f"#{ticket.id}"
+
+    def _monta_find_open_sku_ticket(self, sku_key, company):
+        """Correction 3: Find an existing OPEN helpdesk ticket for this unknown SKU in the same company."""
+        if not sku_key or "helpdesk.ticket" not in self.env or "monta_ticket_sku" not in self._fields:
+            return None
+        domain = [
+            ("monta_ticket_sku", "=", sku_key),
+            ("monta_ticket_id", ">", 0),
+        ]
+        if company:
+            domain.append(("company_id", "=", company.id))
+        candidates = self.sudo().search(domain, order="id desc", limit=20)
+        Ticket = self.env["helpdesk.ticket"].sudo()
+        seen_ids = set()
+        for p in candidates:
+            tid = int(p.monta_ticket_id or 0)
+            if not tid or tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            t = Ticket.browse(tid)
+            if self._monta_ticket_is_open(t):
+                return t
+        return None
+
+    def _monta_create_support_ticket(self, kind, reason, action_hint=None, details=None, sku=None):
+        """
+        Create or update an internal support ticket for this delivery (reused by Steps 5, 6, 7).
+        - Non-blocking: wrapped in try/except + savepoint so a failing ticket NEVER stops
+          sending or an invoice.
+        - Never sets customer partner/email/followers on the ticket; customer name and order
+          number appear ONLY in the ticket text.
+        - Correction 3: when kind == 'push_sku' and sku is known, shares ONE open ticket per SKU
+          and appends an internal note (plus Correction 6 activity) for each additional delivery.
+        - Address & other errors: ONE open ticket per delivery. Same reason -> no-op;
+          different reason while open -> note + Correction 6 activity; closed -> new ticket.
+        - Correction 7: uses the delivery's company and team from allowed companies.
+        - When Helpdesk is not installed or no team is configured: falls back to internal alert.
+        """
+        self.ensure_one()
+        try:
+            with self.env.cr.savepoint():
+                cfg = self.env["monta.config"].sudo().get_singleton()
+                so = self.sale_id
+                so_name = so.name if so else "-"
+                cust_name = (self.partner_id.name if self.partner_id else "") or (so.partner_id.name if so and so.partner_id else "") or "Unknown customer"
+                wid = self.monta_webshop_order_id or "-"
+                company = self.company_id or (so.company_id if so else False) or self.env.company
+                reason_clean = (reason or "Monta delivery issue").strip()
+                hint_clean = (action_hint or "Review the delivery and order in Odoo, correct the issue, and click 'Push to Monta'.").strip()
+                details_clean = (details or "").strip()
+
+                has_helpdesk = ("helpdesk.ticket" in self.env) and ("helpdesk.team" in self.env)
+                team = cfg._resolve_support_ticket_team(company=company) if (has_helpdesk and cfg and hasattr(cfg, "_resolve_support_ticket_team")) else None
+
+                if not has_helpdesk or not team:
+                    fallback_reason = "Helpdesk module is not installed" if not has_helpdesk else "No Support Ticket Team configured in Monta Configuration"
+                    body_txt = (
+                        f"Order: {so_name} | Delivery: {self.name} | Monta Ref: {wid}\n"
+                        f"Customer: {cust_name}\n"
+                        f"Reason ({kind}): {reason_clean}\n"
+                        f"What to fix: {hint_clean}"
+                        + (f"\nDetails: {details_clean}" if details_clean else "")
+                    )
+                    if cfg:
+                        cfg.notify_alert(
+                            subject=f"Monta Support Needed ({so_name} / {self.name})",
+                            body_text=body_txt,
+                            target_record=self,
+                        )
+                    if "monta.sale.log" in self.env:
+                        self.env["monta.sale.log"].sudo().log_event(
+                            name=f"Support Ticket Fallback [{self.name}] ({fallback_reason})",
+                            payload={
+                                "picking": self.name,
+                                "sale_order": so_name,
+                                "kind": kind,
+                                "sku": sku,
+                                "reason": reason_clean,
+                                "fallback_reason": fallback_reason,
+                            },
+                            level="error",
+                            sale_order=so,
+                            picking=self,
+                            category="support_ticket",
+                        )
+                    return False
+
+                Ticket = self.env["helpdesk.ticket"].sudo()
+                sku_key = (sku or "").strip() if kind == "push_sku" else ""
+
+                # ── Correction 3: ONE open ticket per unknown SKU ──────────────────────
+                if sku_key:
+                    shared_ticket = self._monta_find_open_sku_ticket(sku_key, company=company)
+                    if shared_ticket:
+                        already_linked = (
+                            int(getattr(self, "monta_ticket_id", 0) or 0) == shared_ticket.id
+                            and (getattr(self, "monta_ticket_last_reason", "") or "").strip() == reason_clean
+                        )
+                        t_ref = self._monta_ticket_display_ref(shared_ticket)
+                        self._monta_write_ticket_fields({
+                            "monta_ticket_id": shared_ticket.id,
+                            "monta_ticket_ref": t_ref,
+                            "monta_ticket_kind": kind,
+                            "monta_ticket_sku": sku_key,
+                            "monta_ticket_last_reason": reason_clean,
+                        })
+                        if not already_linked:
+                            note_html = (
+                                f"<p><strong>Another delivery failed with the same unknown SKU ({html_escape(sku_key)}):</strong></p>"
+                                f"<ul>"
+                                f"<li><strong>Order:</strong> {html_escape(so_name)}</li>"
+                                f"<li><strong>Delivery:</strong> {html_escape(self.name)}</li>"
+                                f"<li><strong>Monta Ref:</strong> {html_escape(wid)}</li>"
+                                f"<li><strong>Customer:</strong> {html_escape(cust_name)}</li>"
+                                f"<li><strong>Details:</strong> {html_escape(details_clean or reason_clean)}</li>"
+                                f"</ul>"
+                            )
+                            self._monta_post_ticket_internal_note(
+                                shared_ticket,
+                                note_html,
+                                schedule_activity=True,
+                                activity_note=f"Another delivery ({self.name}, Order {so_name}) failed with unknown SKU {sku_key}.",
+                            )
+                        return shared_ticket.id
+
+                # ── Per-delivery deduplication (address errors, unknown 4xx, Steps 6 & 7) ──
+                prev_ticket_id = int(getattr(self, "monta_ticket_id", 0) or 0)
+                prev_ticket_ref = (getattr(self, "monta_ticket_ref", "") or "").strip()
+                prev_ticket = Ticket.browse(prev_ticket_id) if prev_ticket_id else None
+
+                if prev_ticket and self._monta_ticket_is_open(prev_ticket) and not sku_key:
+                    prev_kind = (getattr(self, "monta_ticket_kind", "") or "").strip()
+                    prev_reason = (getattr(self, "monta_ticket_last_reason", "") or "").strip()
+                    if prev_kind == (kind or "") and prev_reason == reason_clean:
+                        # Exact same error while ticket is still open -> no duplicate ticket or spam note
+                        return prev_ticket.id
+
+                    # Different error while ticket is open (including unfolded 'Solved' stage -> Correction 6!)
+                    note_html = (
+                        f"<p><strong>New Monta error on delivery {html_escape(self.name)} (Order {html_escape(so_name)}):</strong></p>"
+                        f"<ul>"
+                        f"<li><strong>Reason:</strong> {html_escape(reason_clean)}</li>"
+                        f"<li><strong>What to fix:</strong> {html_escape(hint_clean)}</li>"
+                        + (f"<li><strong>Details:</strong> {html_escape(details_clean)}</li>" if details_clean else "")
+                        + f"</ul>"
+                    )
+                    self._monta_post_ticket_internal_note(
+                        prev_ticket,
+                        note_html,
+                        schedule_activity=True,
+                        activity_note=f"New Monta error on {self.name} ({so_name}): {reason_clean}",
+                    )
+                    self._monta_write_ticket_fields({
+                        "monta_ticket_kind": kind,
+                        "monta_ticket_sku": False,
+                        "monta_ticket_last_reason": reason_clean,
+                    })
+                    return prev_ticket.id
+
+                # ── Create ONE new Helpdesk ticket ─────────────────────────────────────
+                prev_closed_line = ""
+                if prev_ticket_id and prev_ticket_ref:
+                    prev_closed_line = f"<li><strong>Previous ticket (closed):</strong> {html_escape(prev_ticket_ref)}</li>"
+
+                if sku_key:
+                    subject = f"Monta: Unknown SKU {sku_key} (Order {so_name})"
+                else:
+                    subject = f"Monta: {so_name} ({self.name}) — {reason_clean}"
+
+                body_html = (
+                    f"<p><strong>Monta delivery could not be sent automatically.</strong></p>"
+                    f"<ul>"
+                    f"<li><strong>Order:</strong> {html_escape(so_name)}</li>"
+                    f"<li><strong>Delivery:</strong> {html_escape(self.name)}</li>"
+                    f"<li><strong>Monta Ref:</strong> {html_escape(wid)}</li>"
+                    f"<li><strong>Customer:</strong> {html_escape(cust_name)}</li>"
+                    + (f"<li><strong>SKU:</strong> {html_escape(sku_key)}</li>" if sku_key else "")
+                    + f"<li><strong>Reason:</strong> {html_escape(reason_clean)}</li>"
+                    f"<li><strong>What to correct:</strong> {html_escape(hint_clean)}</li>"
+                    + (f"<li><strong>Monta details:</strong> {html_escape(details_clean)}</li>" if details_clean else "")
+                    + prev_closed_line
+                    + f"</ul>"
+                )
+
+                new_ticket = self._monta_create_raw_helpdesk_ticket(
+                    cfg=cfg,
+                    team=team,
+                    company=company,
+                    subject=subject,
+                    body_html=body_html,
+                )
+                t_ref = self._monta_ticket_display_ref(new_ticket)
+                self._monta_write_ticket_fields({
+                    "monta_ticket_id": new_ticket.id,
+                    "monta_ticket_ref": t_ref,
+                    "monta_ticket_kind": kind,
+                    "monta_ticket_sku": sku_key or False,
+                    "monta_ticket_last_reason": reason_clean,
+                })
+                if "monta.sale.log" in self.env:
+                    self.env["monta.sale.log"].sudo().log_event(
+                        name=f"Support Ticket Created [{t_ref}] for {self.name}",
+                        payload={
+                            "ticket_id": new_ticket.id,
+                            "ticket_ref": t_ref,
+                            "team": team.name,
+                            "company": company.name if company else None,
+                            "picking": self.name,
+                            "sale_order": so_name,
+                            "kind": kind,
+                            "sku": sku_key or None,
+                        },
+                        level="info",
+                        sale_order=so,
+                        picking=self,
+                        category="support_ticket",
+                    )
+                return new_ticket.id
+        except Exception:
+            _logger.exception("[Monta Ticket] Non-blocking error creating support ticket for picking %s", self.name)
+            return False
+
+    def _monta_write_ticket_fields(self, vals):
+        """Write only ticket tracking fields present on self._fields (safe in simulated harnesses)."""
+        clean = {k: v for k, v in vals.items() if k in self._fields}
+        if clean:
+            self.sudo().write(clean)
+
+    def _monta_notify_ticket_resolved(self, duplicate_outcome=None, blocked_reason=None):
+        """
+        After 'Push to Monta' / 'Send again' (or recovery cron) succeeds:
+        write ONE internal note on the linked ticket. NEVER close it automatically.
+        Non-blocking: wrapped in try/except + savepoint.
+        """
+        self.ensure_one()
+        tid = int(getattr(self, "monta_ticket_id", 0) or 0)
+        if not tid or "helpdesk.ticket" not in self.env:
+            return False
+        try:
+            with self.env.cr.savepoint():
+                ticket = self.env["helpdesk.ticket"].sudo().browse(tid)
+                if not ticket.exists():
+                    return False
+                so_name = self.sale_id.name if self.sale_id else "-"
+                wid = self.monta_webshop_order_id or "-"
+                if duplicate_outcome == "sent_blocked":
+                    note_html = (
+                        f"<p>⚠️ <strong>Monta Integration:</strong> Delivery <strong>{html_escape(self.name)}</strong> "
+                        f"(Order <strong>{html_escape(so_name)}</strong>, Monta ref {html_escape(wid)}) "
+                        f"exists in Monta as <em>Blocked</em> ({html_escape(blocked_reason or 'Blocked')}). "
+                        f"Ticket left open for review.</p>"
+                    )
+                else:
+                    note_html = (
+                        f"<p>✅ <strong>Monta Integration:</strong> Delivery <strong>{html_escape(self.name)}</strong> "
+                        f"(Order <strong>{html_escape(so_name)}</strong>, Monta ref {html_escape(wid)}) "
+                        f"has now been sent to Monta successfully. Please review and close this ticket when ready.</p>"
+                    )
+                self._monta_post_ticket_internal_note(ticket, note_html, schedule_activity=False)
+                return True
+        except Exception:
+            _logger.exception("[Monta Ticket] Non-blocking error posting solved note on ticket %s for %s", tid, self.name)
+            return False
+
+    @api.model
+    def _monta_check_pending_too_long_ticket(self, now=None):
+        """
+        Correction 4: ONE shared open ticket 'N deliveries wait for Monta' with the list
+        of all deliveries pending longer than pending_ticket_after_hours (default 4h) or
+        >= 6 attempts (excluding auth/settings errors). Updated at most once per hour.
+        Non-blocking: wrapped in try/except + savepoint.
+        """
+        try:
+            with self.env.cr.savepoint():
+                cfg = self.env["monta.config"].sudo().get_singleton()
+                if not cfg or not cfg.enabled or not getattr(cfg, "enable_error_classification_and_tickets", False):
+                    return False
+
+                now = now or fields.Datetime.now()
+                if isinstance(now, str):
+                    now = fields.Datetime.from_string(now)
+                hours = max(1, int(getattr(cfg, "pending_ticket_after_hours", 4) or 4))
+                cutoff = now - timedelta(hours=hours)
+
+                candidates = self.sudo().search(
+                    [
+                        ("picking_type_code", "=", "outgoing"),
+                        ("monta_bun_import", "=", False),
+                        ("monta_pushed", "=", False),
+                        ("monta_push_state", "=", "pending"),
+                        "|",
+                        ("monta_cancel_state", "=", False),
+                        ("monta_cancel_state", "=", "none"),
+                        ("state", "not in", ("done", "cancel")),
+                    ],
+                    order="id asc",
+                )
+
+                waiting = []
+                for p in candidates:
+                    err_kind = (getattr(p, "monta_push_last_error_kind", "") or "").strip()
+                    if err_kind.startswith("auth_") or err_kind.startswith("settings_"):
+                        continue
+                    first_at = getattr(p, "monta_push_first_failed_at", False) or getattr(p, "monta_push_queued_at", False)
+                    attempts = int(getattr(p, "monta_push_attempts", 0) or 0)
+                    if (first_at and first_at <= cutoff) or attempts >= 6:
+                        waiting.append(p)
+
+                has_helpdesk = ("helpdesk.ticket" in self.env) and ("helpdesk.team" in self.env)
+                existing_tid = int(getattr(cfg, "pending_ticket_id", 0) or 0)
+                existing_ticket = (
+                    self.env["helpdesk.ticket"].sudo().browse(existing_tid)
+                    if (has_helpdesk and existing_tid)
+                    else None
+                )
+                existing_open = bool(existing_ticket and self._monta_ticket_is_open(existing_ticket))
+
+                # All cleared -> post one solved note on open shared ticket (do NOT close automatically)
+                if not waiting:
+                    if existing_open:
+                        self._monta_post_ticket_internal_note(
+                            existing_ticket,
+                            "<p>✅ <strong>Monta Integration:</strong> All previously waiting deliveries have now been sent to Monta (or cleared). Please review and close this ticket when ready.</p>",
+                            schedule_activity=False,
+                        )
+                        cfg.sudo().write({
+                            "pending_ticket_id": 0,
+                            "pending_ticket_ref": False,
+                            "pending_ticket_last_updated_at": False,
+                        })
+                    return False
+
+                n = len(waiting)
+                subject = f"{n} {'delivery waits' if n == 1 else 'deliveries wait'} for Monta"
+                last_updated = getattr(cfg, "pending_ticket_last_updated_at", False)
+                if existing_open and last_updated and (now - last_updated) < timedelta(hours=1):
+                    # Correction 4: update at most once per hour
+                    return existing_ticket.id
+
+                rows_html = []
+                rows_text = []
+                for p in waiting[:50]:
+                    so_name = p.sale_id.name if p.sale_id else "-"
+                    cust_name = (p.partner_id.name if p.partner_id else "") or (p.sale_id.partner_id.name if p.sale_id and p.sale_id.partner_id else "") or "-"
+                    wid = p.monta_webshop_order_id or "-"
+                    first_at = getattr(p, "monta_push_first_failed_at", False) or getattr(p, "monta_push_queued_at", False)
+                    since_str = fields.Datetime.to_string(first_at) if first_at else "-"
+                    attempts = int(getattr(p, "monta_push_attempts", 0) or 0)
+                    err = (getattr(p, "monta_push_error", "") or "")[:200]
+                    rows_html.append(
+                        f"<li><strong>{html_escape(p.name)}</strong> (Order {html_escape(so_name)}, {html_escape(cust_name)}, "
+                        f"Monta ref {html_escape(wid)}) — waiting since {html_escape(since_str)}, "
+                        f"{attempts} attempts — {html_escape(err)}</li>"
+                    )
+                    rows_text.append(
+                        f"- {p.name} (Order {so_name}, {cust_name}, ref {wid}): waiting since {since_str}, {attempts} attempts — {err}"
+                    )
+                extra_html = f"<p>… and {n - 50} more waiting deliveries.</p>" if n > 50 else ""
+                body_html = (
+                    f"<p><strong>{html_escape(subject)}</strong> (waiting longer than {hours} hours).</p>"
+                    f"<p>Odoo continues retrying automatically every 60 minutes with the same Monta order numbers.</p>"
+                    f"<ul>{''.join(rows_html)}</ul>"
+                    f"{extra_html}"
+                )
+
+                company = waiting[0].company_id or (cfg.allowed_company_ids[:1] if cfg.allowed_company_ids else self.env.company)
+                team = cfg._resolve_support_ticket_team(company=company) if (has_helpdesk and hasattr(cfg, "_resolve_support_ticket_team")) else None
+
+                if has_helpdesk and team:
+                    if existing_open:
+                        existing_ticket.sudo().with_context(
+                            tracking_disable=True,
+                            mail_notrack=True,
+                            mail_notify_noemail=True,
+                        ).write({"name": subject})
+                        self._monta_post_ticket_internal_note(
+                            existing_ticket,
+                            body_html,
+                            schedule_activity=True,
+                            activity_note=f"Hourly update: {subject}.",
+                        )
+                        cfg.sudo().write({"pending_ticket_last_updated_at": now})
+                        return existing_ticket.id
+
+                    new_ticket = self._monta_create_raw_helpdesk_ticket(
+                        cfg=cfg,
+                        team=team,
+                        company=company,
+                        subject=subject,
+                        body_html=body_html,
+                    )
+                    t_ref = self._monta_ticket_display_ref(new_ticket)
+                    cfg.sudo().write({
+                        "pending_ticket_id": new_ticket.id,
+                        "pending_ticket_ref": t_ref,
+                        "pending_ticket_last_updated_at": now,
+                    })
+                    return new_ticket.id
+
+                # Fallback when Helpdesk is not installed or no team configured (rate-limited to 1/hour)
+                if last_updated and (now - last_updated) < timedelta(hours=1):
+                    return False
+                cfg.notify_alert(
+                    subject=subject,
+                    body_text="\n".join(rows_text),
+                    target_record=waiting[0],
+                )
+                cfg.sudo().write({"pending_ticket_last_updated_at": now})
+                return False
+        except Exception:
+            _logger.exception("[Monta Ticket] Non-blocking error updating shared pending-too-long ticket")
+            return False
+
+    def action_open_monta_ticket(self):
+        """Open the linked Helpdesk ticket from the delivery form (works without helpdesk in depends)."""
+        self.ensure_one()
+        tid = int(getattr(self, "monta_ticket_id", 0) or 0)
+        if not tid:
+            raise UserError(_("No Monta support ticket is linked to this delivery."))
+        if "helpdesk.ticket" not in self.env:
+            raise UserError(_("The Helpdesk app is not installed in this database."))
+        ticket = self.env["helpdesk.ticket"].sudo().browse(tid)
+        if not ticket.exists():
+            raise UserError(_("Support ticket #%s no longer exists.") % tid)
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Monta Support Ticket"),
+            "res_model": "helpdesk.ticket",
+            "res_id": ticket.id,
+            "view_mode": "form",
+            "target": "current",
+        }
+
+    @api.model
     def _monta_classify_pending_error_kind(self, status_code=0, is_get_verify=False):
         prefix = "get" if is_get_verify else "post"
         if status_code == 429:
             return f"{prefix}_429"
+        if status_code == 408:
+            return f"{prefix}_timeout"
         if isinstance(status_code, int) and status_code >= 500:
             return f"{prefix}_5xx"
         if not status_code:
@@ -993,10 +2099,11 @@ class StockPicking(models.Model):
         status_code=0,
         body=None,
         error_kind=None,
+        needs_get_check=None,
     ):
         """
         Keep delivery in 'pending' after a transient failure (timeout, network error,
-        429, 5xx, or failed verification GET).
+        429, 5xx, or failed verification GET) or a settings/auth error (401/403/origin/guard).
         - Back-off schedule: 5 min, 15 min, then 60 min between retries.
         - Posts a chatter note ONLY on the first transient failure or when the error
           kind changes; otherwise updates monta_push_error without spamming notes.
@@ -1013,7 +2120,7 @@ class StockPicking(models.Model):
         delay_mins = 5 if attempts == 1 else (15 if attempts == 2 else 60)
         next_retry_at = now + timedelta(minutes=delay_mins)
 
-        self.sudo().write({
+        write_vals = {
             "monta_pushed": False,
             "monta_push_state": "pending",
             "monta_push_queued_at": now,
@@ -1021,7 +2128,12 @@ class StockPicking(models.Model):
             "monta_push_attempts": attempts,
             "monta_push_next_retry_at": next_retry_at,
             "monta_push_last_error_kind": kind,
-        })
+        }
+        if "monta_push_first_failed_at" in self._fields and not getattr(self, "monta_push_first_failed_at", False):
+            write_vals["monta_push_first_failed_at"] = now
+        if needs_get_check is not None and "monta_push_needs_get_check" in self._fields:
+            write_vals["monta_push_needs_get_check"] = bool(needs_get_check)
+        self.sudo().write(write_vals)
         if webshop_order_id and sale_order:
             Status = self.env["monta.order.status"].sudo()
             vals_pend = {
@@ -1042,9 +2154,9 @@ class StockPicking(models.Model):
 
         if should_post_note:
             msg = f"⏳ Monta Integration: Delivery {self.name} ({webshop_order_id or 'no ref'}) stays pending and will be retried: {pending_msg}"
-            self.message_post(body=msg)
+            self.message_post(body=msg, subtype_xmlid="mail.mt_note")
             if sale_order:
-                sale_order.message_post(body=msg)
+                sale_order.message_post(body=msg, subtype_xmlid="mail.mt_note")
 
     def _monta_make_webshop_order_id(self, so, invoice=None):
         self.ensure_one()
@@ -1064,7 +2176,10 @@ class StockPicking(models.Model):
             ):
                 old_wid = self.monta_webshop_order_id
                 new_wid = self._monta_next_extra_webshop_order_id(so, prefix)
-                self.write({"monta_webshop_order_id": new_wid})
+                upd_vals = {"monta_webshop_order_id": new_wid}
+                if "monta_push_needs_get_check" in self._fields:
+                    upd_vals["monta_push_needs_get_check"] = False
+                self.write(upd_vals)
                 note = (
                     f"ℹ️ Monta Integration: Delivery {self.name} marked as extra delivery after error — "
                     f"changed Monta order number from {old_wid} to {new_wid}."
@@ -1761,7 +2876,17 @@ class StockPicking(models.Model):
         }
         if duplicate_outcome == "sent_blocked" and "monta_status_group" in self._fields:
             pick_vals["monta_status_group"] = "blocked"
+        if "monta_push_first_failed_at" in self._fields:
+            pick_vals["monta_push_first_failed_at"] = False
+        if "monta_push_needs_get_check" in self._fields:
+            pick_vals["monta_push_needs_get_check"] = False
         self.write(pick_vals)
+
+        if cfg and hasattr(cfg, "clear_settings_alert"):
+            try:
+                cfg.clear_settings_alert()
+            except Exception:
+                pass
 
         if duplicate_outcome == "sent_blocked":
             msg_success = (
@@ -1786,9 +2911,15 @@ class StockPicking(models.Model):
                 f"with {speed_str}."
             )
 
-        self.message_post(body=msg_success)
+        self.message_post(body=msg_success, subtype_xmlid="mail.mt_note")
         if sale_order:
-            sale_order.message_post(body=msg_success)
+            sale_order.message_post(body=msg_success, subtype_xmlid="mail.mt_note")
+
+        # Write solved note on any linked support ticket without closing it (non-blocking)
+        self._monta_notify_ticket_resolved(
+            duplicate_outcome=duplicate_outcome,
+            blocked_reason=blocked_reason,
+        )
 
         defer_validation = bool(cfg and cfg.validate_only_on_monta_shipped)
         if defer_validation:
@@ -1858,14 +2989,18 @@ class StockPicking(models.Model):
                 return False
 
         now = fields.Datetime.now()
-        self.sudo().write({
+        was_pending = (self.monta_push_state == "pending")
+        q_vals = {
             "monta_push_state": "pending",
             "monta_push_queued_at": now,
             "monta_push_error": False,
             "monta_push_attempts": 0,
             "monta_push_next_retry_at": False,
             "monta_push_last_error_kind": False,
-        })
+        }
+        if not was_pending and "monta_push_first_failed_at" in self._fields:
+            q_vals["monta_push_first_failed_at"] = False
+        self.sudo().write(q_vals)
 
         if is_renewal:
             Status.upsert_for_renewal(
@@ -1910,13 +3045,16 @@ class StockPicking(models.Model):
         return "queued"
 
     @classmethod
-    def _monta_dispatch_postcommit_ids(cls, registry, picking_ids):
+    def _monta_dispatch_postcommit_ids(cls, registry, picking_ids, stop_on_settings_error=False):
         """
         Process queued picking IDs after commit. Each picking runs in its own
         fresh cursor and try/except so one failure never stops the other deliveries,
         and a savepoint-rolled-back picking is safely skipped.
+        When stop_on_settings_error=True (cron recovery), stops the batch immediately
+        on a Monta login/settings failure (401, 403, invalid origin, URL guard).
         """
         for pid in picking_ids:
+            hit_settings_error = False
             try:
                 with registry.cursor() as new_cr:
                     try:
@@ -1941,6 +3079,11 @@ class StockPicking(models.Model):
                         if picking.monta_push_state != "pending":
                             continue
                         picking._monta_execute_push_locked()
+                        last_kind = (getattr(picking, "monta_push_last_error_kind", "") or "").strip()
+                        if stop_on_settings_error and (
+                            last_kind.startswith("auth_") or last_kind.startswith("settings_")
+                        ):
+                            hit_settings_error = True
                         new_cr.commit()
                     except Exception:
                         new_cr.rollback()
@@ -1951,6 +3094,12 @@ class StockPicking(models.Model):
                 _logger.exception(
                     "[Monta Post-Commit] Failed opening cursor for picking id=%s", pid
                 )
+            if hit_settings_error:
+                _logger.warning(
+                    "[Monta Pending Cron] Halting batch after settings/auth error on picking id=%s.",
+                    pid,
+                )
+                break
 
     @api.model
     def _cron_monta_process_pending_pushes(self, limit=50):
@@ -1960,6 +3109,8 @@ class StockPicking(models.Model):
              waiting cancels run before any pending push can send a parcel out.
           2. THEN finishes deliveries stuck in monta_push_state='pending'
              (excluding any delivery with a cancel request).
+          3. FINALLY checks if deliveries have waited longer than pending_ticket_after_hours
+             and creates/updates the single shared 'N deliveries wait for Monta' ticket.
         Handles at most 50 per run, and finishes pending deliveries even if
         use_fixed_renewal_order_id was turned OFF in the meantime.
         """
@@ -2003,15 +3154,172 @@ class StockPicking(models.Model):
             order="monta_push_next_retry_at asc, monta_push_queued_at asc, id asc",
             limit=cap,
         )
-        if not pending:
-            return 0
+        if pending:
+            _logger.info(
+                "[Monta Pending Cron] Processing %d pending delivery push(es).",
+                len(pending),
+            )
+            self._monta_dispatch_postcommit_ids(
+                self.env.registry, pending.ids, stop_on_settings_error=True
+            )
 
-        _logger.info(
-            "[Monta Pending Cron] Processing %d pending delivery push(es).",
-            len(pending),
-        )
-        self._monta_dispatch_postcommit_ids(self.env.registry, pending.ids)
+        # 3. Check shared pending-too-long ticket (Correction 4, non-blocking)
+        self._monta_check_pending_too_long_ticket()
         return len(pending)
+
+    def _monta_check_existing_before_retry_post(self, sale_order, webshop_order_id):
+        """
+        Step 5 item 2: After a timeout/network/5xx error, ask Monta via GET /order/<wid>
+        FIRST before sending POST /order again.
+        Returns (outcome, message, body, blocked_reason, status_code):
+          - 'not_found'    : 404 -> safe to POST /order with the same number
+          - 'sent'         : 2xx active -> mark sent with ZERO duplicate POST
+          - 'sent_blocked' : 2xx blocked -> mark sent_blocked with ZERO duplicate POST
+          - 'error'        : 2xx cancelled/deleted or used by another delivery -> stop
+          - 'settings'     : 401/403 or local URL/config guard -> 1 internal alert, no ticket
+          - 'pending'      : GET failed (timeout/408/429/5xx) -> stay pending, do not POST
+        """
+        self.ensure_one()
+        from ..services.monta_status_normalizer import MontaStatusNormalizer
+        from ..services.monta_status_resolver import MontaStatusResolver
+
+        other = self._monta_find_blocking_other_picking(
+            so=sale_order,
+            webshop_order_id=webshop_order_id,
+            check_all_orders=True,
+        )
+        if other:
+            return (
+                "error",
+                f"Monta order {webshop_order_id} is already used by another delivery ({other.name}). {_COPY_EXTRA_HINT}",
+                None,
+                None,
+                0,
+            )
+
+        try:
+            get_status, get_body = sale_order._monta_request(
+                "GET",
+                f"/order/{quote(webshop_order_id, safe='')}",
+            )
+        except Exception as exc:
+            return (
+                "pending",
+                f"Pre-retry GET check for {webshop_order_id} failed ({exc}). Will check again later without re-posting.",
+                {"error": str(exc)},
+                None,
+                0,
+            )
+
+        if get_status == 404:
+            return ("not_found", f"Order {webshop_order_id} not found in Monta (404).", get_body, None, 404)
+
+        if get_status in (401, 403):
+            return (
+                "settings",
+                f"Pre-retry GET check failed with HTTP {get_status} (auth error).",
+                get_body,
+                None,
+                get_status,
+            )
+
+        if get_status == 0 and isinstance(get_body, dict):
+            note_low = str(get_body.get("note") or "").lower()
+            err_low = str(get_body.get("error") or "").lower()
+            if note_low.startswith("blocked:") or "not configured" in err_low:
+                return (
+                    "settings",
+                    self._monta_format_sanitized_error(0, get_body),
+                    get_body,
+                    None,
+                    0,
+                )
+
+        if not (isinstance(get_status, int) and 200 <= get_status < 300):
+            return (
+                "pending",
+                f"Pre-retry GET check for {webshop_order_id} returned HTTP {get_status}. Will check again later without re-posting.",
+                {"_get_status_code": get_status, "body": get_body},
+                None,
+                get_status,
+            )
+
+        order_dict = {}
+        if isinstance(get_body, dict):
+            order_dict = get_body["Order"] if isinstance(get_body.get("Order"), dict) else get_body
+
+        raw_status = (
+            MontaStatusResolver._pick(
+                order_dict,
+                "DeliveryStatusDescription",
+                "deliveryStatusDescription",
+                "Status",
+                "status",
+                "CurrentStatus",
+                "currentStatus",
+            )
+            or ""
+        )
+        raw_low = raw_status.lower()
+
+        is_deleted = any(
+            MontaStatusResolver._truthy_flag(order_dict.get(k))
+            for k in ("Deleted", "IsDeleted", "deleted", "isDeleted")
+        ) or ("deleted" in raw_low) or ("verwijderd" in raw_low)
+        if is_deleted:
+            return (
+                "error",
+                f"Monta order {webshop_order_id} is deleted in Monta. {_COPY_EXTRA_HINT}",
+                order_dict,
+                None,
+                get_status,
+            )
+
+        is_cancelled = any(
+            MontaStatusResolver._truthy_flag(order_dict.get(k))
+            for k in ("Cancelled", "Canceled", "IsCancelled", "IsCanceled", "cancelled", "canceled")
+        ) or (MontaStatusNormalizer.group_from_text(raw_status) == "cancelled")
+        if is_cancelled:
+            return (
+                "error",
+                f"Monta order {webshop_order_id} is cancelled in Monta. {_COPY_EXTRA_HINT}",
+                order_dict,
+                None,
+                get_status,
+            )
+
+        is_blocked = (
+            MontaStatusResolver._is_blocked_header(order_dict)
+            or (MontaStatusNormalizer.group_from_text(raw_status) == "blocked")
+        )
+        if is_blocked:
+            reason = (
+                MontaStatusResolver._pick(
+                    order_dict,
+                    "BlockedMessage",
+                    "blockedMessage",
+                    "DeliveryMessage",
+                    "Message",
+                    "Reason",
+                )
+                or raw_status
+                or "Blocked"
+            )
+            return (
+                "sent_blocked",
+                f"Order is in Monta but blocked ({webshop_order_id}): {reason}",
+                order_dict,
+                reason,
+                get_status,
+            )
+
+        return (
+            "sent",
+            f"Order {webshop_order_id} already exists in Monta (confirmed via GET after earlier timeout).",
+            order_dict,
+            None,
+            get_status,
+        )
 
     def _monta_execute_push_locked(self, sale_order=None):
         """
@@ -2029,6 +3337,7 @@ class StockPicking(models.Model):
             or bool(self.env.context.get("monta_finish_pending"))
             or self.monta_push_state == "pending"
         )
+        smart_errors = bool(cfg and getattr(cfg, "enable_error_classification_and_tickets", False))
 
         # Acquire non-blocking row lock on this picking before any HTTP call
         acquired, db_state, db_pushed, db_push_state, db_cancel_state, _db_wid = self._monta_acquire_picking_row_lock()
@@ -2167,7 +3476,150 @@ class StockPicking(models.Model):
                 status_raw=json.dumps({"note": "Push initiated"}, ensure_ascii=False),
             )
 
-        payload = self._monta_prepare_payload(sale_order, webshop_order_id)
+        # Step 5 item 2: After a timeout/network/5xx failure, ask Monta via GET FIRST
+        # before sending POST /order again. Only POST if Monta returns 404.
+        if smart_errors and bool(getattr(self, "monta_push_needs_get_check", False)):
+            g_out, g_msg, g_body, g_blocked, g_code = self._monta_check_existing_before_retry_post(
+                sale_order, webshop_order_id
+            )
+            if g_out in ("sent", "sent_blocked"):
+                self._monta_finalize_sent_picking(
+                    sale_order=sale_order,
+                    webshop_order_id=webshop_order_id,
+                    status=g_code or 200,
+                    body=g_body or {},
+                    cfg=cfg,
+                    is_renewal=is_renewal,
+                    is_sub=is_sub,
+                    duplicate_outcome=g_out,
+                    duplicate_msg=g_msg,
+                    blocked_reason=g_blocked,
+                )
+                return True
+            if g_out == "settings":
+                info = self._monta_classify_push_error(g_code, g_body)
+                if cfg and hasattr(cfg, "notify_settings_alert"):
+                    cfg.notify_settings_alert(
+                        kind_key=info["kind"],
+                        subject=f"Monta Configuration / Login Error ({info['kind']})",
+                        body_text=f"{info['plain_reason']}\n{info['action_hint']}\nDetails: {info['sanitized_detail']}",
+                        target_record=self,
+                    )
+                if use_step2_rules:
+                    self._monta_record_push_pending(
+                        sale_order,
+                        f"{info['plain_reason']} ({info['sanitized_detail']})",
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        status_code=g_code,
+                        body=g_body,
+                        error_kind=info["kind"],
+                        needs_get_check=True,
+                    )
+                else:
+                    self._monta_record_push_error(
+                        sale_order,
+                        f"{info['plain_reason']} ({info['sanitized_detail']})",
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        status_code=g_code,
+                        body=g_body,
+                        record_retry=False,
+                    )
+                return False
+            if g_out == "pending":
+                if use_step2_rules:
+                    self._monta_record_push_pending(
+                        sale_order,
+                        g_msg,
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        status_code=g_code,
+                        body=g_body,
+                        error_kind=self._monta_classify_pending_error_kind(status_code=g_code, is_get_verify=True),
+                        needs_get_check=True,
+                    )
+                elif "monta.confirmation.retry" in self.env:
+                    self.env["monta.confirmation.retry"].sudo().record_failure(
+                        picking=self,
+                        operation_type="outbound_push",
+                        monta_ref=webshop_order_id,
+                        error_message=g_msg,
+                    )
+                return False
+            if g_out == "error":
+                self._monta_record_push_error(
+                    sale_order,
+                    g_msg,
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    status_code=g_code,
+                    body=g_body,
+                    record_retry=False,
+                )
+                self._monta_create_support_ticket(
+                    kind="push_duplicate_conflict",
+                    reason=g_msg,
+                    action_hint=f"Check order {webshop_order_id} in Monta. {_COPY_EXTRA_HINT}",
+                    details=g_msg,
+                )
+                return False
+            # g_out == "not_found" (404): confirmed absent in Monta -> clear flag and proceed to POST
+            if "monta_push_needs_get_check" in self._fields:
+                self.sudo().write({"monta_push_needs_get_check": False})
+
+        try:
+            payload = self._monta_prepare_payload(sale_order, webshop_order_id)
+        except ValidationError as verr:
+            if not smart_errors:
+                raise
+            err_txt = str(verr).strip()
+            info = self._monta_classify_push_error(0 if "configuration missing" in err_txt.lower() else 400, {"Message": err_txt})
+            if info["category"] == "settings":
+                if cfg and hasattr(cfg, "notify_settings_alert"):
+                    cfg.notify_settings_alert(
+                        kind_key=info["kind"],
+                        subject=f"Monta Configuration Error ({info['kind']})",
+                        body_text=f"{info['plain_reason']}\n{info['action_hint']}\nDetails: {err_txt}",
+                        target_record=self,
+                    )
+                self._monta_record_push_error(
+                    sale_order,
+                    err_txt,
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    status_code=0,
+                    body={"error": err_txt},
+                    record_retry=False,
+                )
+                return False
+            # Missing SKU / unresolvable component -> permanent error, stop at once + per-SKU ticket
+            sku_key = info.get("sku")
+            if not sku_key and info["kind"] == "push_sku":
+                # Derive deterministic key from the first missing-SKU product on this picking
+                m_comp = re.search(r"'([^']+)'", err_txt)
+                if m_comp:
+                    sku_key = f"MISSING-SKU:{m_comp.group(1)}"
+            if "monta.confirmation.retry" in self.env:
+                self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+            self._monta_record_push_error(
+                sale_order,
+                err_txt,
+                webshop_order_id=webshop_order_id,
+                is_renewal=is_renewal,
+                status_code=0,
+                body={"error": err_txt},
+                record_retry=False,
+            )
+            self._monta_create_support_ticket(
+                kind=info["kind"],
+                reason=info["plain_reason"],
+                action_hint=info["action_hint"],
+                details=err_txt,
+                sku=sku_key,
+            )
+            return False
+
         try:
             status, body = sale_order._monta_request("POST", "/order", payload)
         except Exception as exc:
@@ -2179,7 +3631,19 @@ class StockPicking(models.Model):
                     is_renewal=is_renewal,
                     status_code=0,
                     body={"error": str(exc)},
+                    needs_get_check=True,
                 )
+                return False
+            if smart_errors:
+                if "monta_push_needs_get_check" in self._fields:
+                    self.sudo().write({"monta_push_needs_get_check": True})
+                if "monta.confirmation.retry" in self.env:
+                    self.env["monta.confirmation.retry"].sudo().record_failure(
+                        picking=self,
+                        operation_type="outbound_push",
+                        monta_ref=webshop_order_id,
+                        error_message=f"Transient error during POST /order ({exc}).",
+                    )
                 return False
             raise
 
@@ -2224,6 +3688,7 @@ class StockPicking(models.Model):
                         status_code=get_code or status,
                         body=verified_body or body,
                         error_kind=self._monta_classify_pending_error_kind(status_code=get_code, is_get_verify=True),
+                        needs_get_check=True,
                     )
                     return False
                 # outcome == "error" (cancelled, deleted, or used by another delivery)
@@ -2236,6 +3701,13 @@ class StockPicking(models.Model):
                     body=verified_body or body,
                     record_retry=False,
                 )
+                if smart_errors:
+                    self._monta_create_support_ticket(
+                        kind="push_duplicate_conflict",
+                        reason=msg,
+                        action_hint=f"Check order {webshop_order_id} in Monta. {_COPY_EXTRA_HINT}",
+                        details=msg,
+                    )
                 return False
 
             # Switch OFF: legacy duplicate counts as sent (with log note)
@@ -2251,25 +3723,117 @@ class StockPicking(models.Model):
             )
             return True
 
-        # Transient POST failure when Step 2 rules are active -> stay pending, NO confirmation retry
-        if use_step2_rules and self._monta_is_transient_push_failure(status, body):
-            err_detail = f"HTTP {status}: {json.dumps(body or {}, ensure_ascii=False)}"
-            self._monta_record_push_pending(
+        # ── Step 5 Smart Error Classification & Tickets (when switch is ON) ────
+        if smart_errors:
+            info = self._monta_classify_push_error(status, body, payload=payload)
+
+            # Correction 5: Our own settings / auth errors -> ONE internal alert, NO ticket per order
+            if info["category"] == "settings":
+                if cfg and hasattr(cfg, "notify_settings_alert"):
+                    cfg.notify_settings_alert(
+                        kind_key=info["kind"],
+                        subject=f"Monta Configuration / Login Error ({info['kind']})",
+                        body_text=f"{info['plain_reason']}\n{info['action_hint']}\nDetails: {info['sanitized_detail']}",
+                        target_record=self,
+                    )
+                if "monta.confirmation.retry" in self.env:
+                    self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+                if use_step2_rules:
+                    self._monta_record_push_pending(
+                        sale_order,
+                        f"{info['plain_reason']} ({info['sanitized_detail']})",
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        status_code=status,
+                        body=body,
+                        error_kind=info["kind"],
+                        needs_get_check=False,
+                    )
+                else:
+                    self._monta_record_push_error(
+                        sale_order,
+                        f"{info['plain_reason']} ({info['sanitized_detail']})",
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        status_code=status,
+                        body=body,
+                        record_retry=False,
+                    )
+                return False
+
+            # Temporary errors (timeout/network, 408, 429, 5xx)
+            if info["category"] == "temporary":
+                needs_get = (status in (0, 408) or (isinstance(status, int) and status >= 500))
+                if use_step2_rules:
+                    self._monta_record_push_pending(
+                        sale_order,
+                        f"Transient POST error ({info['sanitized_detail']}). Will retry with the same number.",
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        status_code=status,
+                        body=body,
+                        needs_get_check=needs_get,
+                    )
+                    return False
+                # Step 2 switch OFF: use monta.confirmation.retry (GET-checked on next retry if timeout/5xx)
+                if needs_get and "monta_push_needs_get_check" in self._fields:
+                    self.sudo().write({"monta_push_needs_get_check": True})
+                self._monta_record_push_error(
+                    sale_order,
+                    info["sanitized_detail"],
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    status_code=status,
+                    body=body,
+                    record_retry=True,
+                )
+                return False
+
+            # Permanent refusal (Codes 7/9/16/36/38, ASP.NET field errors, whole-word message, unknown 4xx):
+            # STOP AT ONCE -> NO monta.confirmation.retry -> create ONE support ticket (or shared SKU ticket)
+            if "monta.confirmation.retry" in self.env:
+                self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+            err_summary = f"{info['plain_reason']} ({info['sanitized_detail']})"
+            self._monta_record_push_error(
                 sale_order,
-                f"Transient POST error ({err_detail}). Will retry with the same number.",
+                err_summary,
                 webshop_order_id=webshop_order_id,
                 is_renewal=is_renewal,
                 status_code=status,
                 body=body,
+                record_retry=False,
+            )
+            self._monta_create_support_ticket(
+                kind=info["kind"],
+                reason=info["plain_reason"],
+                action_hint=info["action_hint"],
+                details=info["sanitized_detail"],
+                sku=info.get("sku"),
+            )
+            return False
+
+        # ── Step 5 switch OFF: preserve Step 2 / legacy behaviour (without leaking payload PII!) ──
+        sanitized_err = self._monta_format_sanitized_error(status, body)
+
+        # Transient POST failure when Step 2 rules are active -> stay pending, NO confirmation retry
+        if use_step2_rules and self._monta_is_transient_push_failure(status, body):
+            needs_get = (status in (0, 408) or (isinstance(status, int) and status >= 500))
+            self._monta_record_push_pending(
+                sale_order,
+                f"Transient POST error ({sanitized_err}). Will retry with the same number.",
+                webshop_order_id=webshop_order_id,
+                is_renewal=is_renewal,
+                status_code=status,
+                body=body,
+                needs_get_check=needs_get,
             )
             return False
 
         # Clear refusal (other 4xx, local guard, or switch OFF error)
         if use_step2_rules:
-            err_detail = f"HTTP {status}: {json.dumps(body or {}, ensure_ascii=False)}"
             self._monta_record_push_error(
                 sale_order,
-                err_detail,
+                sanitized_err,
                 webshop_order_id=webshop_order_id,
                 is_renewal=is_renewal,
                 status_code=status,
@@ -2278,7 +3842,7 @@ class StockPicking(models.Model):
             )
             return False
 
-        # Legacy switch OFF error handling (unchanged)
+        # Legacy switch OFF error handling (NEVER posts Payload Sent with customer PII!)
         vals_err = {
             "status": "Error",
             "status_code": status,
@@ -2293,19 +3857,18 @@ class StockPicking(models.Model):
 
         msg_err_post = (
             f"❌ Monta Integration: Subscription delivery {self.name} is not sent to Monta "
-            f"due to API error: Status {status} (Reason: {json.dumps(body or {})})\n\n"
-            f"Payload Sent: {json.dumps(payload)}"
+            f"due to API error: {sanitized_err}"
         )
-        self.message_post(body=msg_err_post)
+        self.message_post(body=msg_err_post, subtype_xmlid="mail.mt_note")
         if sale_order:
-            sale_order.message_post(body=msg_err_post)
+            sale_order.message_post(body=msg_err_post, subtype_xmlid="mail.mt_note")
 
         if "monta.confirmation.retry" in self.env:
             self.env["monta.confirmation.retry"].sudo().record_failure(
                 picking=self,
                 operation_type="outbound_push",
                 monta_ref=webshop_order_id,
-                error_message=f"HTTP {status}: {json.dumps(body or {})}",
+                error_message=sanitized_err,
             )
 
         return False
@@ -2332,11 +3895,19 @@ class StockPicking(models.Model):
             return False
         reasons = body.get("OrderInvalidReasons") or []
         for r in reasons:
-            msg = (r or {}).get("Message") or ""
-            if "already exists" in msg.lower():
+            if not isinstance(r, dict):
+                continue
+            code = r.get("Code", r.get("code"))
+            try:
+                if code is not None and not isinstance(code, bool) and int(code) == 1:
+                    return True
+            except (TypeError, ValueError):
+                pass
+            msg = (r.get("Message") or r.get("message") or "").lower()
+            if "already exists" in msg or "bestaat al" in msg:
                 return True
-        top_msg = str(body.get("Message") or body.get("message") or "")
-        if "already exists" in top_msg.lower():
+        top_msg = str(body.get("Message") or body.get("message") or "").lower()
+        if "already exists" in top_msg or "bestaat al" in top_msg:
             return True
         return False
 
