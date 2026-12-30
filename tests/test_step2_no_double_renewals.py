@@ -1003,6 +1003,8 @@ if not HAS_ODOO:
         record_failure = RealRetry.record_failure
         mark_resolved = RealRetry.mark_resolved
         _execute_single_retry = RealRetry._execute_single_retry
+        _monta_in_test_mode = RealRetry._monta_in_test_mode
+        _monta_commit_cursor = RealRetry._monta_commit_cursor
         process_due_cancel_retries = RealRetry.process_due_cancel_retries
         process_due_retries = RealRetry.process_due_retries
 

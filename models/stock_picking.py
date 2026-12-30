@@ -349,13 +349,11 @@ class StockPicking(models.Model):
         return local_dt.astimezone(timezone.utc).replace(tzinfo=None)
 
     @api.model
-    def _monta_unshipped_2d_domain(self, now=None, use_alert_baseline=False):
+    def _monta_unshipped_2d_base_domain(self, now=None, use_alert_baseline=False):
         """
-        Domain for deliveries sent to Monta (monta_pushed=True, including 'done' deliveries
-        created while validate_only_on_monta_shipped is OFF) with no shipped/cancelled
-        Monta status group after 2 business days from monta_last_push.
-        - List view (use_alert_baseline=False): last 30 days.
-        - Daily alert (use_alert_baseline=True): last 30 days AND >= cfg.unshipped_alert_since.
+        Shared base domain for deliveries sent to Monta (monta_pushed=True, including 'done'
+        deliveries) with no shipped/cancelled Monta status group after 2 business days from
+        monta_last_push (last 30 days; alert baseline applied only when use_alert_baseline=True).
         """
         cfg = self.env["monta.config"].sudo().get_singleton()
         now = now or fields.Datetime.now()
@@ -385,19 +383,48 @@ class StockPicking(models.Model):
         ]
 
     @api.model
+    def _monta_unshipped_2d_domain(self, now=None, use_alert_baseline=False, checked_only=True):
+        """
+        Domain for deliveries sent to Monta with no shipped/cancelled status group
+        after 2 business days from monta_last_push.
+        By default (checked_only=True), requires monta_last_status_check != False so
+        never-checked records do not inflate the list or alert count.
+        """
+        domain = self._monta_unshipped_2d_base_domain(now=now, use_alert_baseline=use_alert_baseline)
+        if checked_only:
+            domain.append(("monta_last_status_check", "!=", False))
+        return domain
+
+    @api.model
+    def _monta_unshipped_2d_unchecked_domain(self, now=None, use_alert_baseline=False):
+        """Domain for deliveries sent >2 business days ago whose status was never checked."""
+        return self._monta_unshipped_2d_base_domain(
+            now=now, use_alert_baseline=use_alert_baseline
+        ) + [("monta_last_status_check", "=", False)]
+
+    @api.model
     def action_open_unshipped_2d_pickings(self):
-        """Open list of deliveries sent to Monta but not shipped after 2 business days (last 30 days)."""
-        domain = self._monta_unshipped_2d_domain(use_alert_baseline=False)
+        """
+        Open list of deliveries sent to Monta but not shipped after 2 business days (last 30 days).
+        Default search filter shows only deliveries with monta_last_status_check filled;
+        a separate 'Status Never Checked' filter is available for unchecked records.
+        """
+        domain = self._monta_unshipped_2d_domain(use_alert_baseline=False, checked_only=False)
         view = self.env.ref("Monta-Odoo-Integration.view_monta_unshipped_2d_list", raise_if_not_found=False)
-        return {
+        search_view = self.env.ref("Monta-Odoo-Integration.view_monta_unshipped_2d_search", raise_if_not_found=False)
+        action = {
             "type": "ir.actions.act_window",
             "name": _("Sent to Monta, Not Shipped After 2 Days"),
             "res_model": "stock.picking",
             "view_mode": "list,form",
             "views": [(view.id if view else False, "list"), (False, "form")],
             "domain": domain,
+            "context": {"search_default_status_checked": 1},
             "target": "current",
         }
+        if search_view:
+            action["search_view_id"] = [search_view.id, "search"]
+        return action
 
     @api.model
     def _cron_monta_alert_unshipped_2d(self, now=None):
@@ -405,6 +432,8 @@ class StockPicking(models.Model):
         Daily internal alert for deliveries sent to Monta that have not shipped after
         2 business days.
         - Uses cfg.unshipped_alert_since baseline so old deliveries never flood the first alert.
+        - Counts ONLY checked deliveries (monta_last_status_check != False), plus one line
+          reporting how many deliveries after the baseline were never checked.
         - Internal users only (never portal/customer users), NO emails added.
         - Creates ONE Odoo To-Do activity per internal user (updates yesterday's open
           activity instead of creating a second one).
@@ -434,11 +463,14 @@ class StockPicking(models.Model):
             return 0
 
         pickings = self.sudo().search(
-            self._monta_unshipped_2d_domain(now=now, use_alert_baseline=True),
+            self._monta_unshipped_2d_domain(now=now, use_alert_baseline=True, checked_only=True),
             order="monta_last_push asc, id asc",
         )
+        unchecked_count = self.sudo().search_count(
+            self._monta_unshipped_2d_unchecked_domain(now=now, use_alert_baseline=True)
+        )
         count = len(pickings)
-        if count <= 0:
+        if count <= 0 and unchecked_count <= 0:
             return 0
 
         from odoo.tools import html_escape
@@ -454,11 +486,18 @@ class StockPicking(models.Model):
                 f"sent {html_escape(sent_str)}, status: {html_escape(status_label)}</li>"
             )
         extra_note = f"<p>… and {count - 20} more.</p>" if count > 20 else ""
+        list_html = f"<ul>{''.join(sample_rows)}</ul>{extra_note}" if sample_rows else ""
+        unchecked_line = (
+            f"<p>{unchecked_count} deliveries sent more than 2 working days ago were never checked.</p>"
+            if unchecked_count > 0
+            else ""
+        )
         note_html = (
             f"<p><strong>{count}</strong> delivery(ies) sent to Monta have not shipped after 2 business days "
             f"(checked {html_escape(today.isoformat())}).</p>"
+            f"{unchecked_line}"
             f"<p>Open <em>Monta → Not Shipped (&gt;2 Days)</em> to review them.</p>"
-            f"<ul>{''.join(sample_rows)}</ul>{extra_note}"
+            f"{list_html}"
         )
 
         internal_users = cfg._monta_internal_alert_users()
@@ -495,10 +534,11 @@ class StockPicking(models.Model):
         if "monta.sale.log" in self.env:
             try:
                 self.env["monta.sale.log"].sudo().log_event(
-                    name=f"Daily Unshipped (>2 Business Days) Alert: {count} delivery(ies)",
+                    name=f"Daily Unshipped (>2 Business Days) Alert: {count} checked, {unchecked_count} never checked",
                     payload={
                         "date": today.isoformat(),
                         "count": count,
+                        "unchecked_count": unchecked_count,
                         "sample_pickings": pickings[:20].mapped("name"),
                         "notified_internal_users": internal_users.mapped("login") if internal_users else [],
                     },
@@ -1923,10 +1963,12 @@ class StockPicking(models.Model):
 
         cap = min(max(1, int(limit or 50)), 50)
 
-        # 1. Process waiting cancels & post-timeout 404 re-checks FIRST
+        # 1. Process waiting cancels & post-timeout 404 re-checks FIRST (commit per cancel in cron)
         if "monta.confirmation.retry" in self.env:
             try:
-                self.env["monta.confirmation.retry"].sudo().process_due_cancel_retries(limit=cap)
+                self.env["monta.confirmation.retry"].sudo().process_due_cancel_retries(
+                    limit=cap, allow_commit=True
+                )
             except Exception:
                 _logger.exception("[Monta Pending Cron] Error processing due cancel retries")
 
@@ -2327,37 +2369,46 @@ class StockPicking(models.Model):
 
         messages = []
         codes = set()
+
+        def _collect_item(item):
+            if isinstance(item, dict):
+                for mk in ("Message", "message", "Error", "error", "Description", "description", "note", "raw"):
+                    mv = item.get(mk)
+                    if mv and isinstance(mv, (str, int, float)):
+                        s = str(mv).strip()
+                        if s and s not in messages:
+                            messages.append(s)
+                for ck in ("Code", "code", "ErrorCode", "errorCode"):
+                    cv = item.get(ck)
+                    if cv is not None and not isinstance(cv, bool):
+                        try:
+                            codes.add(int(cv))
+                        except (TypeError, ValueError):
+                            pass
+            elif item and isinstance(item, (str, int, float)):
+                s = str(item).strip()
+                if s and s not in messages:
+                    messages.append(s)
+
         if isinstance(body, dict):
-            for k in ("Message", "message", "Error", "error", "Description", "description", "note", "raw"):
-                v = body.get(k)
-                if v:
-                    messages.append(str(v))
-            for ck in ("Code", "code", "ErrorCode", "errorCode"):
-                cv = body.get(ck)
-                if cv is not None:
-                    try:
-                        codes.add(int(cv))
-                    except (TypeError, ValueError):
-                        pass
-            for list_key in ("OrderInvalidReasons", "Errors", "errors"):
-                items = body.get(list_key)
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, dict):
-                            im = item.get("Message") or item.get("message") or item.get("Description")
-                            if im:
-                                messages.append(str(im))
-                            for ck in ("Code", "code", "ErrorCode", "errorCode"):
-                                cv = item.get(ck)
-                                if cv is not None:
-                                    try:
-                                        codes.add(int(cv))
-                                    except (TypeError, ValueError):
-                                        pass
-                        elif item:
-                            messages.append(str(item))
+            _collect_item(body)
+            # Explicitly check known Monta reason lists first, then ANY other list value in body
+            checked_keys = set()
+            for list_key in ("OrderDeleteInvalidReasons", "OrderInvalidReasons", "Errors", "errors"):
+                if list_key in body and isinstance(body[list_key], list):
+                    checked_keys.add(list_key)
+                    for item in body[list_key]:
+                        _collect_item(item)
+            for k, val in body.items():
+                if k in checked_keys or not isinstance(val, list):
+                    continue
+                for item in val:
+                    _collect_item(item)
+        elif isinstance(body, list):
+            for item in body:
+                _collect_item(item)
         elif body:
-            messages.append(str(body))
+            _collect_item(body)
 
         combined = "; ".join(messages).strip()
         low = combined.lower()
@@ -2574,6 +2625,7 @@ class StockPicking(models.Model):
                 )
 
             if not from_retry:
+                cancelling_so = bool(self.env.context.get("monta_cancelling_sale_order"))
                 if self.sale_id and self.sale_id.state == "cancel":
                     note_msg = (
                         f"⏳ Monta Integration: Order is cancelled, but delivery {self.name} waits for cancel in Monta "
@@ -2584,7 +2636,8 @@ class StockPicking(models.Model):
                         f"⏳ Monta Integration: Delivery {self.name} ({webshop_id}) is waiting for cancel in Monta "
                         f"({reason}). Odoo will keep retrying automatically."
                     )
-                self._monta_post_internal_note(note_msg)
+                # When called from sale.order.action_cancel(), SaleOrder posts the single order note
+                self._monta_post_internal_note(note_msg, include_so=not cancelling_so)
 
             if status in (401, 403) and cfg:
                 cfg.notify_alert(
@@ -2623,6 +2676,7 @@ class StockPicking(models.Model):
         if Retry is not None:
             Retry.mark_resolved(self, "outbound_cancel")
 
+        cancelling_so = bool(self.env.context.get("monta_cancelling_sale_order"))
         if self.sale_id and self.sale_id.state == "cancel":
             note_msg = (
                 f"⚠️ Monta Integration: Order is cancelled, but delivery {self.name} still goes out — "
@@ -2633,7 +2687,8 @@ class StockPicking(models.Model):
                 f"❌ Monta Integration: Cancel refused by Monta for delivery {self.name} ({webshop_id}) — "
                 f"delivery was NOT cancelled in Odoo. Reason: {reason}"
             )
-        self._monta_post_internal_note(note_msg)
+        # When called from sale.order.action_cancel(), SaleOrder posts the single order note
+        self._monta_post_internal_note(note_msg, include_so=not cancelling_so)
 
         if Log is not None:
             try:
@@ -2817,10 +2872,13 @@ class StockPicking(models.Model):
             return True
 
         if kind in ("not_yet_verified", "transient"):
+            prev_reason = (self.monta_cancel_error or "").strip()
+            new_reason = (reason or "").strip()
             self.sudo().write({"monta_cancel_error": reason})
-            self._monta_post_internal_note(
-                f"⏳ Monta Integration: Late order {wid} (delivery {self.name}) found in Monta after push timeout; DELETE deferred ({reason}) — will retry automatically."
-            )
+            if (not prev_reason) or (prev_reason != new_reason):
+                self._monta_post_internal_note(
+                    f"⏳ Monta Integration: Late order {wid} (delivery {self.name}) found in Monta after push timeout; DELETE deferred ({reason}) — will retry automatically."
+                )
             if Retry is not None:
                 Retry.record_failure(
                     picking=self,

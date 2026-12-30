@@ -585,13 +585,13 @@ class SaleOrder(models.Model):
 
     # ---------------------------------------------------------
     def action_cancel(self):
-        res = super().action_cancel()
+        res = super(SaleOrder, self.with_context(monta_cancelling_sale_order=True)).action_cancel()
         for order in self:
-            if order.monta_bun_import:
+            if order.monta_bun_import or order.state != "cancel":
                 continue
             # stock.picking.action_cancel() is the single source of truth for Monta cancellation.
             # Correction 5: if the order is now cancelled while a delivery stayed open (refused or waiting
-            # for cancel in Monta), post a clear internal Log Note on the order.
+            # for cancel in Monta), post ONE clear internal Log Note on the order.
             open_outgoing = order.picking_ids.filtered(
                 lambda p: p.picking_type_code == "outgoing"
                 and not p.monta_bun_import

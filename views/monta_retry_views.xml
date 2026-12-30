@@ -131,6 +131,31 @@ action = model.action_open_shipped_open_24h_pickings()
     </record>
 
     <!-- Sent to Monta, Not Shipped After 2 Business Days (Last 30 Days, Open + Done) -->
+    <record id="view_monta_unshipped_2d_search" model="ir.ui.view">
+        <field name="name">stock.picking.monta.unshipped.2d.search</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <search string="Search Sent Not Shipped (&gt;2 Days)">
+                <field name="name" string="Delivery"/>
+                <field name="sale_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID"/>
+                <field name="monta_status" string="Monta Status"/>
+                <filter string="Status Checked" name="status_checked"
+                        domain="[('monta_last_status_check', '!=', False)]"/>
+                <filter string="Status Never Checked" name="status_never_checked"
+                        domain="[('monta_last_status_check', '=', False)]"/>
+                <separator/>
+                <filter string="Done in Odoo" name="state_done" domain="[('state', '=', 'done')]"/>
+                <filter string="Open in Odoo" name="state_open" domain="[('state', 'not in', ('done', 'cancel'))]"/>
+                <group expand="0" string="Group By">
+                    <filter string="State" name="grp_state" context="{'group_by': 'state'}"/>
+                    <filter string="Status Group" name="grp_status_group" context="{'group_by': 'monta_status_group'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
     <record id="view_monta_unshipped_2d_list" model="ir.ui.view">
         <field name="name">stock.picking.monta.unshipped.2d.list</field>
         <field name="model">stock.picking</field>

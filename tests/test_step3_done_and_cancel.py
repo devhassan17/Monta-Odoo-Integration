@@ -336,6 +336,8 @@ if not HAS_ODOO:
         record_failure = RealRetry.record_failure
         mark_resolved = RealRetry.mark_resolved
         _execute_single_retry = RealRetry._execute_single_retry
+        _monta_in_test_mode = RealRetry._monta_in_test_mode
+        _monta_commit_cursor = RealRetry._monta_commit_cursor
         process_due_cancel_retries = RealRetry.process_due_cancel_retries
         process_due_retries = RealRetry.process_due_retries
 
@@ -443,6 +445,12 @@ if not HAS_ODOO:
                 "Lines": [],
                 "Invoice": {"WebshopFactuurID": 1, "AmountInclTax": 10.0, "TotalTax": 1.0, "Currency": "EUR"},
             }
+
+        def with_context(self, **kw):
+            new_ctx = dict(self.env.context)
+            new_ctx.update(kw)
+            new_env = type(self.env)(self.env._db, self.env.registry, cursor=self.env.cr, context=new_ctx)
+            return new_env[self._name].browse(self._ids)
 
         def action_cancel(self):
             # Mimic Odoo sale_stock._action_cancel(): cancel non-done pickings, then set state='cancel'
@@ -622,7 +630,9 @@ if not HAS_ODOO:
         _monta_get_warehouse_tz = RealStockPicking._monta_get_warehouse_tz
         _monta_today_in_warehouse_tz = RealStockPicking._monta_today_in_warehouse_tz
         _monta_subtract_business_days = RealStockPicking._monta_subtract_business_days
+        _monta_unshipped_2d_base_domain = RealStockPicking._monta_unshipped_2d_base_domain
         _monta_unshipped_2d_domain = RealStockPicking._monta_unshipped_2d_domain
+        _monta_unshipped_2d_unchecked_domain = RealStockPicking._monta_unshipped_2d_unchecked_domain
         action_open_unshipped_2d_pickings = RealStockPicking.action_open_unshipped_2d_pickings
         _cron_monta_alert_unshipped_2d = RealStockPicking._cron_monta_alert_unshipped_2d
         _monta_log_not_sent_reason = RealStockPicking._monta_log_not_sent_reason
@@ -802,7 +812,8 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
 
     def _make_so_and_picking(self, name, is_sub=False, loc_id=None, origin=None, wid=None, pushed=False,
                              push_state="none", push_attempts=0, push_last_kind=False, push_error=False,
-                             state="assigned", last_push=False, status_group=False, status=False):
+                             state="assigned", last_push=False, status_group=False, status=False,
+                             last_status_check=False):
         env = self._new_env()
         so = env["sale.order"].create({
             "name": name,
@@ -837,6 +848,7 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
             "monta_last_push": last_push,
             "monta_status_group": status_group,
             "monta_status": status,
+            "monta_last_status_check": last_status_check,
         })
         env["stock.move"].create({
             "name": self.product.name,
@@ -976,16 +988,33 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         self.assertNotIn(self.u_portal.id, act_user_ids)
 
     # ------------------------------------------------------------------
-    # Test 4 (Correction 2): Code 42 "Order is not yet verified" & timeout
-    #         waiting cancel NEVER gives up; alerts ONCE after 6 tries,
-    #         continues every 60 min until accepted
+    # Test 4 (Correction 2 + Staging 1): Real Monta DELETE code 42
+    #         ("OrderDeleteInvalidReasons") + any list of {Code, Message}
+    #         & timeout waiting cancel NEVER gives up; alerts ONCE at 6
     # ------------------------------------------------------------------
     def test_04_correction2_waiting_cancel_code42_never_gives_up_alerts_once_at_6(self):
+        # Verify classifier recognises real Monta DELETE key AND any future list key of {Code, Message}
+        env_cls = self._new_env()["stock.picking"]
+        k1, r1 = env_cls._monta_classify_cancel_response(
+            400, {"OrderDeleteInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]}
+        )
+        self.assertEqual(k1, "not_yet_verified")
+        self.assertIn("Order is not yet verified", r1)
+        k2, r2 = env_cls._monta_classify_cancel_response(
+            400, {"FutureUnknownReasonList": [{"Code": 42, "Message": "Pending verification"}]}
+        )
+        self.assertEqual(k2, "not_yet_verified")
+        self.assertIn("Pending verification", r2)
+        k3, _ = env_cls._monta_classify_cancel_response(
+            400, {"OrderDeleteInvalidReasons": [{"Code": 99, "Message": "Order is already being picked"}]}
+        )
+        self.assertEqual(k3, "refused")
+
         _, pid = self._make_so_and_picking("S3-WAIT42", pushed=True, push_state="sent")
 
-        # Staging response: HTTP 400 "Order is not yet verified", code 42
+        # Real Monta staging response to DELETE:
         self.registry.http_handler = lambda m, path, pl: (
-            400, {"OrderInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]}
+            400, {"OrderDeleteInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]}
         )
 
         env = self._new_env()
@@ -1192,6 +1221,61 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         self.assertEqual([c[0] for c in self.registry.http_calls], ["GET"])
         self.assertEqual(self._new_env()["monta.confirmation.retry"].browse(vb.id).state, "resolved")
 
+        # Case C (Staging 3): outbound_cancel_verify note dedup — writes note ONLY first time and when reason changes!
+        _, pid_c = self._make_so_and_picking(
+            "S3-T404-DEDUP", pushed=False, push_state="pending",
+            push_attempts=1, push_last_kind="post_timeout",
+        )
+        self.registry.http_handler = lambda m, path, pl: (404, {})
+        env = self._new_env()
+        env["stock.picking"].browse(pid_c).action_cancel()
+        env.cr.commit()
+        vc = self._new_env()["monta.confirmation.retry"].search([
+            ("picking_id", "=", pid_c), ("operation_type", "=", "outbound_cancel_verify")
+        ])
+        self.assertEqual(len(vc), 1)
+        notes_before = len(self._new_env()["stock.picking"].browse(pid_c)._raw().get("_messages") or [])
+
+        # Try 1: GET finds active order, DELETE returns real code 42 -> writes 1 note
+        self.registry.http_handler = lambda m, path, pl: (
+            (200, {"Order": {"WebshopOrderId": "S3-T404-DEDUP", "DeliveryStatusDescription": "Processing"}})
+            if m == "GET"
+            else (400, {"OrderDeleteInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]})
+        )
+        env = self._new_env()
+        env["monta.confirmation.retry"].browse(vc.id).write({"next_retry_at": _odoo_fields.Datetime.now() - timedelta(minutes=1)})
+        env.cr.commit()
+        env = self._new_env()
+        env["monta.confirmation.retry"].process_due_cancel_retries()
+        env.cr.commit()
+        notes_after_t1 = len(self._new_env()["stock.picking"].browse(pid_c)._raw().get("_messages") or [])
+        self.assertEqual(notes_after_t1, notes_before + 1, "First verify retry must write 1 note")
+
+        # Try 2: SAME code 42 reason -> must NOT write a second note!
+        env = self._new_env()
+        env["monta.confirmation.retry"].browse(vc.id).write({"next_retry_at": _odoo_fields.Datetime.now() - timedelta(minutes=1)})
+        env.cr.commit()
+        env = self._new_env()
+        env["monta.confirmation.retry"].process_due_cancel_retries()
+        env.cr.commit()
+        notes_after_t2 = len(self._new_env()["stock.picking"].browse(pid_c)._raw().get("_messages") or [])
+        self.assertEqual(notes_after_t2, notes_after_t1, "Repeated identical reason must NOT spam notes")
+
+        # Try 3: DIFFERENT reason (503) -> writes 1 new note!
+        self.registry.http_handler = lambda m, path, pl: (
+            (200, {"Order": {"WebshopOrderId": "S3-T404-DEDUP", "DeliveryStatusDescription": "Processing"}})
+            if m == "GET"
+            else (503, {"Message": "Service Unavailable"})
+        )
+        env = self._new_env()
+        env["monta.confirmation.retry"].browse(vc.id).write({"next_retry_at": _odoo_fields.Datetime.now() - timedelta(minutes=1)})
+        env.cr.commit()
+        env = self._new_env()
+        env["monta.confirmation.retry"].process_due_cancel_retries()
+        env.cr.commit()
+        notes_after_t3 = len(self._new_env()["stock.picking"].browse(pid_c)._raw().get("_messages") or [])
+        self.assertEqual(notes_after_t3, notes_after_t2 + 1, "Changed reason must write 1 new note")
+
     # ------------------------------------------------------------------
     # Test 7: Pre-commit cancel (route filter) makes 0 HTTP calls;
     #         pending delivery cancelled before cron sends never ships
@@ -1230,45 +1314,66 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         })
         env.cr.commit()
 
-        # 1. DONE delivery pushed Wed Jan 6 (before baseline? No, after Jan 5; >2 bd) -> in LIST & ALERT
+        checked_at = datetime(2027, 1, 10, 12, 0, 0)
+        # 1. Checked DONE delivery pushed Wed Jan 6 (>2 bd, after baseline) -> in LIST & ALERT
         _, p_done_id = self._make_so_and_picking(
             "S3-L-DONE", pushed=True, state="done",
             last_push=datetime(2027, 1, 6, 9, 0, 0), status_group="processing",
+            last_status_check=checked_at,
         )
-        # 2. OPEN delivery pushed Thu Jan 7 09:00 UTC (>2 bd, after baseline) -> in LIST & ALERT
+        # 2. Checked OPEN delivery pushed Thu Jan 7 09:00 UTC (>2 bd, after baseline) -> in LIST & ALERT
         _, p_open_id = self._make_so_and_picking(
             "S3-L-OPEN", pushed=True, state="assigned",
             last_push=datetime(2027, 1, 7, 9, 0, 0), status_group=False,
+            last_status_check=checked_at,
         )
-        # 3. DONE delivery pushed Jan 2 (within 30d, BEFORE baseline Jan 5) -> in LIST, NOT in ALERT!
+        # 3. Checked DONE delivery pushed Jan 2 (within 30d, BEFORE baseline Jan 5) -> in LIST, NOT in ALERT!
         _, p_prebase_id = self._make_so_and_picking(
             "S3-L-PREBASE", pushed=True, state="done",
             last_push=datetime(2027, 1, 2, 9, 0, 0), status_group="processing",
+            last_status_check=checked_at,
+        )
+        # 3b. NEVER CHECKED delivery (monta_last_status_check=False, after baseline) -> NOT in checked list, IN unchecked filter!
+        _, p_unchecked_id = self._make_so_and_picking(
+            "S3-L-UNCHECKED", pushed=True, state="done",
+            last_push=datetime(2027, 1, 6, 10, 0, 0), status_group=False,
+            last_status_check=False,
+        )
+        # 3c. NEVER CHECKED delivery BEFORE baseline -> in 30d unchecked filter, NOT in alert unchecked count!
+        _, p_unchecked_prebase_id = self._make_so_and_picking(
+            "S3-L-UNCHECKED-OLD", pushed=True, state="done",
+            last_push=datetime(2027, 1, 3, 10, 0, 0), status_group=False,
+            last_status_check=False,
         )
         # 4. Delivery pushed Friday Jan 8 15:00 UTC (only 0.x business days by Mon 10:00!) -> NOT in LIST
         _, p_fri_id = self._make_so_and_picking(
             "S3-L-FRI", pushed=True, state="assigned",
             last_push=datetime(2027, 1, 8, 15, 0, 0), status_group="processing",
+            last_status_check=checked_at,
         )
         # 5. Delivery pushed Thu Jan 7 14:00 UTC (<2 bd at Mon 10:00 UTC) -> NOT in LIST
         _, p_thu_pm_id = self._make_so_and_picking(
             "S3-L-THUPM", pushed=True, state="assigned",
             last_push=datetime(2027, 1, 7, 14, 0, 0), status_group="processing",
+            last_status_check=checked_at,
         )
         # 6. Shipped DONE delivery (in_transit) -> NOT in LIST
         _, p_ship_id = self._make_so_and_picking(
             "S3-L-SHIP", pushed=True, state="done",
             last_push=datetime(2027, 1, 6, 9, 0, 0), status_group="in_transit",
+            last_status_check=checked_at,
         )
         # 7. Old delivery (>30 days ago) -> NOT in LIST
         _, p_old_id = self._make_so_and_picking(
             "S3-L-OLD", pushed=True, state="done",
             last_push=datetime(2026, 12, 1, 9, 0, 0), status_group="processing",
+            last_status_check=checked_at,
         )
         # 8. Cancelled delivery -> NOT in LIST
         _, p_canc_id = self._make_so_and_picking(
             "S3-L-CANC", pushed=True, state="cancel",
             last_push=datetime(2027, 1, 6, 9, 0, 0), status_group="processing",
+            last_status_check=checked_at,
         )
 
         chk = self._new_env()
@@ -1278,11 +1383,23 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         alert_ids = set(chk["stock.picking"].search(
             chk["stock.picking"]._monta_unshipped_2d_domain(now=now_mon, use_alert_baseline=True)
         ).ids)
+        unchecked_list_ids = set(chk["stock.picking"].search(
+            chk["stock.picking"]._monta_unshipped_2d_unchecked_domain(now=now_mon, use_alert_baseline=False)
+        ).ids)
+        unchecked_alert_ids = set(chk["stock.picking"].search(
+            chk["stock.picking"]._monta_unshipped_2d_unchecked_domain(now=now_mon, use_alert_baseline=True)
+        ).ids)
 
-        # List includes DONE + OPEN + pre-baseline (within 30d), excludes Fri/ThuPM/shipped/old/cancelled
+        # Checked list includes DONE + OPEN + pre-baseline (within 30d), excludes never-checked & Fri/ThuPM/shipped/old/cancelled
         self.assertEqual(list_ids, {p_done_id, p_open_id, p_prebase_id})
-        # Alert excludes pre-baseline!
+        # Checked alert excludes pre-baseline & never-checked!
         self.assertEqual(alert_ids, {p_done_id, p_open_id})
+        # Separate "Status Never Checked" filter shows unchecked deliveries (30d for list, post-baseline for alert)
+        self.assertEqual(unchecked_list_ids, {p_unchecked_id, p_unchecked_prebase_id})
+        self.assertEqual(unchecked_alert_ids, {p_unchecked_id})
+        # Default action sets search_default_status_checked=1
+        act = chk["stock.picking"].action_open_unshipped_2d_pickings()
+        self.assertEqual(act["context"].get("search_default_status_checked"), 1)
 
         # Verify Sunday clamping: on Sunday Jan 10 16:00 UTC, Friday Jan 8 15:00 & Thu Jan 7 14:00 are NOT flagged
         now_sun = datetime(2027, 1, 10, 16, 0, 0)
@@ -1325,8 +1442,10 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         self.assertEqual(so.state, "cancel")
         self.assertEqual(p.state, "assigned")
         self.assertEqual(p.monta_cancel_state, "refused")
-        so_notes = " ".join(so._raw().get("_messages") or [])
-        self.assertIn(f"Order is cancelled, but delivery {p.name} still goes out", so_notes)
+        # Staging 3: EXACTLY ONE note on the cancelled order (NOT 2!)
+        so_msgs = so._raw().get("_messages") or []
+        self.assertEqual(len(so_msgs), 1, f"Expected 1 note on cancelled order, got {len(so_msgs)}: {so_msgs}")
+        self.assertIn(f"Order is cancelled, but delivery {p.name} still goes out", so_msgs[0])
 
         # Delivery MUST stay in picking status queue!
         selected = chk["stock.picking"]._monta_select_pickings_for_status_sync(batch_limit=200)
@@ -1341,9 +1460,11 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(self._new_env()["stock.picking"].browse(pid).state, "done")
 
-        # Part B: Waiting cancel on cancelled SO -> note says "waits for cancel in Monta"
+        # Part B: Waiting cancel on cancelled SO -> EXACTLY ONE note on order saying "waits for cancel in Monta"
         so2_id, p2_id = self._make_so_and_picking("S3-SO-WAIT", pushed=True, push_state="sent")
-        self.registry.http_handler = lambda m, path, pl: (400, {"Code": 42, "Message": "Order is not yet verified"})
+        self.registry.http_handler = lambda m, path, pl: (
+            400, {"OrderDeleteInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]}
+        )
         env = self._new_env()
         env["sale.order"].browse(so2_id).action_cancel()
         env.cr.commit()
@@ -1353,8 +1474,9 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         p2 = chk["stock.picking"].browse(p2_id)
         self.assertEqual(so2.state, "cancel")
         self.assertEqual(p2.monta_cancel_state, "pending")
-        so2_notes = " ".join(so2._raw().get("_messages") or [])
-        self.assertIn(f"Order is cancelled, but delivery {p2.name} waits for cancel in Monta", so2_notes)
+        so2_msgs = so2._raw().get("_messages") or []
+        self.assertEqual(len(so2_msgs), 1, f"Expected 1 note on cancelled order, got {len(so2_msgs)}: {so2_msgs}")
+        self.assertIn(f"Order is cancelled, but delivery {p2.name} waits for cancel in Monta", so2_msgs[0])
 
     # ------------------------------------------------------------------
     # Test 10 (Point 5): Open delivered/returned stay in status queue;
@@ -1417,9 +1539,18 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
     #         dedupes same day
     # ------------------------------------------------------------------
     def test_11_correction6_daily_alert_internal_activity_only_updates_and_dedupes(self):
-        # Historical delivery from 10 days ago
+        # Historical deliveries from 10 days ago (1 checked, 1 never checked) -> before baseline
         day0 = datetime(2027, 1, 10, 8, 0, 0)
-        self._make_so_and_picking("S3-HIST", pushed=True, state="done", last_push=datetime(2027, 1, 1, 9, 0, 0))
+        self._make_so_and_picking(
+            "S3-HIST-CHK", pushed=True, state="done",
+            last_push=datetime(2027, 1, 1, 9, 0, 0),
+            last_status_check=datetime(2027, 1, 5, 9, 0, 0),
+        )
+        self._make_so_and_picking(
+            "S3-HIST-UNCHK", pushed=True, state="done",
+            last_push=datetime(2027, 1, 2, 9, 0, 0),
+            last_status_check=False,
+        )
 
         # Very first run initializes baseline -> 0 alerts, 0 emails (no flood!)
         env = self._new_env()
@@ -1429,11 +1560,22 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         self.assertEqual(len(self._new_env()["mail.activity"].search([])), 0)
         self.assertEqual(len(self._new_env()["mail.mail"].search([])), 0)
 
-        # Two new unshipped deliveries pushed on Mon Jan 11 (1 open, 1 done)
-        self._make_so_and_picking("S3-D1-A", pushed=True, state="assigned", last_push=datetime(2027, 1, 11, 9, 0, 0))
-        self._make_so_and_picking("S3-D1-B", pushed=True, state="done", last_push=datetime(2027, 1, 11, 9, 30, 0))
+        # Two checked unshipped deliveries + ONE never-checked delivery pushed on Mon Jan 11 (after baseline)
+        checked_at = datetime(2027, 1, 13, 12, 0, 0)
+        self._make_so_and_picking(
+            "S3-D1-A", pushed=True, state="assigned",
+            last_push=datetime(2027, 1, 11, 9, 0, 0), last_status_check=checked_at,
+        )
+        self._make_so_and_picking(
+            "S3-D1-B", pushed=True, state="done",
+            last_push=datetime(2027, 1, 11, 9, 30, 0), last_status_check=checked_at,
+        )
+        self._make_so_and_picking(
+            "S3-D1-UNCHK", pushed=True, state="done",
+            last_push=datetime(2027, 1, 11, 9, 45, 0), last_status_check=False,
+        )
 
-        # Run on Thu Jan 14 (Day 1 alert) -> 1 activity per internal user (2 total), 0 for portal, 0 emails!
+        # Run on Thu Jan 14 (Day 1 alert): counts ONLY 2 checked + 1 line for 1 post-baseline never-checked!
         day1 = datetime(2027, 1, 14, 8, 0, 0)
         env = self._new_env()
         c1 = env["stock.picking"]._cron_monta_alert_unshipped_2d(now=day1)
@@ -1447,6 +1589,10 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         self.assertEqual({a.user_id for a in acts_d1}, {self.u_int1.id, self.u_int2.id})
         self.assertNotIn(self.u_portal.id, {a.user_id for a in acts_d1})
         self.assertIn("<strong>2</strong>", acts_d1[0].note)
+        self.assertIn(
+            "1 deliveries sent more than 2 working days ago were never checked.",
+            acts_d1[0].note,
+        )
 
         # Run a second time on SAME day (Thu Jan 14 afternoon) -> skipped!
         env = self._new_env()
@@ -1455,9 +1601,12 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         self.assertEqual(c1_dup, 0)
         self.assertEqual(len(self._new_env()["mail.activity"].search([])), 2)
 
-        # Add a 3rd unshipped delivery pushed Tue Jan 12, then run on Fri Jan 15 (Day 2)
+        # Add a 3rd checked unshipped delivery pushed Tue Jan 12, then run on Fri Jan 15 (Day 2)
         # while yesterday's activities are STILL OPEN -> UPDATES them, does NOT create a 2nd one!
-        self._make_so_and_picking("S3-D2-C", pushed=True, state="assigned", last_push=datetime(2027, 1, 12, 9, 0, 0))
+        self._make_so_and_picking(
+            "S3-D2-C", pushed=True, state="assigned",
+            last_push=datetime(2027, 1, 12, 9, 0, 0), last_status_check=checked_at,
+        )
         day2 = datetime(2027, 1, 15, 8, 0, 0)
         env = self._new_env()
         c2 = env["stock.picking"]._cron_monta_alert_unshipped_2d(now=day2)
@@ -1471,6 +1620,74 @@ class TestStep3DoneAndCancelUnit(unittest.TestCase):
         for a in acts_d2:
             self.assertIn("<strong>3</strong>", a.note)
             self.assertEqual(a.date_deadline, date(2027, 1, 15))
+
+    # ------------------------------------------------------------------
+    # Test 12 (Staging 4): Save per cancel in cron (commit after each
+    #          cancel so a crash on #2 preserves #1 and #3 still runs),
+    #          and NEVER commits in test mode
+    # ------------------------------------------------------------------
+    def test_12_staging4_commit_per_cancel_in_cron_and_no_commit_in_tests(self):
+        _, p1 = self._make_so_and_picking("S3-CMT-1", pushed=True, push_state="sent")
+        _, p2 = self._make_so_and_picking("S3-CMT-2", pushed=True, push_state="sent")
+        _, p3 = self._make_so_and_picking("S3-CMT-3", pushed=True, push_state="sent")
+
+        due_time = _odoo_fields.Datetime.now() - timedelta(minutes=1)
+        env = self._new_env()
+        for pid, wid in ((p1, "S3-CMT-1"), (p2, "S3-CMT-2"), (p3, "S3-CMT-3")):
+            env["monta.confirmation.retry"].create({
+                "picking_id": pid,
+                "operation_type": "outbound_cancel",
+                "monta_ref": wid,
+                "state": "pending",
+                "next_retry_at": due_time,
+            })
+        env.cr.commit()
+
+        # Part A: In test mode (_monta_in_test_mode() == True) -> 0 commits!
+        self.registry.http_handler = lambda m, path, pl: (
+            400, {"OrderDeleteInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]}
+        )
+        commit_calls = []
+        env = self._new_env()
+        retry_model = env["monta.confirmation.retry"]
+        with patch.object(_Step3Retry, "_monta_commit_cursor", side_effect=lambda *a, **kw: commit_calls.append(1)):
+            retry_model.process_due_cancel_retries(allow_commit=True)
+        self.assertEqual(len(commit_calls), 0, "Must NEVER commit while in test mode")
+
+        # Reset next_retry_at to due again for Part B
+        env = self._new_env()
+        for r in env["monta.confirmation.retry"].search([("operation_type", "=", "outbound_cancel")]):
+            r.write({"next_retry_at": due_time})
+        env.cr.commit()
+
+        # Part B: Outside test mode (cron) -> commits after EACH cancel; crash on #2 preserves #1 and #3 succeeds!
+        self.registry.http_handler = lambda m, path, pl: (204, {})
+        orig_exec = _Step3Retry._execute_single_retry
+
+        def crash_on_second(rec_self):
+            if rec_self.monta_ref == "S3-CMT-2":
+                raise RuntimeError("Simulated crash on cancel #2")
+            return orig_exec(rec_self)
+
+        real_commits = []
+        env = self._new_env()
+        orig_commit = env.cr.commit
+
+        def tracked_commit(self_retry):
+            real_commits.append(1)
+            orig_commit()
+
+        with patch.object(_Step3Retry, "_monta_in_test_mode", return_value=False), \
+             patch.object(_Step3Retry, "_execute_single_retry", crash_on_second), \
+             patch.object(_Step3Retry, "_monta_commit_cursor", tracked_commit):
+            env["monta.confirmation.retry"].process_due_cancel_retries(allow_commit=True)
+
+        # Committed after #1 and after #3 (2 commits); #1 and #3 persisted as cancelled, #2 rolled back & stays open!
+        self.assertEqual(len(real_commits), 2)
+        chk = self._new_env()
+        self.assertEqual(chk["stock.picking"].browse(p1).state, "cancel")
+        self.assertEqual(chk["stock.picking"].browse(p2).state, "assigned")
+        self.assertEqual(chk["stock.picking"].browse(p3).state, "cancel")
 
 
 # ==============================================================================
@@ -1623,11 +1840,11 @@ if HAS_ODOO:
             self.assertNotEqual(p_on.state, "done")
 
         def test_real_02_code42_waiting_cancel_and_refused_on_cancelled_so(self):
-            # Code 42 -> waits and retries; then 204 cancels
+            # Real Monta staging DELETE response: OrderDeleteInvalidReasons + Code 42 -> waits & retries; then 204 cancels
             so1, p1 = self._make_so_and_picking("QA-S3-C42")
             p1.sudo().write({"monta_pushed": True, "monta_push_state": "sent"})
             self.mock_handler = lambda m, path, pl: (
-                400, {"OrderInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]}
+                400, {"OrderDeleteInvalidReasons": [{"Code": 42, "Message": "Order is not yet verified"}]}
             )
             p1.action_cancel()
             self.assertNotEqual(p1.state, "cancel")
@@ -1643,14 +1860,22 @@ if HAS_ODOO:
             self.assertEqual(p1.state, "cancel")
             self.assertEqual(retry.state, "resolved")
 
-            # Correction 5: Refused cancel on cancelled SO -> stays open, note on SO, in status queue
+            # Correction 5 + Staging 3 & 5: Refused cancel on cancelled SO (disable_cancel_warning=True) ->
+            # stays open, ONE note on SO, in status queue
             so2, p2 = self._make_so_and_picking("QA-S3-SOREF")
             p2.sudo().write({"monta_pushed": True, "monta_push_state": "sent"})
-            self.mock_handler = lambda m, path, pl: (400, {"Message": "Already packed"})
-            so2.action_cancel()
+            self.mock_handler = lambda m, path, pl: (
+                400, {"OrderDeleteInvalidReasons": [{"Code": 99, "Message": "Already packed"}]}
+            )
+            msgs_before = len(so2.message_ids)
+            so2.with_context(disable_cancel_warning=True).action_cancel()
             self.assertEqual(so2.state, "cancel")
             self.assertNotEqual(p2.state, "cancel")
             self.assertEqual(p2.monta_cancel_state, "refused")
+            new_monta_msgs = so2.message_ids[:len(so2.message_ids) - msgs_before].filtered(
+                lambda m: "Monta Integration:" in (m.body or "")
+            )
+            self.assertEqual(len(new_monta_msgs), 1, "Refused cancel on cancelled SO must post exactly 1 note on SO")
             self.assertIn(
                 p2.id,
                 self.env["stock.picking"]._monta_select_pickings_for_status_sync(batch_limit=500).ids,
@@ -1719,13 +1944,25 @@ if HAS_ODOO:
                 "monta_pushed": True,
                 "monta_last_push": datetime(2027, 1, 11, 9, 0, 0),
                 "monta_status_group": "processing",
+                "monta_last_status_check": datetime(2027, 1, 13, 12, 0, 0),
             })
             p_done._monta_auto_validate_immediately()
             self.assertEqual(p_done.state, "done")
 
-            # List includes DONE delivery without relying on monta_shipped_at
+            _, p_unchecked = self._make_so_and_picking("QA-S3-UNCHK2D")
+            p_unchecked.sudo().write({
+                "monta_pushed": True,
+                "monta_last_push": datetime(2027, 1, 11, 9, 30, 0),
+                "monta_last_status_check": False,
+            })
+
+            # Checked list includes checked DONE delivery and excludes never-checked delivery
             dom = self.env["stock.picking"]._monta_unshipped_2d_domain(now=now_d1, use_alert_baseline=False)
-            self.assertIn(p_done.id, self.env["stock.picking"].sudo().search(dom).ids)
+            checked_ids = self.env["stock.picking"].sudo().search(dom).ids
+            self.assertIn(p_done.id, checked_ids)
+            self.assertNotIn(p_unchecked.id, checked_ids)
+            unchk_dom = self.env["stock.picking"]._monta_unshipped_2d_unchecked_domain(now=now_d1, use_alert_baseline=False)
+            self.assertIn(p_unchecked.id, self.env["stock.picking"].sudo().search(unchk_dom).ids)
 
             mail_before = self.env["mail.mail"].sudo().search_count([])
             c1 = self.env["stock.picking"]._cron_monta_alert_unshipped_2d(now=now_d1)

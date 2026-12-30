@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 import json
 import logging
+import threading
 from datetime import timedelta
 
-from odoo import api, fields, models, _
+from odoo import api, fields, models, tools, _
 
 _logger = logging.getLogger(__name__)
 
@@ -323,8 +324,25 @@ class MontaConfirmationRetry(models.Model):
         return False
 
     @api.model
-    def process_due_cancel_retries(self, limit=50):
-        """Process due outbound_cancel and outbound_cancel_verify retries (run every 5 min, BEFORE pending pushes)."""
+    def _monta_in_test_mode(self):
+        return (
+            bool(getattr(threading.current_thread(), "testing", False))
+            or bool(self.env.registry.in_test_mode())
+            or bool(tools.config.get("test_enable"))
+            or bool(self.env.context.get("monta_no_commit"))
+        )
+
+    @api.model
+    def _monta_commit_cursor(self):
+        self.env.cr.commit()
+
+    @api.model
+    def process_due_cancel_retries(self, limit=50, allow_commit=False):
+        """
+        Process due outbound_cancel and outbound_cancel_verify retries (run every 5 min,
+        BEFORE pending pushes). Commits after each cancel when allow_commit=True (in cron,
+        never in tests) so a later crash does not roll back earlier cancel results.
+        """
         now = fields.Datetime.now()
         due = self.sudo().search([
             ("operation_type", "in", ("outbound_cancel", "outbound_cancel_verify")),
@@ -334,10 +352,21 @@ class MontaConfirmationRetry(models.Model):
             ("next_retry_at", "<=", now),
         ], limit=limit, order="next_retry_at asc, id asc")
 
+        can_commit = bool(allow_commit) and not self._monta_in_test_mode()
         resolved = 0
         for rec in due:
-            if rec._execute_single_retry():
-                resolved += 1
+            try:
+                if rec._execute_single_retry():
+                    resolved += 1
+                if can_commit:
+                    self._monta_commit_cursor()
+            except Exception:
+                _logger.exception("[Monta Cancel Retry] Unexpected error on retry id=%s", rec.id)
+                if can_commit:
+                    try:
+                        self.env.cr.rollback()
+                    except Exception:
+                        pass
         if due:
             _logger.info("[Monta Cancel Retry] Processed %d due cancel retries (%d resolved).", len(due), resolved)
         return len(due)
