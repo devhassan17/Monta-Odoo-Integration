@@ -233,14 +233,24 @@ class MontaOrderStatus(models.Model):
             try:
                 if record.order_kind == "renewal" and record.picking_id:
                     # send renewal picking payload
-                    record.picking_id.with_context(force_send_to_monta=True).action_send_renewal_to_monta(
+                    res = record.picking_id.with_context(force_send_to_monta=True).action_send_renewal_to_monta(
                         sale_order=sale_order
                     )
-                    sale_order.message_post(body="✅ Renewal delivery sent to Monta manually from Monta Order Status.")
+                    if res is True:
+                        sale_order.message_post(body="✅ Renewal delivery sent to Monta manually from Monta Order Status.")
+                    elif res == "queued":
+                        sale_order.message_post(body="⏳ Renewal delivery queued to send to Monta after save.")
+                    else:
+                        sale_order.message_post(body="❌ Renewal delivery was not sent to Monta (check delivery error/chatter).")
                 else:
                     # normal sale order send
-                    sale_order.with_context(force_send_to_monta=True)._action_send_to_monta()
-                    sale_order.message_post(body="✅ Order sent to Monta manually from Monta Order Status.")
+                    res = sale_order.with_context(force_send_to_monta=True)._action_send_to_monta()
+                    if res is True:
+                        sale_order.message_post(body="✅ Order sent to Monta manually from Monta Order Status.")
+                    elif res == "queued":
+                        sale_order.message_post(body="⏳ Order queued to send to Monta after save.")
+                    else:
+                        sale_order.message_post(body="❌ Order was not sent to Monta (check delivery error/chatter).")
 
             except Exception as e:
                 sale_order.message_post(body=f"❌ Failed to send to Monta manually: {e}")

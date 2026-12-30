@@ -153,26 +153,54 @@ class AccountMove(models.Model):
                     )
                     continue
 
-                # Create the delivery and ensure it is pushed to Monta
+                # Create the delivery and ensure it is pushed (or queued post-commit) to Monta.
+                # Use a savepoint ONLY when the Step 2 switch is ON (when OFF, POST runs
+                # inside the transaction and rolling back a savepoint after POST would
+                # delete a delivery that Monta already accepted).
+                cfg = self.env["monta.config"].sudo().get_for_company(so.company_id)
+                fixed_mode = bool(cfg and cfg.use_fixed_renewal_order_id)
                 try:
-                    picking = so._monta_create_subscription_delivery(invoice=move)
-                    if picking:
-                        _logger.info(
-                            "[Monta Invoice Hook] Delivery %s created for SO %s (invoice %s).",
-                            picking.name, so.name, move.name,
-                        )
-                        # If delivery was created but push didn't happen, force it now
-                        if not picking.monta_pushed:
-                            _logger.info(
-                                "[Monta Invoice Hook] Delivery %s not yet pushed — pushing now.",
-                                picking.name,
-                            )
-                            picking.with_context(monta_create_delivery=True).action_push_to_monta()
+                    if fixed_mode:
+                        with self.env.cr.savepoint():
+                            picking = so._monta_create_subscription_delivery(invoice=move)
+                            if picking:
+                                _logger.info(
+                                    "[Monta Invoice Hook] Delivery %s created for SO %s (invoice %s, push_state=%s).",
+                                    picking.name, so.name, move.name, picking.monta_push_state,
+                                )
+                                if (
+                                    not picking.monta_pushed
+                                    and picking.monta_push_state not in ("pending", "error")
+                                ):
+                                    _logger.info(
+                                        "[Monta Invoice Hook] Delivery %s not yet queued — queueing now.",
+                                        picking.name,
+                                    )
+                                    picking.with_context(monta_create_delivery=True).action_push_to_monta()
+                            else:
+                                _logger.warning(
+                                    "[Monta Invoice Hook] No delivery returned for SO %s invoice %s.",
+                                    so.name, move.name,
+                                )
                     else:
-                        _logger.warning(
-                            "[Monta Invoice Hook] No delivery returned for SO %s invoice %s.",
-                            so.name, move.name,
-                        )
+                        picking = so._monta_create_subscription_delivery(invoice=move)
+                        if picking:
+                            _logger.info(
+                                "[Monta Invoice Hook] Delivery %s created for SO %s (invoice %s).",
+                                picking.name, so.name, move.name,
+                            )
+                            # If delivery was created but push didn't happen, force it now
+                            if not picking.monta_pushed:
+                                _logger.info(
+                                    "[Monta Invoice Hook] Delivery %s not yet pushed — pushing now.",
+                                    picking.name,
+                                )
+                                picking.with_context(monta_create_delivery=True).action_push_to_monta()
+                        else:
+                            _logger.warning(
+                                "[Monta Invoice Hook] No delivery returned for SO %s invoice %s.",
+                                so.name, move.name,
+                            )
                 except Exception as e:
                     _logger.exception(
                         "[Monta Invoice Hook] Error creating renewal delivery for SO %s (invoice %s): %s",

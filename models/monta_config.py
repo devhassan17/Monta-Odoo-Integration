@@ -94,6 +94,12 @@ class MontaConfig(models.Model):
         help="Keep Monta-pushed deliveries (including PNLMD/OUT subscription renewals) open at push time, "
              "and validate them with Monta's actual shipped quantities and shipped timestamp once Monta reports Shipped.",
     )
+    use_fixed_renewal_order_id = fields.Boolean(
+        string="Fixed Renewal Order Number & Post-Commit Push",
+        default=False,
+        help="Use a fixed period-based WebshopOrderId (<order>-<YYYYMMDD>) for subscription renewals "
+             "and send deliveries to Monta only after Odoo has committed.",
+    )
     # Delivery Options Visibility
     enable_next_day_delivery = fields.Boolean(
         string="Enable Next Day Delivery",

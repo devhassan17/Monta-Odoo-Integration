@@ -281,7 +281,7 @@ class MontaOutboundImportService(models.AbstractModel):
         Stock Picking (excluding Monta-imported records).
         """
         clean_id = re.sub(r"^Test\s+", "", webshop_id or "", flags=re.IGNORECASE).strip()
-        base_id = re.sub(r"-PICK\d+$", "", clean_id, flags=re.IGNORECASE).strip()
+        base_id = re.sub(r"-(?:PICK\d+|\d{8}|EXTRA\d+)$", "", clean_id, flags=re.IGNORECASE).strip()
 
         SaleOrder = self.env["sale.order"].sudo()
         Picking = self.env["stock.picking"].sudo()

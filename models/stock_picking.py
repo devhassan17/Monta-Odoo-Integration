@@ -1,10 +1,23 @@
 # -*- coding: utf-8 -*-
+import hashlib
 import json
 import logging
+import re
+import threading
+from datetime import datetime, timedelta
+from urllib.parse import quote
 
-from odoo import api, fields, models, _
+from odoo import SUPERUSER_ID, api, fields, models, tools, _
 
 _logger = logging.getLogger(__name__)
+
+_EXTRA_SUFFIX_RE = re.compile(r"-EXTRA(\d+)$", re.IGNORECASE)
+_COPY_EXTRA_HINT = "Mark this as an extra delivery to send it again."
+
+
+def _monta_lock_key_int64(tag, value):
+    raw = f"{tag}:{value}".encode("utf-8")
+    return int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=True)
 
 
 class StockPicking(models.Model):
@@ -13,6 +26,45 @@ class StockPicking(models.Model):
     monta_pushed = fields.Boolean(string="Pushed to Monta", default=False, copy=False)
     monta_webshop_order_id = fields.Char(string="Monta Webshop Order ID", copy=False, index=True)
     monta_last_push = fields.Datetime(string="Monta Last Push", copy=False)
+    monta_renewal_invoice_id = fields.Many2one(
+        comodel_name="account.move",
+        string="Monta Renewal Invoice",
+        copy=False,
+        index=True,
+        ondelete="set null",
+    )
+    monta_renewal_period_start = fields.Date(
+        string="Monta Renewal Period Start",
+        copy=False,
+        index=True,
+    )
+    monta_is_extra_delivery = fields.Boolean(
+        string="Extra Monta Delivery (-EXTRA)",
+        default=False,
+        copy=False,
+        help="Check this to send an additional manual delivery with a unique -EXTRA number.",
+    )
+    monta_push_state = fields.Selection(
+        selection=[
+            ("none", "Not Queued"),
+            ("pending", "Pending Push"),
+            ("sent", "Sent"),
+            ("error", "Error"),
+        ],
+        string="Monta Push State",
+        default="none",
+        copy=False,
+        index=True,
+    )
+    monta_push_queued_at = fields.Datetime(
+        string="Monta Push Queued At",
+        copy=False,
+        index=True,
+    )
+    monta_push_error = fields.Text(
+        string="Monta Push Error",
+        copy=False,
+    )
     monta_bun_import = fields.Boolean(
         string="Imported from Monta (BUN/Portal)",
         default=False,
@@ -228,15 +280,17 @@ class StockPicking(models.Model):
             return False
 
         # Block native/regular deliveries of subscription Sales Orders from being sent to Monta.
-        # Subscription orders must ONLY send invoice-driven deliveries (origin contains 'Subscription Renewal').
+        # Subscription orders must ONLY send invoice-driven deliveries (origin contains 'Subscription Renewal'),
+        # unless staff explicitly marked this picking as an extra manual delivery (when Step 2 switch is ON).
         _sf = self.sale_id._fields
+        _allow_manual_extra = bool(cfg.use_fixed_renewal_order_id and self.monta_is_extra_delivery)
         _is_sub_so = (
             'Subscription Renewal' in (self.origin or '')
             or ('subscription_state' in _sf and getattr(self.sale_id, 'subscription_state', '') in ('2_renewal', '3_progress', '4_paused'))
             or ('is_subscription' in _sf and self.sale_id.is_subscription)
             or ('plan_id' in _sf and bool(self.sale_id.plan_id))
         )
-        if _is_sub_so:
+        if _is_sub_so and not _allow_manual_extra:
             # Strict state check: Subscription state must be strictly '3_progress' (In Progress)
             # to allow pushing, unless this is a newly created delivery explicitly authorized by context.
             if 'subscription_state' in _sf:
@@ -401,18 +455,306 @@ class StockPicking(models.Model):
         
         return first_picking and first_picking.id == self.id
 
-    def _monta_make_webshop_order_id(self, so):
-        self.ensure_one()
-        if self.monta_webshop_order_id:
-            return self.monta_webshop_order_id
+    @api.model
+    def _monta_extract_invoice_deferred_start_date(self, invoice):
+        """
+        Return the earliest filled deferred_start_date across product lines of the invoice.
+        No fallbacks (never invoice_date, next_invoice_date, or today).
+        """
+        if not invoice:
+            return False
+        dates = []
+        for line in invoice.invoice_line_ids:
+            if not getattr(line, "product_id", False):
+                continue
+            if "deferred_start_date" in line._fields:
+                d = line.deferred_start_date
+                if d:
+                    if hasattr(d, "date") and callable(d.date):
+                        d = d.date()
+                    dates.append(d)
+        return min(dates) if dates else False
 
+    @api.model
+    def _monta_is_first_posted_invoice(self, so, invoice):
+        """Return True if invoice is the first posted non-reversed customer invoice of so."""
+        if not so or not invoice:
+            return False
+        posted = so.invoice_ids.filtered(
+            lambda inv: inv.move_type == "out_invoice"
+            and inv.state == "posted"
+            and getattr(inv, "payment_state", "") != "reversed"
+            and not (hasattr(inv, "reversal_move_ids") and inv.reversal_move_ids)
+        ).sorted(key=lambda inv: (inv.create_date or datetime(1970, 1, 1), inv.id))
+        return bool(posted and posted[0].id == invoice.id)
+
+    @api.model
+    def _monta_is_base_webshop_id(self, webshop_id, so):
+        if not webshop_id or not so:
+            return False
+        w = str(webshop_id).strip().lower()
+        s = str(so.name or "").strip().lower()
+        if not s:
+            return False
+        s_dash = s.replace("/", "-")
+        return w in (s, f"test {s}", s_dash, f"test {s_dash}")
+
+    def _monta_is_renewal_picking(self):
+        self.ensure_one()
+        return bool(self.monta_renewal_invoice_id or "Subscription Renewal" in (self.origin or ""))
+
+    def _monta_resolve_picking_invoice(self, so=None):
+        self.ensure_one()
+        if self.monta_renewal_invoice_id:
+            return self.monta_renewal_invoice_id
+        so = so or self.sale_id
+        origin = self.origin or ""
+        marker = "Subscription Renewal - "
+        if so and marker in origin:
+            tail = origin.split(marker, 1)[1].strip()
+            if tail.endswith(")"):
+                tail = tail[:-1].strip()
+            if tail and tail != "Renewal":
+                matches = so.invoice_ids.filtered(
+                    lambda inv: inv.move_type == "out_invoice" and inv.name == tail
+                )
+                posted = matches.filtered(lambda inv: inv.state == "posted")
+                if posted:
+                    return posted[:1]
+                if matches:
+                    return matches[:1]
+        return self.env["account.move"].browse()
+
+    def _monta_next_extra_webshop_order_id(self, so, prefix):
+        self.ensure_one()
         so_name = (so.name or "").replace("/", "-")
-        
+        base_extra = f"{prefix}{so_name}-EXTRA"
+        pattern = re.compile(rf"^{re.escape(base_extra)}(\d+)$", re.IGNORECASE)
+        max_num = 0
+
+        existing_pickings = self.sudo().search([
+            ("sale_id", "=", so.id),
+            ("monta_webshop_order_id", "!=", False),
+        ])
+        for p in existing_pickings:
+            m = pattern.match((p.monta_webshop_order_id or "").strip())
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+
+        Status = self.env["monta.order.status"].sudo()
+        existing_statuses = Status.search([
+            ("sale_order_id", "=", so.id),
+            ("order_name", "!=", False),
+        ])
+        for st in existing_statuses:
+            m = pattern.match((st.order_name or "").strip())
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+
+        return f"{base_extra}{max_num + 1}"
+
+    def _monta_find_blocking_other_picking(self, so=None, webshop_order_id=None, invoice=None, check_all_orders=False):
+        """
+        Return another non-extra outgoing picking that blocks this picking from using the
+        same webshop_order_id or invoice.
+
+        Rule: block ONLY when another non-extra delivery (any state, including done/cancel)
+        is OLDER (lower id) OR was already sent (monta_pushed=True).
+        Never blocks the original delivery because of a newer unpushed copy.
+        """
+        self.ensure_one()
+        so = so or self.sale_id
+        wid_low = (webshop_order_id or "").strip().lower()
+        inv_id = invoice.id if invoice else False
+        inv_name = invoice.name if invoice else False
+
+        domain = [
+            ("picking_type_code", "=", "outgoing"),
+            ("monta_bun_import", "=", False),
+            ("id", "!=", self.id),
+        ]
+        if not check_all_orders and so:
+            domain.append(("sale_id", "=", so.id))
+        elif check_all_orders and webshop_order_id:
+            domain.append(("monta_webshop_order_id", "!=", False))
+
+        candidates = self.sudo().search(domain, order="id asc")
+        for other in candidates:
+            if other.monta_is_extra_delivery:
+                continue
+            if not (other.id < self.id or other.monta_pushed):
+                continue
+
+            if wid_low and (other.monta_webshop_order_id or "").strip().lower() == wid_low:
+                return other
+            if inv_id and other.monta_renewal_invoice_id and other.monta_renewal_invoice_id.id == inv_id:
+                return other
+            if inv_name and other.origin and f"Subscription Renewal - {inv_name}" in other.origin:
+                return other
+
+        return self.browse()
+
+    def _monta_record_push_error(
+        self,
+        sale_order,
+        error_msg,
+        webshop_order_id=None,
+        is_renewal=False,
+        status_code=0,
+        body=None,
+        record_retry=False,
+    ):
+        self.ensure_one()
+        self.sudo().write({
+            "monta_pushed": False,
+            "monta_push_state": "error",
+            "monta_push_error": error_msg,
+        })
+        if webshop_order_id and sale_order:
+            Status = self.env["monta.order.status"].sudo()
+            vals_err = {
+                "status": "Error",
+                "status_code": status_code,
+                "source": "orders",
+                "status_raw": json.dumps(body if body is not None else {"error": error_msg}, ensure_ascii=False),
+                "last_sync": fields.Datetime.now(),
+            }
+            if is_renewal:
+                Status.upsert_for_renewal(sale_order, self, webshop_order_id, **vals_err)
+            else:
+                Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_err)
+
+        msg = f"❌ Monta Integration: Delivery {self.name} not sent to Monta: {error_msg}"
+        self.message_post(body=msg)
+        if sale_order:
+            sale_order.message_post(body=msg)
+
+        if "monta.sale.log" in self.env:
+            try:
+                self.env["monta.sale.log"].sudo().log_event(
+                    name=f"Outbound Push Error [{self.name}]",
+                    payload={"picking": self.name, "webshop_order_id": webshop_order_id, "error": error_msg},
+                    level="error",
+                    sale_order=sale_order,
+                    picking=self,
+                    category="outbound_push",
+                )
+            except Exception:
+                pass
+
+        if record_retry and "monta.confirmation.retry" in self.env:
+            self.env["monta.confirmation.retry"].sudo().record_failure(
+                picking=self,
+                operation_type="outbound_push",
+                monta_ref=webshop_order_id or self.monta_webshop_order_id or self.name,
+                error_message=error_msg,
+            )
+
+    def _monta_record_push_pending(
+        self,
+        sale_order,
+        pending_msg,
+        webshop_order_id=None,
+        is_renewal=False,
+        status_code=0,
+        body=None,
+    ):
+        """
+        Keep delivery in 'pending' after a transient failure (timeout, network error,
+        429, 5xx, or failed verification GET). Never creates monta.confirmation.retry
+        so only the recovery cron retries it with the same number.
+        """
+        self.ensure_one()
+        now = fields.Datetime.now()
+        self.sudo().write({
+            "monta_pushed": False,
+            "monta_push_state": "pending",
+            "monta_push_queued_at": now,
+            "monta_push_error": pending_msg,
+        })
+        if webshop_order_id and sale_order:
+            Status = self.env["monta.order.status"].sudo()
+            vals_pend = {
+                "status": "Not sent",
+                "status_code": status_code,
+                "source": "orders",
+                "status_raw": json.dumps(body if body is not None else {"pending": pending_msg}, ensure_ascii=False),
+                "last_sync": now,
+            }
+            if is_renewal:
+                Status.upsert_for_renewal(sale_order, self, webshop_order_id, **vals_pend)
+            else:
+                Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_pend)
+
+        msg = f"⏳ Monta Integration: Delivery {self.name} ({webshop_order_id or 'no ref'}) stays pending and will be retried: {pending_msg}"
+        self.message_post(body=msg)
+        if sale_order:
+            sale_order.message_post(body=msg)
+
+    def _monta_make_webshop_order_id(self, so, invoice=None):
+        self.ensure_one()
         cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
+        fixed_mode = bool(cfg and cfg.use_fixed_renewal_order_id)
+        so_name = (so.name or "").replace("/", "-")
         prefix = "Test " if cfg and cfg.is_staging_mode else ""
         base_webshop_id = f"{prefix}{so.name}"
 
-        # Check if base_webshop_id has already been assigned to another picking of this SO
+        if self.monta_webshop_order_id:
+            # Exception: delivery marked as extra after an error (NEVER while pending or sent)
+            if (
+                fixed_mode
+                and self.monta_is_extra_delivery
+                and not self.monta_pushed
+                and self.monta_push_state == "error"
+            ):
+                old_wid = self.monta_webshop_order_id
+                new_wid = self._monta_next_extra_webshop_order_id(so, prefix)
+                self.write({"monta_webshop_order_id": new_wid})
+                note = (
+                    f"ℹ️ Monta Integration: Delivery {self.name} marked as extra delivery after error — "
+                    f"changed Monta order number from {old_wid} to {new_wid}."
+                )
+                self.message_post(body=note)
+                if so:
+                    so.message_post(body=note)
+                return new_wid
+            return self.monta_webshop_order_id
+
+        # Switch OFF: preserve legacy behaviour completely
+        if not fixed_mode:
+            other_picking = self.search([
+                ("sale_id", "=", so.id),
+                ("id", "!=", self.id),
+                "|",
+                ("monta_webshop_order_id", "=", base_webshop_id),
+                ("monta_webshop_order_id", "=", so.name),
+            ], limit=1)
+
+            Status = self.env["monta.order.status"].sudo()
+            status_sent = Status.search([
+                ("order_name", "in", [base_webshop_id, so.name]),
+                ("status", "in", ["Sent", "sent"]),
+                ("picking_id", "!=", False),
+                ("picking_id", "!=", self.id),
+            ], limit=1)
+
+            if self._monta_is_first_delivery() and not other_picking and not status_sent:
+                webshop_order_id = base_webshop_id
+            else:
+                webshop_order_id = f"{prefix}{so_name}-PICK{self.id}"
+
+            self.write({"monta_webshop_order_id": webshop_order_id})
+            return webshop_order_id
+
+        # Switch ON: explicit manual extra delivery gets -EXTRA<n>
+        if self.monta_is_extra_delivery:
+            webshop_order_id = self._monta_next_extra_webshop_order_id(so, prefix)
+            self.write({"monta_webshop_order_id": webshop_order_id})
+            return webshop_order_id
+
+        invoice = invoice or self._monta_resolve_picking_invoice(so)
+        is_renewal_pick = self._monta_is_renewal_picking()
+
         other_picking = self.search([
             ("sale_id", "=", so.id),
             ("id", "!=", self.id),
@@ -421,7 +763,6 @@ class StockPicking(models.Model):
             ("monta_webshop_order_id", "=", so.name),
         ], limit=1)
 
-        # Check if base_webshop_id was already sent in Monta Order Status by another picking or process
         Status = self.env["monta.order.status"].sudo()
         status_sent = Status.search([
             ("order_name", "in", [base_webshop_id, so.name]),
@@ -430,12 +771,79 @@ class StockPicking(models.Model):
             ("picking_id", "!=", self.id),
         ], limit=1)
 
-        # Smart ID: First delivery uses base_webshop_id ONLY if it hasn't been assigned or sent yet
-        if self._monta_is_first_delivery() and not other_picking and not status_sent:
-            webshop_order_id = base_webshop_id
-        else:
-            webshop_order_id = f"{prefix}{so_name}-PICK{self.id}"
-            
+        can_use_base = self._monta_is_first_delivery() and not other_picking and not status_sent
+        if is_renewal_pick or invoice:
+            can_use_base = can_use_base and self._monta_is_first_posted_invoice(so, invoice)
+
+        if can_use_base:
+            blocking = self._monta_find_blocking_other_picking(
+                so=so,
+                webshop_order_id=base_webshop_id,
+                invoice=invoice,
+            )
+            if blocking:
+                self._monta_record_push_error(
+                    so,
+                    f"Another delivery ({blocking.name}) already covers order {base_webshop_id} / "
+                    f"invoice {invoice.name if invoice else 'initial'}. {_COPY_EXTRA_HINT}",
+                )
+                return False
+
+            vals = {"monta_webshop_order_id": base_webshop_id}
+            if invoice and not self.monta_renewal_invoice_id:
+                vals["monta_renewal_invoice_id"] = invoice.id
+            period_start = self._monta_extract_invoice_deferred_start_date(invoice) if invoice else False
+            if period_start and not self.monta_renewal_period_start:
+                vals["monta_renewal_period_start"] = period_start
+            self.write(vals)
+            return base_webshop_id
+
+        if is_renewal_pick:
+            # Copy guard by invoice first (before checking date/assigning number)
+            if invoice:
+                blocking_inv = self._monta_find_blocking_other_picking(so=so, invoice=invoice)
+                if blocking_inv:
+                    self._monta_record_push_error(
+                        so,
+                        f"Another delivery ({blocking_inv.name}) already exists for invoice {invoice.name}. {_COPY_EXTRA_HINT}",
+                    )
+                    return False
+
+            # Period start date: strictly deferred_start_date only (no fallbacks)
+            period_start = self._monta_extract_invoice_deferred_start_date(invoice)
+            if not period_start:
+                inv_label = invoice.name if invoice else "none"
+                self._monta_record_push_error(
+                    so,
+                    f"Missing renewal period start date (deferred_start_date) on invoice {inv_label}. "
+                    f"Delivery left open and not sent.",
+                )
+                return False
+
+            webshop_order_id = f"{prefix}{so_name}-{period_start.strftime('%Y%m%d')}"
+            blocking_wid = self._monta_find_blocking_other_picking(
+                so=so,
+                webshop_order_id=webshop_order_id,
+                invoice=invoice,
+            )
+            if blocking_wid:
+                self._monta_record_push_error(
+                    so,
+                    f"Another delivery ({blocking_wid.name}) already uses {webshop_order_id}. {_COPY_EXTRA_HINT}",
+                )
+                return False
+
+            vals = {
+                "monta_webshop_order_id": webshop_order_id,
+                "monta_renewal_period_start": period_start,
+            }
+            if invoice and not self.monta_renewal_invoice_id:
+                vals["monta_renewal_invoice_id"] = invoice.id
+            self.write(vals)
+            return webshop_order_id
+
+        # Backorders and other second deliveries of normal (non-subscription) orders keep -PICK<id>
+        webshop_order_id = f"{prefix}{so_name}-PICK{self.id}"
         self.write({"monta_webshop_order_id": webshop_order_id})
         return webshop_order_id
 
@@ -663,24 +1071,542 @@ class StockPicking(models.Model):
                 )
             return False
 
-    def action_push_to_monta(self, sale_order=None):
-        """Pushes the picking to Monta."""
+    @api.model
+    def _monta_in_test_mode(self):
+        return (
+            bool(getattr(threading.current_thread(), "testing", False))
+            or bool(self.env.registry.in_test_mode())
+            or bool(tools.config.get("test_enable"))
+        )
+
+    def _monta_acquire_picking_row_lock(self):
+        """
+        Acquire FOR UPDATE NOWAIT on this picking row inside a savepoint.
+        Returns (acquired_bool, fresh_state, fresh_pushed, fresh_push_state, fresh_wid).
+        """
         self.ensure_one()
+        try:
+            with self.env.cr.savepoint():
+                self.env.cr.execute(
+                    "SELECT state, monta_pushed, monta_push_state, monta_webshop_order_id "
+                    "FROM stock_picking WHERE id = %s FOR UPDATE NOWAIT",
+                    (self.id,),
+                )
+                row = self.env.cr.fetchone()
+        except Exception as exc:
+            _logger.info(
+                "[Monta Push Lock] Picking %s (id=%s) is locked by another job: %s",
+                self.name, self.id, exc,
+            )
+            return False, None, None, None, None
+
+        if not row:
+            return False, None, None, None, None
+        return True, row[0], bool(row[1]), row[2], row[3]
+
+    def _monta_try_advisory_xact_lock(self, tag, value):
+        """Non-blocking transaction-scoped PostgreSQL advisory lock."""
+        key = _monta_lock_key_int64(tag, value)
+        self.env.cr.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,))
+        row = self.env.cr.fetchone()
+        return bool(row and row[0])
+
+    @api.model
+    def _monta_is_transient_push_failure(self, status, body):
+        """
+        Return True for transient failures where we do not know whether Monta received
+        the order (timeout, network error, HTTP 429, or 5xx).
+        Local config guard blocks (status=0 with note='Blocked: ...') are NOT transient.
+        """
+        if status == 429 or (isinstance(status, int) and status >= 500):
+            return True
+        if status == 0:
+            if isinstance(body, dict):
+                note = str(body.get("note") or "")
+                err = str(body.get("error") or "").lower()
+                if note.startswith("Blocked:") or "not configured" in err:
+                    return False
+            return True
+        return False
+
+    def _monta_verify_duplicate_exists(self, sale_order, webshop_order_id):
+        """
+        Verify a Monta 'already exists' response before counting it as sent:
+          1. Another non-extra delivery (older or already pushed) uses this number -> error.
+          2. One exact GET /order/<webshop_order_id>:
+             - GET fails (network/timeout/429/5xx/non-2xx/non-404) -> pending (retry later).
+             - 404 or deleted or cancelled -> error (stay open, hint to mark as extra).
+             - Blocked (and not cancelled/deleted) -> sent_blocked (count as sent + warning).
+             - Active -> sent (count as sent + log note).
+        """
+        self.ensure_one()
+        from ..services.monta_status_normalizer import MontaStatusNormalizer
+        from ..services.monta_status_resolver import MontaStatusResolver
+
+        other = self._monta_find_blocking_other_picking(
+            so=sale_order,
+            webshop_order_id=webshop_order_id,
+            check_all_orders=True,
+        )
+        if other:
+            return (
+                "error",
+                f"Monta order {webshop_order_id} is already used by another delivery ({other.name}). {_COPY_EXTRA_HINT}",
+                None,
+                None,
+            )
+
+        try:
+            get_status, get_body = sale_order._monta_request(
+                "GET",
+                f"/order/{quote(webshop_order_id, safe='')}",
+            )
+        except Exception as exc:
+            return (
+                "pending",
+                f"Monta reported {webshop_order_id} already exists, but verification GET failed ({exc}). Will check again later.",
+                None,
+                None,
+            )
+
+        if get_status == 404:
+            return (
+                "error",
+                f"Monta reported {webshop_order_id} already exists, but GET returned 404 (order deleted or not found in Monta). {_COPY_EXTRA_HINT}",
+                get_body,
+                None,
+            )
+
+        if not (200 <= get_status < 300):
+            return (
+                "pending",
+                f"Monta reported {webshop_order_id} already exists, but verification GET failed (HTTP {get_status}). Will check again later.",
+                get_body,
+                None,
+            )
+
+        order_dict = {}
+        if isinstance(get_body, dict):
+            order_dict = get_body["Order"] if isinstance(get_body.get("Order"), dict) else get_body
+
+        raw_status = (
+            MontaStatusResolver._pick(
+                order_dict,
+                "DeliveryStatusDescription",
+                "deliveryStatusDescription",
+                "Status",
+                "status",
+                "CurrentStatus",
+                "currentStatus",
+            )
+            or ""
+        )
+        raw_low = raw_status.lower()
+
+        is_deleted = any(
+            MontaStatusResolver._truthy_flag(order_dict.get(k))
+            for k in ("Deleted", "IsDeleted", "deleted", "isDeleted")
+        ) or ("deleted" in raw_low) or ("verwijderd" in raw_low)
+        if is_deleted:
+            return (
+                "error",
+                f"Monta order {webshop_order_id} is deleted in Monta. {_COPY_EXTRA_HINT}",
+                order_dict,
+                None,
+            )
+
+        is_cancelled = any(
+            MontaStatusResolver._truthy_flag(order_dict.get(k))
+            for k in ("Cancelled", "Canceled", "IsCancelled", "IsCanceled", "cancelled", "canceled")
+        ) or (MontaStatusNormalizer.group_from_text(raw_status) == "cancelled")
+        if is_cancelled:
+            return (
+                "error",
+                f"Monta order {webshop_order_id} is cancelled in Monta. {_COPY_EXTRA_HINT}",
+                order_dict,
+                None,
+            )
+
+        is_blocked = (
+            MontaStatusResolver._is_blocked_header(order_dict)
+            or (MontaStatusNormalizer.group_from_text(raw_status) == "blocked")
+        )
+        if is_blocked:
+            reason = (
+                MontaStatusResolver._pick(
+                    order_dict,
+                    "BlockedMessage",
+                    "blockedMessage",
+                    "DeliveryMessage",
+                    "Message",
+                    "Reason",
+                )
+                or raw_status
+                or "Blocked"
+            )
+            return (
+                "sent_blocked",
+                f"Order is in Monta but blocked ({webshop_order_id}): {reason}",
+                order_dict,
+                reason,
+            )
+
+        return (
+            "sent",
+            f"Order {webshop_order_id} already existed in Monta and was verified active.",
+            order_dict,
+            None,
+        )
+
+    def _monta_finalize_sent_picking(
+        self,
+        sale_order,
+        webshop_order_id,
+        status,
+        body,
+        cfg,
+        is_renewal,
+        is_sub,
+        duplicate_outcome=None,
+        duplicate_msg=None,
+        blocked_reason=None,
+    ):
+        self.ensure_one()
+        Status = self.env["monta.order.status"].sudo()
+        now = fields.Datetime.now()
+        monta_ref = self._monta_extract_monta_ref(body, webshop_order_id)
+
+        vals_status = {
+            "status": "Sent",
+            "status_code": status,
+            "source": "orders",
+            "monta_order_ref": monta_ref,
+            "status_raw": json.dumps(body or {}, ensure_ascii=False),
+            "last_sync": now,
+        }
+        if duplicate_outcome == "sent_blocked":
+            vals_status["monta_raw_status"] = f"Blocked — {blocked_reason}" if blocked_reason else "Blocked"
+            vals_status["delivery_message"] = blocked_reason or "Blocked"
+
+        if is_renewal:
+            Status.upsert_for_renewal(sale_order, self, webshop_order_id, **vals_status)
+        else:
+            Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_status)
+
+        if "monta.confirmation.retry" in self.env:
+            self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+
+        pick_vals = {
+            "monta_pushed": True,
+            "monta_push_state": "sent",
+            "monta_push_error": False,
+            "monta_last_push": now,
+            "monta_status": (
+                (f"Blocked — {blocked_reason}" if blocked_reason else "Blocked")
+                if duplicate_outcome == "sent_blocked"
+                else "Sent to Monta"
+            ),
+        }
+        if duplicate_outcome == "sent_blocked" and "monta_status_group" in self._fields:
+            pick_vals["monta_status_group"] = "blocked"
+        self.write(pick_vals)
+
+        if duplicate_outcome == "sent_blocked":
+            msg_success = (
+                f"⚠️ Monta Integration: Delivery {self.name} ({webshop_order_id}) — "
+                f"Order is in Monta but blocked. Reason: {blocked_reason or 'Blocked'}."
+            )
+        elif duplicate_outcome == "sent":
+            msg_success = (
+                f"ℹ️ Monta Integration: Delivery {self.name} ({webshop_order_id}) already existed "
+                f"in Monta (verified active) — marked as sent without creating a duplicate."
+            )
+        elif duplicate_outcome == "legacy_duplicate":
+            msg_success = (
+                f"ℹ️ Monta Integration: Delivery {self.name} ({webshop_order_id}) already existed "
+                f"in Monta — marked as sent without creating a duplicate."
+            )
+        else:
+            speed_dict = dict(sale_order._fields["monta_delivery_type"].selection) if sale_order and "monta_delivery_type" in sale_order._fields else {}
+            speed_str = speed_dict.get(sale_order.monta_delivery_type, "Standard") if sale_order and getattr(sale_order, "monta_delivery_type", False) else "Standard"
+            msg_success = (
+                f"✅ Monta Integration: Subscription delivery {self.name} is sent to Monta "
+                f"with {speed_str}."
+            )
+
+        self.message_post(body=msg_success)
+        if sale_order:
+            sale_order.message_post(body=msg_success)
+
+        is_renewal_picking = is_renewal or is_sub or ("Subscription Renewal" in (self.origin or ""))
+        from_monta_loc = bool(
+            cfg and cfg.bun_location_id and self.location_id.id == cfg.bun_location_id.id
+        )
+        defer_validation = bool(
+            (cfg and cfg.validate_only_on_monta_shipped)
+            or is_renewal_picking
+            or from_monta_loc
+        )
+        if defer_validation:
+            _logger.info(
+                "[Monta] Deferring validation of %s until Monta confirms Shipped status.",
+                self.name,
+            )
+            try:
+                self.action_assign()
+            except Exception:
+                pass
+        else:
+            self._monta_auto_validate_immediately()
+
+    def _monta_queue_push_after_commit(self, sale_order=None):
+        """
+        Persist the fixed WebshopOrderId and mark the picking 'pending' inside the
+        current Odoo transaction, then register a cr.postcommit callback so HTTP
+        calls happen ONLY after PostgreSQL commits. Zero HTTP calls happen here.
+        Returns 'queued', True (if already pushed), or False (blocked/error).
+        """
+        self.ensure_one()
+        if not self._is_monta_push_eligible():
+            return False
+
+        if self.monta_pushed:
+            return True
+
+        if not sale_order:
+            sale_order = self.sale_id
+
+        webshop_order_id = self._monta_make_webshop_order_id(sale_order)
+        if not webshop_order_id:
+            return False
+
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
+        is_renewal = not self._monta_is_base_webshop_id(webshop_order_id, sale_order)
+
+        if not self.monta_is_extra_delivery:
+            blocking = self._monta_find_blocking_other_picking(
+                so=sale_order,
+                webshop_order_id=webshop_order_id,
+                invoice=self._monta_resolve_picking_invoice(sale_order),
+            )
+            if blocking:
+                self._monta_record_push_error(
+                    sale_order,
+                    f"Another delivery ({blocking.name}) already uses {webshop_order_id}. {_COPY_EXTRA_HINT}",
+                )
+                return False
+
+        Status = self.env["monta.order.status"].sudo()
+        existing = Status.search(
+            [
+                ("order_name", "=", webshop_order_id),
+                ("status", "in", ["Sent", "sent"]),
+            ],
+            limit=1,
+        )
+        if existing and existing.picking_id and existing.picking_id.id != self.id:
+            other_p = existing.picking_id
+            if not other_p.monta_is_extra_delivery and (other_p.id < self.id or other_p.monta_pushed):
+                self._monta_record_push_error(
+                    sale_order,
+                    f"Monta order {webshop_order_id} was already sent for delivery {other_p.name}. {_COPY_EXTRA_HINT}",
+                )
+                return False
+
+        now = fields.Datetime.now()
+        self.sudo().write({
+            "monta_push_state": "pending",
+            "monta_push_queued_at": now,
+            "monta_push_error": False,
+        })
+
+        if is_renewal:
+            Status.upsert_for_renewal(
+                sale_order,
+                self,
+                webshop_order_id,
+                status="Not sent",
+                status_code=0,
+                source="orders",
+                status_raw=json.dumps({"note": "Queued for post-commit push"}, ensure_ascii=False),
+            )
+        else:
+            Status.upsert_for_order(
+                sale_order,
+                order_name=webshop_order_id,
+                status="Not sent",
+                status_code=0,
+                source="orders",
+                status_raw=json.dumps({"note": "Queued for post-commit push"}, ensure_ascii=False),
+            )
+
+        postcommit = self.env.cr.postcommit
+        pending_ids = postcommit.data.setdefault("monta_postcommit_picking_ids", [])
+        if self.id not in pending_ids:
+            pending_ids.append(self.id)
+
+        if not postcommit.data.get("monta_postcommit_registered"):
+            postcommit.data["monta_postcommit_registered"] = True
+            registry = self.env.registry
+
+            def _run_after_commit():
+                ids_to_push = list(pending_ids)
+                pending_ids.clear()
+                self._monta_dispatch_postcommit_ids(registry, ids_to_push)
+
+            postcommit.add(_run_after_commit)
+
+        _logger.info(
+            "[Monta Push] Queued picking %s (%s) for post-commit push.",
+            self.name, webshop_order_id,
+        )
+        return "queued"
+
+    @classmethod
+    def _monta_dispatch_postcommit_ids(cls, registry, picking_ids):
+        """
+        Process queued picking IDs after commit. Each picking runs in its own
+        fresh cursor and try/except so one failure never stops the other deliveries,
+        and a savepoint-rolled-back picking is safely skipped.
+        """
+        for pid in picking_ids:
+            try:
+                with registry.cursor() as new_cr:
+                    try:
+                        new_env = api.Environment(
+                            new_cr,
+                            SUPERUSER_ID,
+                            {
+                                "monta_create_delivery": True,
+                                "monta_push_now": True,
+                                "monta_finish_pending": True,
+                            },
+                        )
+                        picking = new_env["stock.picking"].browse(pid)
+                        if not picking.exists():
+                            _logger.info(
+                                "[Monta Post-Commit] Picking id=%s no longer exists (rolled back) — skipping.",
+                                pid,
+                            )
+                            continue
+                        if picking.state in ("done", "cancel") or picking.monta_pushed:
+                            continue
+                        if picking.monta_push_state != "pending":
+                            continue
+                        picking._monta_execute_push_locked()
+                        new_cr.commit()
+                    except Exception:
+                        new_cr.rollback()
+                        _logger.exception(
+                            "[Monta Post-Commit] Unexpected error pushing picking id=%s", pid
+                        )
+            except Exception:
+                _logger.exception(
+                    "[Monta Post-Commit] Failed opening cursor for picking id=%s", pid
+                )
+
+    @api.model
+    def _cron_monta_process_pending_pushes(self, limit=50):
+        """
+        Recovery cron: finishes deliveries stuck in monta_push_state='pending'
+        (server stopped between commit and send, or transient POST/GET failure).
+        Handles at most 50 per run, and finishes pending deliveries even if
+        use_fixed_renewal_order_id was turned OFF in the meantime.
+        """
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if not cfg or not cfg.enabled:
+            return 0
+
+        cap = min(max(1, int(limit or 50)), 50)
+        cutoff = fields.Datetime.now() - timedelta(minutes=2)
+        pending = self.sudo().search(
+            [
+                ("picking_type_code", "=", "outgoing"),
+                ("monta_bun_import", "=", False),
+                ("monta_pushed", "=", False),
+                ("monta_push_state", "=", "pending"),
+                ("state", "not in", ("done", "cancel")),
+                "|",
+                ("monta_push_queued_at", "=", False),
+                ("monta_push_queued_at", "<=", cutoff),
+            ],
+            order="monta_push_queued_at asc, id asc",
+            limit=cap,
+        )
+        if not pending:
+            return 0
+
+        _logger.info(
+            "[Monta Pending Cron] Processing %d pending delivery push(es).",
+            len(pending),
+        )
+        self._monta_dispatch_postcommit_ids(self.env.registry, pending.ids)
+        return len(pending)
+
+    def _monta_execute_push_locked(self, sale_order=None):
+        """
+        Execute the actual HTTP POST /order to Monta under row + advisory locks.
+        Returns True ONLY when actually sent (2xx or verified active/blocked duplicate,
+        or already pushed); returns False on error, transient pending, or lock contention.
+        """
+        self.ensure_one()
+        if not self.exists():
+            return False
+
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
+        use_step2_rules = (
+            bool(cfg and cfg.use_fixed_renewal_order_id)
+            or bool(self.env.context.get("monta_finish_pending"))
+            or self.monta_push_state == "pending"
+        )
+
+        # Acquire non-blocking row lock on this picking before any HTTP call
+        acquired, db_state, db_pushed, db_push_state, _db_wid = self._monta_acquire_picking_row_lock()
+        if not acquired:
+            return False
+        if db_pushed:
+            return True
+        if db_state in ("done", "cancel"):
+            return False
+
         if not self._is_monta_push_eligible():
             return False
 
         if not sale_order:
             sale_order = self.sale_id
-            
+
         # Clear lot tracking blockers before sending to Monta
         self._monta_ensure_untracked_products()
 
         webshop_order_id = self._monta_make_webshop_order_id(sale_order)
-        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
-        prefix = "Test " if cfg and cfg.is_staging_mode else ""
-        base_so_webshop_id = f"{prefix}{sale_order.name}"
+        if not webshop_order_id:
+            return False
 
-        is_renewal = not (webshop_order_id in (sale_order.name, base_so_webshop_id))
+        # Acquire non-blocking advisory lock on the exact WebshopOrderId
+        if not self._monta_try_advisory_xact_lock("monta_push_wid", webshop_order_id.lower()):
+            _logger.info(
+                "[Monta Push Lock] WebshopOrderId %s is currently being pushed by another job — skipping %s.",
+                webshop_order_id, self.name,
+            )
+            return False
+
+        is_renewal = not self._monta_is_base_webshop_id(webshop_order_id, sale_order)
+
+        if use_step2_rules and not self.monta_is_extra_delivery:
+            blocking = self._monta_find_blocking_other_picking(
+                so=sale_order,
+                webshop_order_id=webshop_order_id,
+                invoice=self._monta_resolve_picking_invoice(sale_order),
+            )
+            if blocking:
+                self._monta_record_push_error(
+                    sale_order,
+                    f"Another delivery ({blocking.name}) already uses {webshop_order_id}. {_COPY_EXTRA_HINT}",
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    record_retry=False,
+                )
+                return False
 
         # Idempotency guard: Monta Status check
         Status = self.env["monta.order.status"].sudo()
@@ -691,18 +1617,27 @@ class StockPicking(models.Model):
             ],
             limit=1,
         )
-        # STRONG BLOCK: If the order was already sent successfully, NEVER send it again, even if forced.
         if existing:
-            return True
-            
-        # STRONG BLOCK: Prevent pushing ancient unfulfilled base orders in testing/staging environments.
-        # If this is a subscription, and it's trying to push the base delivery (not a renewal),
-        # but the Sales Order itself was created more than 60 days ago, log a warning (do NOT hard-block).
+            if not use_step2_rules:
+                return True
+            if existing.picking_id and existing.picking_id.id != self.id:
+                other_p = existing.picking_id
+                if not other_p.monta_is_extra_delivery and (other_p.id < self.id or other_p.monta_pushed):
+                    self._monta_record_push_error(
+                        sale_order,
+                        f"Monta order {webshop_order_id} was already sent for delivery {other_p.name}. {_COPY_EXTRA_HINT}",
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        record_retry=False,
+                    )
+                    return False
+
+        # Warning for old base subscription orders (unchanged)
         f = sale_order._fields
         is_sub = (
-            ('is_subscription' in f and sale_order.is_subscription)
-            or ('plan_id' in f and bool(sale_order.plan_id))
-            or ('subscription_state' in f and getattr(sale_order, 'subscription_state', '') in ('2_renewal', '3_progress', '4_paused'))
+            ("is_subscription" in f and sale_order.is_subscription)
+            or ("plan_id" in f and bool(sale_order.plan_id))
+            or ("subscription_state" in f and getattr(sale_order, "subscription_state", "") in ("2_renewal", "3_progress", "4_paused"))
         )
         if is_sub and not is_renewal:
             if sale_order.create_date and (fields.Datetime.now() - sale_order.create_date).days > 60:
@@ -713,85 +1648,136 @@ class StockPicking(models.Model):
                 )
 
         # Snapshot creation
-        kind = "renewal" if is_renewal else "sale"
         if is_renewal:
             Status.upsert_for_renewal(
-                sale_order, self, webshop_order_id,
-                status="Not sent", status_code=0, source="orders",
-                status_raw=json.dumps({"note": "Push initiated"}, ensure_ascii=False)
+                sale_order,
+                self,
+                webshop_order_id,
+                status="Not sent",
+                status_code=0,
+                source="orders",
+                status_raw=json.dumps({"note": "Push initiated"}, ensure_ascii=False),
             )
         else:
             Status.upsert_for_order(
-                sale_order, order_name=webshop_order_id,
-                status="Not sent", status_code=0, source="orders",
-                status_raw=json.dumps({"note": "Push initiated"}, ensure_ascii=False)
+                sale_order,
+                order_name=webshop_order_id,
+                status="Not sent",
+                status_code=0,
+                source="orders",
+                status_raw=json.dumps({"note": "Push initiated"}, ensure_ascii=False),
             )
 
         payload = self._monta_prepare_payload(sale_order, webshop_order_id)
-        status, body = sale_order._monta_request("POST", "/order", payload)
-
-        if 200 <= status < 300 or self._monta_is_duplicate_exists_error(status, body):
-            monta_ref = self._monta_extract_monta_ref(body, webshop_order_id)
-            vals_status = {
-                "status": "Sent",
-                "status_code": status,
-                "source": "orders",
-                "monta_order_ref": monta_ref,
-                "status_raw": json.dumps(body or {}, ensure_ascii=False),
-                "last_sync": fields.Datetime.now(),
-            }
-            if is_renewal:
-                Status.upsert_for_renewal(sale_order, self, webshop_order_id, **vals_status)
-            else:
-                Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_status)
-
-            if "monta.confirmation.retry" in self.env:
-                self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
-
-            self.write({
-                "monta_pushed": True,
-                "monta_last_push": fields.Datetime.now(),
-                "monta_status": "Sent to Monta",  # Will be updated by status sync cron
-            })
-            
-            # Post success chatter log
-            speed_dict = dict(sale_order._fields['monta_delivery_type'].selection) if sale_order else {}
-            speed_str = speed_dict.get(sale_order.monta_delivery_type, "Standard") if sale_order and sale_order.monta_delivery_type else "Standard"
-            
-            msg_success = (
-                f"✅ Monta Integration: Subscription delivery {self.name} is sent to Monta "
-                f"with {speed_str}."
-            )
-            self.message_post(body=msg_success)
-            if sale_order:
-                sale_order.message_post(body=msg_success)
-
-            # Change 2: Do NOT validate at creation/push when deferred validation is active
-            # (especially for subscription renewals and deliveries from Monta/Stock 224).
-            is_renewal_picking = is_renewal or is_sub or ("Subscription Renewal" in (self.origin or ""))
-            from_monta_loc = bool(
-                cfg and cfg.bun_location_id and self.location_id.id == cfg.bun_location_id.id
-            )
-            defer_validation = bool(
-                (cfg and cfg.validate_only_on_monta_shipped)
-                or is_renewal_picking
-                or from_monta_loc
-            )
-            if defer_validation:
-                _logger.info(
-                    "[Monta] Deferring validation of %s until Monta confirms Shipped status.",
-                    self.name,
+        try:
+            status, body = sale_order._monta_request("POST", "/order", payload)
+        except Exception as exc:
+            if use_step2_rules:
+                self._monta_record_push_pending(
+                    sale_order,
+                    f"Transient error during POST /order ({exc}). Will retry with the same number.",
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    status_code=0,
+                    body={"error": str(exc)},
                 )
-                try:
-                    self.action_assign()
-                except Exception:
-                    pass
-            else:
-                self._monta_auto_validate_immediately()
-            
+                return False
+            raise
+
+        if 200 <= status < 300:
+            self._monta_finalize_sent_picking(
+                sale_order=sale_order,
+                webshop_order_id=webshop_order_id,
+                status=status,
+                body=body,
+                cfg=cfg,
+                is_renewal=is_renewal,
+                is_sub=is_sub,
+            )
             return True
 
-        # Error handling
+        if self._monta_is_duplicate_exists_error(status, body):
+            if use_step2_rules:
+                outcome, msg, verified_body, blocked_reason = self._monta_verify_duplicate_exists(
+                    sale_order, webshop_order_id
+                )
+                if outcome in ("sent", "sent_blocked"):
+                    self._monta_finalize_sent_picking(
+                        sale_order=sale_order,
+                        webshop_order_id=webshop_order_id,
+                        status=status,
+                        body=verified_body or body,
+                        cfg=cfg,
+                        is_renewal=is_renewal,
+                        is_sub=is_sub,
+                        duplicate_outcome=outcome,
+                        duplicate_msg=msg,
+                        blocked_reason=blocked_reason,
+                    )
+                    return True
+                if outcome == "pending":
+                    self._monta_record_push_pending(
+                        sale_order,
+                        msg,
+                        webshop_order_id=webshop_order_id,
+                        is_renewal=is_renewal,
+                        status_code=status,
+                        body=verified_body or body,
+                    )
+                    return False
+                # outcome == "error" (cancelled, deleted, or used by another delivery)
+                self._monta_record_push_error(
+                    sale_order,
+                    msg,
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    status_code=status,
+                    body=verified_body or body,
+                    record_retry=False,
+                )
+                return False
+
+            # Switch OFF: legacy duplicate counts as sent (with log note)
+            self._monta_finalize_sent_picking(
+                sale_order=sale_order,
+                webshop_order_id=webshop_order_id,
+                status=status,
+                body=body,
+                cfg=cfg,
+                is_renewal=is_renewal,
+                is_sub=is_sub,
+                duplicate_outcome="legacy_duplicate",
+            )
+            return True
+
+        # Transient POST failure when Step 2 rules are active -> stay pending, NO confirmation retry
+        if use_step2_rules and self._monta_is_transient_push_failure(status, body):
+            err_detail = f"HTTP {status}: {json.dumps(body or {}, ensure_ascii=False)}"
+            self._monta_record_push_pending(
+                sale_order,
+                f"Transient POST error ({err_detail}). Will retry with the same number.",
+                webshop_order_id=webshop_order_id,
+                is_renewal=is_renewal,
+                status_code=status,
+                body=body,
+            )
+            return False
+
+        # Clear refusal (other 4xx, local guard, or switch OFF error)
+        if use_step2_rules:
+            err_detail = f"HTTP {status}: {json.dumps(body or {}, ensure_ascii=False)}"
+            self._monta_record_push_error(
+                sale_order,
+                err_detail,
+                webshop_order_id=webshop_order_id,
+                is_renewal=is_renewal,
+                status_code=status,
+                body=body,
+                record_retry=True,
+            )
+            return False
+
+        # Legacy switch OFF error handling (unchanged)
         vals_err = {
             "status": "Error",
             "status_code": status,
@@ -804,7 +1790,6 @@ class StockPicking(models.Model):
         else:
             Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_err)
 
-        # Post API failure chatter log
         msg_err_post = (
             f"❌ Monta Integration: Subscription delivery {self.name} is not sent to Monta "
             f"due to API error: Status {status} (Reason: {json.dumps(body or {})})\n\n"
@@ -824,14 +1809,34 @@ class StockPicking(models.Model):
 
         return False
 
+    def action_push_to_monta(self, sale_order=None):
+        """
+        Pushes the picking to Monta.
+        When use_fixed_renewal_order_id is ON (and monta_push_now is not set),
+        queues the push to run strictly after Odoo commits via cr.postcommit
+        and returns 'queued'. Otherwise executes immediately and returns True/False.
+        """
+        self.ensure_one()
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
+        if (
+            cfg
+            and cfg.use_fixed_renewal_order_id
+            and not self.env.context.get("monta_push_now")
+        ):
+            return self._monta_queue_push_after_commit(sale_order=sale_order)
+        return self._monta_execute_push_locked(sale_order=sale_order)
+
     def _monta_is_duplicate_exists_error(self, status, body):
-        if status != 400 or not isinstance(body, dict):
+        if status not in (400, 409) or not isinstance(body, dict):
             return False
         reasons = body.get("OrderInvalidReasons") or []
         for r in reasons:
             msg = (r or {}).get("Message") or ""
             if "already exists" in msg.lower():
                 return True
+        top_msg = str(body.get("Message") or body.get("message") or "")
+        if "already exists" in top_msg.lower():
+            return True
         return False
 
     def _monta_extract_monta_ref(self, body, fallback):

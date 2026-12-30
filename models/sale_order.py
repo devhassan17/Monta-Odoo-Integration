@@ -601,6 +601,8 @@ class SaleOrder(models.Model):
         Called from monta.order.status button.
         Supports force send using context key: force_send_to_monta=True
         """
+        sent_any = False
+        queued_any = False
         for order in self:
             if order.monta_bun_import:
                 continue
@@ -646,13 +648,21 @@ class SaleOrder(models.Model):
                         to_push = to_push.filtered(lambda p: p.id == latest_renewal.id)
                     
                 for p in to_push:
-                    p.with_context(monta_create_delivery=True).action_push_to_monta()
+                    res = p.with_context(monta_create_delivery=True).action_push_to_monta()
+                    if res is True:
+                        sent_any = True
+                    elif res == "queued":
+                        queued_any = True
             else:
                 # Fallback to SO-based create if no picking exists? 
                 # (User said "only Send order on that time when delivery is triggered", so maybe skip)
                 pass
 
-        return True
+        if sent_any:
+            return True
+        if queued_any:
+            return "queued"
+        return False
 
     def action_manual_send_to_monta(self):
         return self.with_context(force_send_to_monta=True)._action_send_to_monta()

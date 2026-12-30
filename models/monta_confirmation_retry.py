@@ -172,8 +172,11 @@ class MontaConfirmationRetry(models.Model):
         try:
             with self.env.cr.savepoint():
                 if self.operation_type == "outbound_push":
-                    ok = picking.with_context(monta_create_delivery=True).action_push_to_monta()
-                    if ok:
+                    ok = picking.with_context(
+                        monta_create_delivery=True,
+                        monta_push_now=True,
+                    ).action_push_to_monta()
+                    if ok is True:
                         self.mark_resolved(picking, "outbound_push")
                         return True
                     return False

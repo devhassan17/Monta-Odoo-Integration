@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import re
 import threading
 from collections import defaultdict
 from datetime import timedelta
@@ -15,13 +16,30 @@ _logger = logging.getLogger(__name__)
 _BACKFILL_PARAM_KEY = "monta.status_group_backfilled_v1"
 _CONNECTION_HALT_CODES = (401, 403, 429)
 _MAX_CONSECUTIVE_TRANSIENT_ERRORS = 5
+_NON_BASE_WEBSHOP_SUFFIX_RE = re.compile(r"-(?:PICK\d+|\d{8}|EXTRA\d+)$", re.IGNORECASE)
+
+
+def _is_non_base_webshop_id(webshop_id, so_name=None):
+    """
+    Return True if webshop_id is a renewal (-PICK<id>, -YYYYMMDD) or manual extra (-EXTRA<n>)
+    reference rather than a base Sale Order number.
+    """
+    w = str(webshop_id or "").strip()
+    if not w:
+        return False
+    if _NON_BASE_WEBSHOP_SUFFIX_RE.search(w):
+        return True
+    if so_name:
+        return not _is_base_webshop_id_for_so(w, so_name)
+    return False
 
 
 def _is_base_webshop_id_for_so(webshop_id, so_name):
     """
     Return True if webshop_id is empty or matches the Sale Order's base reference
     in live mode ('C12345') or staging mode ('Test C12345').
-    Returns False for renewals ('C12345-PICK99', 'Test C12345-PICK99', 'C12345-20270115').
+    Returns False for renewals ('C12345-PICK99', 'Test C12345-PICK99', 'C12345-20270115')
+    and manual extra deliveries ('C12345-EXTRA1', 'Test C12345-EXTRA1').
     """
     if not webshop_id:
         return True
@@ -192,7 +210,7 @@ class SaleOrder(models.Model):
         """
         Fill empty monta_status_group once from existing monta_status text
         locally in Python (zero HTTP calls to Monta).
-        NEVER backfill renewal pickings whose monta_webshop_order_id contains '-PICK'.
+        NEVER backfill renewal or extra pickings (-PICK<id>, -YYYYMMDD, -EXTRA<n>).
         """
         ICP = self.env["ir.config_parameter"].sudo()
         if not force and ICP.get_param(_BACKFILL_PARAM_KEY) == "1":
@@ -207,7 +225,7 @@ class SaleOrder(models.Model):
         ])
         so_by_group = defaultdict(list)
         for so in orders:
-            if "-pick" in (so.monta_order_id or "").lower():
+            if _is_non_base_webshop_id(so.monta_order_id, so.name):
                 continue
             grp = MontaStatusNormalizer.group_from_text(so.monta_status)
             if grp:
@@ -222,13 +240,11 @@ class SaleOrder(models.Model):
         pickings = Picking.search([
             ("monta_status", "!=", False),
             ("monta_status_group", "=", False),
-            "|",
-            ("monta_webshop_order_id", "=", False),
-            ("monta_webshop_order_id", "not ilike", "-PICK"),
         ])
         pick_by_group = defaultdict(list)
         for p in pickings:
-            if "-pick" in (p.monta_webshop_order_id or "").lower():
+            so_name = p.sale_id.name if p.sale_id else None
+            if _is_non_base_webshop_id(p.monta_webshop_order_id, so_name):
                 continue
             grp = MontaStatusNormalizer.group_from_text(p.monta_status)
             if grp:

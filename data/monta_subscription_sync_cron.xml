@@ -23,5 +23,23 @@
       <field name="user_id" ref="base.user_root"/>
     </record>
 
+    <!--
+        Monta Pending Post-Commit Delivery Recovery Cron
+        =================================================
+        Finishes deliveries saved as monta_push_state='pending' if the server
+        stopped between commit and post-commit HTTP send, or after a transient
+        POST/GET failure (timeout, 429, 5xx). Processes at most 50 per run.
+    -->
+    <record id="ir_cron_monta_process_pending_pushes" model="ir.cron">
+      <field name="name">Monta: Process Pending Post-Commit Deliveries</field>
+      <field name="model_id" ref="stock.model_stock_picking"/>
+      <field name="state">code</field>
+      <field name="code">model._cron_monta_process_pending_pushes()</field>
+      <field name="interval_number">5</field>
+      <field name="interval_type">minutes</field>
+      <field name="active">True</field>
+      <field name="user_id" ref="base.user_root"/>
+    </record>
+
   </data>
 </odoo>
