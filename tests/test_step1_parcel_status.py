@@ -727,8 +727,10 @@ def fields_Now():
 
 
 # ==============================================================================
-# Pure-Python Unit Test Suite (Runs Locally & Validates All 16 Step 1 Scenarios)
+# Pure-Python Unit Test Suite (simulated ORM). Runs ONLY without a real Odoo:
+# inside Odoo the real TransactionCase tests below are used instead.
 # ==============================================================================
+@unittest.skipIf(HAS_ODOO, "Simulated ORM tests run only without Odoo; see TestStep1ParcelStatusOdoo.")
 class TestStep1ParcelStatusUnit(unittest.TestCase):
 
     def setUp(self):
@@ -2086,17 +2088,242 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
 
 
 # ==============================================================================
-# Odoo TransactionCase Wrapper (active on Odoo.sh / staging `odoo-bin --test-enable`)
+# Real Odoo TransactionCase tests (odoo-bin --test-tags=monta_step1).
+# Real records; ONLY the HTTP calls are mocked (requests.Session.get used by
+# the status resolver, and MontaClient.request used for /colli on closing).
 # ==============================================================================
 if HAS_ODOO:
+    from odoo import Command
     from odoo.tests.common import TransactionCase, tagged
+
+    client_mod = importlib.import_module("odoo.addons.Monta-Odoo-Integration.services.monta_client")
+    MontaClient = client_mod.MontaClient
+
+    def _http_response(status_code, body=None, headers=None):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.headers = headers or {}
+        resp.text = json.dumps(body) if body is not None else ""
+        resp.json.return_value = body
+        return resp
 
     @tagged("post_install", "-at_install", "monta_step1")
     class TestStep1ParcelStatusOdoo(TransactionCase):
-        def test_step1_suite_inside_odoo(self):
-            suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestStep1ParcelStatusUnit)
-            result = unittest.TextTestRunner(verbosity=2).run(suite)
-            self.assertTrue(result.wasSuccessful(), f"Step 1 failures: {result.failures + result.errors}")
+
+        def setUp(self):
+            super().setUp()
+            self.company = self.env.company
+            self.cfg = self.env["monta.config"].sudo().get_singleton()
+            self.cfg.write({
+                "enabled": True,
+                "base_url": "https://api-v6.monta.nl",
+                "username": "qa_monta_user",
+                "password": "qa_monta_pass",
+                "enable_route_filter": False,
+                "allowed_company_ids": [Command.set([self.company.id])],
+            })
+            self.warehouse = self.env["stock.warehouse"].sudo().search([("company_id", "=", self.company.id)], limit=1)
+            self.stock_loc = self.warehouse.lot_stock_id
+            self.customer_loc = self.env.ref("stock.stock_location_customers")
+            self.partner = self.env["res.partner"].sudo().create({"name": "QA Monta Step1 Customer"})
+
+            self.product = self._make_product("QA Step1 Coffee", "QA-STEP1-COFFEE")
+            self.product_no_stock = self._make_product("QA Step1 No Stock", "QA-STEP1-NOSTOCK")
+            quant = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                "product_id": self.product.id,
+                "location_id": self.stock_loc.id,
+                "inventory_quantity": 50.0,
+            })
+            quant.action_apply_inventory()
+
+            # Monta HTTP mocks (Session.get for status; MontaClient.request for /colli). No POST may happen.
+            self.get_calls = []
+            self.client_calls = []
+            self.http_routes = {}
+            self.default_status = 404
+
+            def fake_session_get(url, params=None, timeout=None):
+                self.get_calls.append(url)
+                for suffix, resp in self.http_routes.items():
+                    if url.endswith(suffix):
+                        return resp() if callable(resp) else resp
+                return _http_response(self.default_status, {} if self.default_status != 404 else None)
+
+            def fake_client_request(client_self, order, method, path, payload=None, headers=None):
+                self.client_calls.append((method, path))
+                return 404, {}
+
+            p1 = patch.object(requests.Session, "get", side_effect=fake_session_get)
+            p2 = patch.object(MontaClient, "request", autospec=True, side_effect=fake_client_request)
+            p1.start()
+            p2.start()
+            self.addCleanup(p1.stop)
+            self.addCleanup(p2.stop)
+
+        # ---------------- helpers ----------------
+        def _make_product(self, name, code):
+            vals = {"name": name, "default_code": code, "list_price": 10.0}
+            if "is_storable" in self.env["product.product"]._fields:
+                vals.update({"type": "consu", "is_storable": True})
+            else:
+                vals["type"] = "product"
+            return self.env["product.product"].sudo().create(vals)
+
+        def _make_sale_order(self, name="QA-STEP1-SO"):
+            return self.env["sale.order"].sudo().create({
+                "name": name,
+                "partner_id": self.partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({"product_id": self.product.id, "product_uom_qty": 2.0})],
+            })
+
+        def _make_picking(self, ref, so=None, product=None, qty=2.0, **extra):
+            product = product or self.product
+            move_vals = {
+                "product_id": product.id,
+                "product_uom_qty": qty,
+                "product_uom": product.uom_id.id,
+                "location_id": self.stock_loc.id,
+                "location_dest_id": self.customer_loc.id,
+            }
+            if "name" in self.env["stock.move"]._fields:
+                move_vals["name"] = product.name
+            vals = {
+                "picking_type_id": self.warehouse.out_type_id.id,
+                "location_id": self.stock_loc.id,
+                "location_dest_id": self.customer_loc.id,
+                "partner_id": self.partner.id,
+                "company_id": self.company.id,
+                "monta_pushed": True,
+                "monta_webshop_order_id": ref,
+                "move_ids": [Command.create(move_vals)],
+            }
+            if so:
+                group = self.env["procurement.group"].sudo().create({"name": ref, "sale_id": so.id})
+                vals["group_id"] = group.id
+            vals.update(extra)
+            picking = self.env["stock.picking"].sudo().with_context(monta_skip_push=True).create(vals)
+            picking.with_context(monta_skip_push=True).action_confirm()
+            picking.action_assign()
+            if so:
+                self.assertEqual(picking.sale_id, so, "Test setup: picking must be linked to the sale order")
+                self.assertIn(picking, so.picking_ids)
+            return picking
+
+        def _order(self, ref, **fields_):
+            body = {"Order": dict({"WebshopOrderId": ref}, **fields_)}
+            return _http_response(200, body)
+
+        def _assert_no_post(self):
+            self.assertFalse(
+                [c for c in self.client_calls if c[0] != "GET"],
+                f"No POST/DELETE to Monta allowed in status sync: {self.client_calls}",
+            )
+
+        # ---------------- tests ----------------
+        def test_real_01_blocked_order(self):
+            p = self._make_picking("QA-BLK-1")
+            self.http_routes["/order/QA-BLK-1"] = self._order(
+                "QA-BLK-1",
+                Blocked=True,
+                BlockedMessage="New orders for this webshop are blocked",
+                Backorder=True,
+                DeliveryStatusDescription="Backorder",
+                Shipped=None,
+            )
+            p._monta_sync_batch()
+            self.assertEqual(p.monta_status_group, "blocked")
+            self.assertEqual(p.monta_status, "Backorder")
+            self.assertNotEqual(p.state, "done")
+            self.assertTrue(p.monta_last_status_check)
+            self._assert_no_post()
+
+        def test_real_02_renewal_not_found_while_first_order_delivered(self):
+            so = self._make_sale_order()
+            base = self._make_picking(so.name, so=so)
+            renewal_ref = f"{so.name}-PICK99"
+            renewal = self._make_picking(renewal_ref, so=so, monta_status="Sent to Monta")
+            renewal_state = renewal.state
+            self.http_routes[f"/order/{so.name}"] = self._order(
+                so.name, DeliveryStatusDescription="Afgeleverd op huisadres", Shipped="2026-12-20T14:00:00",
+            )
+            self.http_routes[f"/order/{renewal_ref}"] = _http_response(404)
+
+            # Manual sync on one sale order: base delivered, renewal checked on its own and not found
+            so.action_monta_sync_status()
+
+            self.assertEqual(so.monta_status_group, "delivered")
+            self.assertEqual(base.monta_status_group, "delivered")
+            self.assertEqual(base.state, "done")
+            self.assertEqual(renewal.state, renewal_state, "Renewal must stay open")
+            self.assertEqual(renewal.monta_status, "Sent to Monta", "Renewal keeps its old status text")
+            self.assertFalse(renewal.monta_status_group, "Renewal must never get the base order's group")
+            self.assertTrue(renewal.monta_not_found)
+            self.assertTrue(renewal.monta_last_status_check)
+            self.assertFalse([u for u in self.get_calls if "/orders" in u], "No /orders searches")
+            self.assertEqual(len([u for u in self.get_calls if u.endswith(f"/order/{renewal_ref}")]), 1)
+            self._assert_no_post()
+
+        def test_real_03_voorgemeld_with_and_without_shipped_date(self):
+            p_shipped = self._make_picking("QA-VG-SHIPPED")
+            p_open = self._make_picking("QA-VG-OPEN")
+            voorgemeld = "Voorgemeld bij verzender, nog niet in distributie"
+            self.http_routes["/order/QA-VG-SHIPPED"] = self._order(
+                "QA-VG-SHIPPED", DeliveryStatusDescription=voorgemeld, Shipped="2026-12-20T14:00:00",
+            )
+            self.http_routes["/order/QA-VG-OPEN"] = self._order(
+                "QA-VG-OPEN", DeliveryStatusDescription=voorgemeld, Shipped=None,
+                PlannedShipmentDate="2026-12-20T14:00:00",
+            )
+            (p_shipped + p_open)._monta_sync_batch()
+
+            self.assertEqual(p_shipped.monta_status_group, "announced")
+            self.assertEqual(p_shipped.state, "done", "Voorgemeld WITH a Shipped date closes the delivery")
+            self.assertEqual(p_shipped.date_done.date().isoformat(), "2026-12-20")
+            self.assertEqual(p_open.monta_status_group, "announced")
+            self.assertNotEqual(p_open.state, "done", "Voorgemeld WITHOUT a Shipped date stays open")
+            self._assert_no_post()
+
+        def test_real_04_failed_closing_keeps_delivery_open_and_batch_continues(self):
+            # No stock for this product at the source location -> closing must fail safely
+            p_fail = self._make_picking("QA-CLOSE-FAIL", product=self.product_no_stock)
+            p_ok = self._make_picking("QA-CLOSE-OK")
+            move_qty_before = p_fail.move_ids.mapped("quantity")
+            for ref in ("QA-CLOSE-FAIL", "QA-CLOSE-OK"):
+                self.http_routes[f"/order/{ref}"] = self._order(
+                    ref, DeliveryStatusDescription="In distributie", Shipped="2026-12-21T09:00:00",
+                )
+            (p_fail + p_ok)._monta_sync_batch()
+
+            self.assertEqual(p_fail.monta_status_group, "in_transit")
+            self.assertNotEqual(p_fail.state, "done", "Failed closing must leave the delivery open")
+            self.assertEqual(p_fail.move_ids.mapped("quantity"), move_qty_before, "No quantity change on failure")
+            self.assertIn("insufficient stock", p_fail.monta_confirm_error or "")
+            retry = self.env["monta.confirmation.retry"].sudo().search([
+                ("picking_id", "=", p_fail.id), ("operation_type", "=", "shipment_confirm"),
+            ])
+            self.assertTrue(retry, "A retry record must exist for the failed closing")
+            self.assertEqual(p_ok.state, "done", "The next delivery in the batch must still close")
+            self._assert_no_post()
+
+        def test_real_05_stop_on_http_401(self):
+            pickings = self._make_picking("QA-401-1") + self._make_picking("QA-401-2") + self._make_picking("QA-401-3")
+            self.default_status = 401
+            Log = self.env["monta.sale.log"].sudo()
+            last_log_id = Log.search([], order="id desc", limit=1).id or 0
+
+            stats = pickings._monta_sync_batch()
+
+            self.assertTrue(stats["stopped"])
+            self.assertEqual(stats["stop_code"], 401)
+            self.assertEqual(len(self.get_calls), 1, "Stop at once after the first 401")
+            for p in pickings:
+                self.assertFalse(p.monta_last_status_check, f"{p.name} must not get a check date on 401")
+            new_logs = Log.search([("id", ">", last_log_id)])
+            self.assertEqual(len(new_logs), 1, f"Exactly one log entry expected, got {new_logs.mapped('name')}")
+            self.assertIn("401", new_logs.name)
+            self._assert_no_post()
 
 
 if __name__ == "__main__":

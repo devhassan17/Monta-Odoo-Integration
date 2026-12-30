@@ -83,14 +83,14 @@ class TestMontaBunAndStockDrift(TransactionCase):
         })
 
         self.coffee_tax = self.env["account.tax"].sudo().create({
-            "name": "9% ST excl.",
+            "name": "QA 9 A",
             "amount": 9.0,
             "amount_type": "percent",
             "type_tax_use": "sale",
             "company_id": self.company.id,
         })
         self.transport_tax = self.env["account.tax"].sudo().create({
-            "name": "9% ST S excl.",
+            "name": "QA 9 B",
             "amount": 9.0,
             "amount_type": "percent",
             "type_tax_use": "sale",
@@ -110,6 +110,7 @@ class TestMontaBunAndStockDrift(TransactionCase):
             "base_url": "https://api-v6.monta.nl",
             "username": "test_user",
             "password": "test_password",
+            "enable_route_filter": False,
             "allowed_company_ids": [Command.set([self.company.id])],
             "bun_import_enable": True,
             "bun_booking_mode": "sale_order_per_bun",
