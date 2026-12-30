@@ -62,6 +62,7 @@
                         <field name="monta_renewal_period_start" readonly="1" invisible="not monta_renewal_period_start"/>
                         <field name="monta_is_extra_delivery"
                                readonly="monta_pushed == True or state in ('done', 'cancel') or monta_push_state == 'pending' or monta_cancel_state == 'pending'"/>
+                        <field name="monta_mollie_payment_id" readonly="1" invisible="not monta_mollie_payment_id"/>
                         <field name="monta_eorder_guid" readonly="1" invisible="not monta_eorder_guid"/>
                         <field name="monta_last_push" readonly="1"/>
                     </group>

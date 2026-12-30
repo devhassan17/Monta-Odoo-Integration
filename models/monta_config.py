@@ -111,6 +111,19 @@ class MontaConfig(models.Model):
         help="Use a fixed period-based WebshopOrderId (<order>-<YYYYMMDD>) for subscription renewals "
              "and send deliveries to Monta only after Odoo has committed.",
     )
+    require_accepted_payment = fields.Boolean(
+        string="Require Accepted Payment for Renewals",
+        default=False,
+        help="When ON: automatic subscription renewals send coffee only when confirmed inside the "
+             "scheduled renewal run with an accepted Mollie charge today (and an unused payment ID), "
+             "or when the order has 'Ship Without Mollie' enabled. First checkout invoices require a "
+             "done/authorized payment transaction or a paid/in_payment invoice.",
+    )
+    require_accepted_payment_since = fields.Datetime(
+        string="Require Accepted Payment Baseline",
+        help="Timestamp when 'Require Accepted Payment for Renewals' was first enabled. "
+             "Invoices created before this timestamp are kept off the 'Invoice without coffee' list.",
+    )
     # Delivery Options Visibility
     enable_next_day_delivery = fields.Boolean(
         string="Enable Next Day Delivery",
@@ -359,11 +372,17 @@ class MontaConfig(models.Model):
     # Alerting & SKU Primary helpers
     # -------------------------
     def write(self, vals):
+        now = None
         if vals.get("validate_only_on_monta_shipped") and "unshipped_alert_since" not in vals:
-            now = fields.Datetime.now()
+            now = now or fields.Datetime.now()
             for rec in self:
                 if not rec.unshipped_alert_since:
                     super(MontaConfig, rec).write({"unshipped_alert_since": now})
+        if vals.get("require_accepted_payment") and "require_accepted_payment_since" not in vals:
+            now = now or fields.Datetime.now()
+            for rec in self:
+                if not rec.require_accepted_payment_since:
+                    super(MontaConfig, rec).write({"require_accepted_payment_since": now})
         return super(MontaConfig, self).write(vals)
 
     def _monta_internal_alert_users(self):

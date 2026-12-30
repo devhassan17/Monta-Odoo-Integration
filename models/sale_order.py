@@ -3,9 +3,10 @@ import json
 import logging
 import re
 from collections import defaultdict
+from datetime import date, datetime
 
 from odoo import api, fields, models, _
-from odoo.exceptions import ValidationError
+from odoo.exceptions import AccessError, ValidationError
 
 from ..services.monta_client import MontaClient
 from ..utils.address import split_street
@@ -45,6 +46,181 @@ class SaleOrder(models.Model):
         copy=False,
         index=True,
     )
+    monta_ship_without_mollie = fields.Boolean(
+        string="Ship Without Mollie",
+        default=False,
+        copy=False,
+        tracking=True,
+        help="Allow this subscription to send coffee without a Mollie mandate or Mollie payment check "
+             "(for subscriptions paid in another way). Editable only by Sales Managers and Monta Admins.",
+    )
+    monta_can_edit_ship_without_mollie = fields.Boolean(
+        string="Can Edit Ship Without Mollie",
+        compute="_compute_monta_can_edit_ship_without_mollie",
+    )
+    monta_mollie_mandate_info = fields.Char(
+        string="Mollie Mandate Status",
+        compute="_compute_monta_mandate_summary",
+    )
+    monta_last_invoice_id = fields.Many2one(
+        comodel_name="account.move",
+        string="Last Invoice",
+        compute="_compute_monta_mandate_summary",
+    )
+    monta_last_invoice_payment_state = fields.Selection(
+        related="monta_last_invoice_id.payment_state",
+        string="Last Invoice Payment",
+        readonly=True,
+    )
+
+    def _monta_user_can_edit_ship_without_mollie(self):
+        """Return True iff the current user may edit monta_ship_without_mollie."""
+        if hasattr(self.env, "is_superuser") and self.env.is_superuser():
+            return True
+        user = getattr(self.env, "user", None)
+        if not user or not hasattr(user, "has_group"):
+            return True
+        return bool(
+            user.has_group("sales_team.group_sale_manager")
+            or user.has_group("base.group_system")
+        )
+
+    def _compute_monta_can_edit_ship_without_mollie(self):
+        can_edit = self._monta_user_can_edit_ship_without_mollie()
+        for order in self:
+            order.monta_can_edit_ship_without_mollie = can_edit
+
+    def _compute_monta_mandate_summary(self):
+        for order in self:
+            # Mandate status detail (never references Mollie fields statically in XML)
+            partner = order.partner_id
+            mollie_installed = (
+                ("mollie_customer_id" in partner._fields if partner else False)
+                or "mollie_customer_id" in order._fields
+            )
+            if not mollie_installed:
+                order.monta_mollie_mandate_info = "Mollie not installed"
+            else:
+                cust = (
+                    (getattr(partner, "mollie_customer_id", False) if partner else False)
+                    or getattr(order, "mollie_customer_id", False)
+                )
+                mandate = (
+                    (getattr(partner, "mollie_mandate_id", False) if partner else False)
+                    or getattr(order, "mollie_mandate_id", False)
+                )
+                status = (
+                    (getattr(partner, "mollie_mandate_status", "") if partner else "")
+                    or getattr(order, "mollie_mandate_status", "")
+                )
+                if not cust:
+                    order.monta_mollie_mandate_info = "Missing Mollie Customer ID"
+                elif not mandate:
+                    order.monta_mollie_mandate_info = "Missing Mollie Mandate ID"
+                elif status != "valid":
+                    order.monta_mollie_mandate_info = f"Mandate status: {status or 'empty'}"
+                else:
+                    order.monta_mollie_mandate_info = "Valid"
+
+            # Latest customer invoice (prefer posted; fall back to any out_invoice)
+            invoices = order.invoice_ids.filtered(lambda inv: inv.move_type == "out_invoice")
+            posted = invoices.filtered(lambda inv: inv.state == "posted")
+            pool = posted or invoices
+            if pool:
+                latest = pool.sorted(
+                    key=lambda inv: (
+                        inv.invoice_date or date(1970, 1, 1),
+                        inv.create_date or datetime(1970, 1, 1),
+                        inv.id,
+                    ),
+                    reverse=True,
+                )[0]
+                order.monta_last_invoice_id = latest
+            else:
+                order.monta_last_invoice_id = False
+
+    def _cron_recurring_create_invoice(self, *args, **kwargs):
+        """
+        Mark the automatic subscription renewal run in context so account.move._post()
+        knows the invoice came from Odoo's recurring cron, regardless of whether Monta
+        is loaded before or after the Mollie module.
+        """
+        return super(
+            SaleOrder,
+            self.with_context(
+                monta_renewal_run=True,
+                monta_renewal_run_started_utc=fields.Datetime.now(),
+            ),
+        )._cron_recurring_create_invoice(*args, **kwargs)
+
+    @api.model
+    def _monta_get_subscriptions_without_mandate(self):
+        """
+        Return (mollie_installed, recordset) of active in-progress subscriptions
+        that do not have a valid Mollie mandate (ignoring monta_ship_without_mollie
+        so staff can review and toggle the flag before going live).
+        """
+        orders = self._monta_find_active_subscriptions()
+        if not orders:
+            sample_partner = self.env["res.partner"]
+            mollie_installed = (
+                "mollie_customer_id" in sample_partner._fields
+                or "mollie_customer_id" in self._fields
+            )
+            return mollie_installed, self.browse()
+
+        mollie_installed = (
+            "mollie_customer_id" in orders[0].partner_id._fields
+            or "mollie_customer_id" in self._fields
+        )
+        if not mollie_installed:
+            return False, self.browse()
+
+        invalid_ids = []
+        for so in orders:
+            partner = so.partner_id
+            cust = (
+                (getattr(partner, "mollie_customer_id", False) if partner else False)
+                or getattr(so, "mollie_customer_id", False)
+            )
+            mandate = (
+                (getattr(partner, "mollie_mandate_id", False) if partner else False)
+                or getattr(so, "mollie_mandate_id", False)
+            )
+            status = (
+                (getattr(partner, "mollie_mandate_status", "") if partner else "")
+                or getattr(so, "mollie_mandate_status", "")
+            )
+            if not cust or not mandate or status != "valid":
+                invalid_ids.append(so.id)
+
+        return True, self.sudo().browse(invalid_ids)
+
+    @api.model
+    def action_open_subscriptions_without_mandate(self):
+        """Open exportable list of active subscriptions without a valid Mollie mandate."""
+        _mollie_installed, invalid_orders = self._monta_get_subscriptions_without_mandate()
+        view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_subscriptions_without_mandate_list",
+            raise_if_not_found=False,
+        )
+        search_view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_subscriptions_without_mandate_search",
+            raise_if_not_found=False,
+        )
+        action = {
+            "type": "ir.actions.act_window",
+            "name": _("Subscriptions Without Valid Mandate"),
+            "res_model": "sale.order",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": [("id", "in", invalid_orders.ids)],
+            "context": {"search_default_not_marked": 1},
+            "target": "current",
+        }
+        if search_view:
+            action["search_view_id"] = [search_view.id, "search"]
+        return action
 
 
     # ---------------------------------------------------------
@@ -553,7 +729,23 @@ class SaleOrder(models.Model):
         res = super().action_confirm()
         return res
 
+    @api.model_create_multi
+    def create(self, vals_list):
+        if any(vals.get("monta_ship_without_mollie") for vals in vals_list if isinstance(vals, dict)):
+            if not self._monta_user_can_edit_ship_without_mollie():
+                raise AccessError(
+                    _("Only Sales Managers and Monta Admins can set 'Ship Without Mollie'.")
+                )
+        return super().create(vals_list)
+
     def write(self, vals):
+        if "monta_ship_without_mollie" in vals and not self._monta_user_can_edit_ship_without_mollie():
+            new_val = bool(vals["monta_ship_without_mollie"])
+            if any(bool(order.monta_ship_without_mollie) != new_val for order in self):
+                raise AccessError(
+                    _("Only Sales Managers and Monta Admins can edit 'Ship Without Mollie'.")
+                )
+
         # ✅ prevent recursion: internal monta writes should not re-trigger
         if self.env.context.get("skip_monta_write_hook"):
             return super().write(vals)

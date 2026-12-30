@@ -80,6 +80,17 @@ class MontaSubscriptionSync(models.Model):
 
         for so in orders:
             try:
+                cfg = self.env["monta.config"].sudo().get_for_company(so.company_id)
+                if (
+                    cfg
+                    and cfg.require_accepted_payment
+                    and not getattr(so, "monta_ship_without_mollie", False)
+                ):
+                    _logger.info(
+                        "[Monta Sub Sync] SO %s: require_accepted_payment is ON — skipping legacy cron.",
+                        so.name,
+                    )
+                    continue
                 if not self._monta_has_valid_mollie_mandate(so):
                     continue
                 # Find renewal invoices with no delivery yet and create them
@@ -160,6 +171,7 @@ class MontaSubscriptionSync(models.Model):
 
         orders = self.sudo().search(domain).filtered(
             lambda o: not (o.name and o.name.startswith("BC"))
+            and not getattr(o, "monta_bun_import", False)
         )
 
         _logger.info(
@@ -185,6 +197,12 @@ class MontaSubscriptionSync(models.Model):
         If the Mollie module is not installed (fields don't exist on the model),
         this guard is skipped and True is returned (no blocking).
         """
+        if getattr(so, "monta_ship_without_mollie", False):
+            _logger.debug(
+                "[Monta Sub Sync] SO %s: monta_ship_without_mollie=True — mandate guard skipped.", so.name
+            )
+            return True
+
         partner = so.partner_id
 
         # If Mollie is not installed, skip this guard entirely
@@ -374,15 +392,17 @@ class MontaSubscriptionSync(models.Model):
         invoice_name=None,
         period_start=None,
         target_webshop_id=None,
+        mollie_payment_id=None,
     ):
         """
-        Inspect all non-extra outgoing deliveries of so_id (open, done, or cancelled)
-        in the given environment/cursor.
+        Inspect outgoing deliveries of so_id (open, done, or cancelled) in the given
+        environment/cursor.
 
         Returns (picking_id, picking_name, match_kind, existing_invoice_name) where
-        match_kind is 'same_invoice', 'same_period', or None.
-        Compares invoice deferred_start_date on older deliveries too so legacy -PICK
-        deliveries are counted for the same period.
+        match_kind is 'same_invoice', 'same_period', 'same_payment_id', or None.
+        - Exact same invoice matches ANY outgoing delivery (including extra, done, cancelled).
+        - Same period / same fixed number / same Mollie payment ID check non-extra deliveries
+          (including older -PICK deliveries and cancelled deliveries).
         """
         Picking = env["stock.picking"].sudo()
         so = env["sale.order"].sudo().browse(so_id)
@@ -398,23 +418,29 @@ class MontaSubscriptionSync(models.Model):
             order="id asc",
         )
         target_wid_low = (target_webshop_id or "").strip().lower()
+        target_pay_id = (mollie_payment_id or "").strip()
 
         for p in candidates:
-            if p.monta_is_extra_delivery:
-                continue
-
-            # 1. Exact same invoice match
+            # 1. Exact same invoice match (includes extra, done, and cancelled deliveries)
             if (invoice_id and p.monta_renewal_invoice_id and p.monta_renewal_invoice_id.id == invoice_id) or (
                 invoice_name and p.origin and f"Subscription Renewal - {invoice_name}" in p.origin
             ):
                 return p.id, p.name, "same_invoice", invoice_name
 
-            # 2. Same fixed webshop_order_id match
+            if p.monta_is_extra_delivery:
+                continue
+
+            # 2. Same Mollie payment ID match (Change B: one payment, one delivery)
+            if target_pay_id and (getattr(p, "monta_mollie_payment_id", "") or "").strip() == target_pay_id:
+                p_inv = p._monta_resolve_picking_invoice(so)
+                return p.id, p.name, "same_payment_id", (p_inv.name if p_inv else False)
+
+            # 3. Same fixed webshop_order_id match
             if target_wid_low and (p.monta_webshop_order_id or "").strip().lower() == target_wid_low:
                 p_inv = p._monta_resolve_picking_invoice(so)
                 return p.id, p.name, "same_period", (p_inv.name if p_inv else False)
 
-            # 3. Same renewal period start date (including older -PICK deliveries)
+            # 4. Same renewal period start date (including older -PICK deliveries)
             if period_start:
                 if p.monta_renewal_period_start and p.monta_renewal_period_start == period_start:
                     p_inv = p._monta_resolve_picking_invoice(so)
@@ -434,6 +460,7 @@ class MontaSubscriptionSync(models.Model):
         invoice=None,
         period_start=None,
         target_webshop_id=None,
+        mollie_payment_id=None,
     ):
         """
         After acquiring pg_advisory_xact_lock, check for an existing delivery using:
@@ -454,6 +481,7 @@ class MontaSubscriptionSync(models.Model):
                     invoice_name=inv_name,
                     period_start=period_start,
                     target_webshop_id=target_webshop_id,
+                    mollie_payment_id=mollie_payment_id,
                 )
                 if res_new[0]:
                     return res_new
@@ -466,36 +494,47 @@ class MontaSubscriptionSync(models.Model):
             invoice_name=inv_name,
             period_start=period_start,
             target_webshop_id=target_webshop_id,
+            mollie_payment_id=mollie_payment_id,
         )
 
-    def _monta_create_subscription_delivery(self, invoice=None):
+    def _monta_create_subscription_delivery(
+        self,
+        invoice=None,
+        mollie_payment_id=None,
+        force_extra_delivery=False,
+    ):
         self.ensure_one()
         so = self
         """
         Create a new outgoing stock picking for one subscription renewal period
         and push it to Monta.
 
-        Products and quantities are taken from the current SO order lines.
+        Products and quantities are taken from the current invoice (or SO) lines.
         Confirming the picking triggers our stock_picking.action_confirm() hook,
         which calls action_push_to_monta() automatically.
 
         Args:
-            so:      The subscription sale.order record.
-            invoice: The renewal account.move that triggered this delivery
-                     (used only for logging/chatter context).
+            invoice:              The account.move that triggered this delivery.
+            mollie_payment_id:    Optional Mollie payment ID (or checkout tx ref) to
+                                  store on the delivery and enforce one-payment-one-delivery.
+            force_extra_delivery: When True (e.g. manual "Send coffee" on an invoice
+                                  without deferred_start_date while fixed_mode is ON),
+                                  creates the delivery with monta_is_extra_delivery=True.
         """
 
         cfg = self.env["monta.config"].sudo().get_for_company(so.company_id)
         fixed_mode = bool(cfg and cfg.use_fixed_renewal_order_id)
         PickingModel = self.env["stock.picking"]
         period_start = False
+        clean_pay_id = (mollie_payment_id or "").strip() or None
 
-        if fixed_mode:
-            period_start = (
-                PickingModel._monta_extract_invoice_deferred_start_date(invoice)
-                if invoice
-                else False
-            )
+        if fixed_mode or clean_pay_id:
+            if not force_extra_delivery and fixed_mode:
+                period_start = (
+                    PickingModel._monta_extract_invoice_deferred_start_date(invoice)
+                    if invoice
+                    else False
+                )
             is_first_inv = (
                 PickingModel._monta_is_first_posted_invoice(so, invoice)
                 if invoice
@@ -505,11 +544,11 @@ class MontaSubscriptionSync(models.Model):
             so_name = (so.name or "").replace("/", "-")
             target_wid = (
                 f"{prefix}{so_name}-{period_start.strftime('%Y%m%d')}"
-                if (period_start and not is_first_inv)
+                if (fixed_mode and period_start and not is_first_inv and not force_extra_delivery)
                 else None
             )
 
-            # Serialize creation for (sale_order, renewal period) across concurrent workers
+            # Serialize creation for (sale_order, renewal period / invoice / payment) across workers
             lock_suffix = (
                 period_start.isoformat()
                 if period_start
@@ -517,13 +556,17 @@ class MontaSubscriptionSync(models.Model):
             )
             lock_key = _monta_lock_key_int64("monta_create_renewal", f"{so.id}:{lock_suffix}")
             self.env.cr.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+            if clean_pay_id:
+                pay_lock_key = _monta_lock_key_int64("monta_pay_id", f"{so.id}:{clean_pay_id}")
+                self.env.cr.execute("SELECT pg_advisory_xact_lock(%s)", (pay_lock_key,))
 
             existing_id, existing_name, match_kind, existing_inv_name = (
                 self._monta_check_existing_delivery_both_cursors(
                     so,
                     invoice=invoice,
-                    period_start=period_start,
+                    period_start=period_start if (fixed_mode and not force_extra_delivery) else None,
                     target_webshop_id=target_wid,
+                    mollie_payment_id=clean_pay_id,
                 )
             )
             if existing_id:
@@ -533,6 +576,15 @@ class MontaSubscriptionSync(models.Model):
                         so.name, existing_name, invoice.name if invoice else "Renewal",
                     )
                     return PickingModel.sudo().browse(existing_id)
+
+                if match_kind == "same_payment_id":
+                    inv_label = invoice.name if invoice else "Unknown"
+                    _logger.warning(
+                        "[Monta Sub Sync] SO %s: Mollie payment %s already used by delivery %s — "
+                        "skipping duplicate delivery for invoice %s.",
+                        so.name, clean_pay_id, existing_name, inv_label,
+                    )
+                    return None
 
                 if match_kind == "same_period":
                     inv_label = invoice.name if invoice else "Unknown"
@@ -544,9 +596,9 @@ class MontaSubscriptionSync(models.Model):
                         f"was created. Please check if the customer was charged twice."
                     )
                     _logger.warning("[Monta Sub Sync] %s", warn_msg)
-                    so.message_post(body=warn_msg)
+                    so.message_post(body=warn_msg, subtype_xmlid="mail.mt_note")
                     if invoice:
-                        invoice.message_post(body=warn_msg)
+                        invoice.message_post(body=warn_msg, subtype_xmlid="mail.mt_note")
                     if "monta.sale.log" in self.env:
                         try:
                             self.env["monta.sale.log"].sudo().log_event(
@@ -568,11 +620,14 @@ class MontaSubscriptionSync(models.Model):
         else:
             # ── Switch OFF: legacy hard idempotency guard (one delivery per invoice) ──
             invoice_ref = invoice.name if invoice else None
-            if invoice_ref:
+            if invoice:
                 existing = self.env["stock.picking"].sudo().search([
                     ("sale_id", "=", so.id),
                     ("picking_type_code", "=", "outgoing"),
-                    ("origin", "like", invoice_ref),
+                    ("monta_bun_import", "=", False),
+                    "|",
+                    ("monta_renewal_invoice_id", "=", invoice.id),
+                    ("origin", "like", invoice_ref or ""),
                 ], limit=1)
                 if existing:
                     _logger.info(
@@ -673,7 +728,17 @@ class MontaSubscriptionSync(models.Model):
             create_vals["monta_renewal_invoice_id"] = invoice.id
         if period_start:
             create_vals["monta_renewal_period_start"] = period_start
+        if clean_pay_id:
+            create_vals["monta_mollie_payment_id"] = clean_pay_id
+        if force_extra_delivery:
+            create_vals["monta_is_extra_delivery"] = True
         picking = self.env["stock.picking"].sudo().with_context(clean_ctx).create(create_vals)
+
+        if invoice and getattr(invoice, "monta_coffee_skipped", False):
+            invoice.sudo().write({
+                "monta_coffee_skipped": False,
+                "monta_coffee_skip_reason": False,
+            })
 
         # Confirm triggers our stock_picking.action_confirm() hook → action_push_to_monta()
         picking.with_context(monta_create_delivery=True).action_confirm()

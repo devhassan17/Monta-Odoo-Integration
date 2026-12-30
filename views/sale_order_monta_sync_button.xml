@@ -28,6 +28,10 @@
                 <field name="monta_delivery_type" widget="radio"/>
                 <field name="monta_requested_delivery_date"/>
                 <field name="monta_shipper_code" readonly="1"/>
+                <field name="monta_can_edit_ship_without_mollie" invisible="1"/>
+                <field name="monta_ship_without_mollie"
+                       widget="boolean_toggle"
+                       readonly="not monta_can_edit_ship_without_mollie"/>
               </group>
               <group string="Monta Status &amp; Tracking">
                 <field name="monta_status" readonly="1"/>
@@ -40,5 +44,63 @@
         </xpath>
       </field>
     </record>
+
+    <!-- Active Subscriptions Without Valid Mollie Mandate (exportable) -->
+    <record id="view_monta_subscriptions_without_mandate_search" model="ir.ui.view">
+      <field name="name">sale.order.monta.subscriptions.without.mandate.search</field>
+      <field name="model">sale.order</field>
+      <field name="arch" type="xml">
+        <search string="Search Subscriptions Without Valid Mandate">
+          <field name="name" string="Order"/>
+          <field name="partner_id" string="Customer"/>
+          <filter string="Not Marked Yet" name="not_marked"
+                  domain="[('monta_ship_without_mollie', '=', False)]"/>
+          <filter string="Ship Without Mollie" name="ship_without_mollie"
+                  domain="[('monta_ship_without_mollie', '=', True)]"/>
+          <group expand="0" string="Group By">
+            <filter string="Customer" name="grp_partner" context="{'group_by': 'partner_id'}"/>
+            <filter string="Ship Without Mollie" name="grp_ship_without" context="{'group_by': 'monta_ship_without_mollie'}"/>
+          </group>
+        </search>
+      </field>
+    </record>
+
+    <record id="view_monta_subscriptions_without_mandate_list" model="ir.ui.view">
+      <field name="name">sale.order.monta.subscriptions.without.mandate.list</field>
+      <field name="model">sale.order</field>
+      <field name="arch" type="xml">
+        <list string="Subscriptions Without Valid Mandate" create="0" default_order="next_invoice_date asc">
+          <field name="name" string="Order"/>
+          <field name="partner_id" string="Customer"/>
+          <field name="next_invoice_date" string="Next Invoice Date"/>
+          <field name="monta_last_invoice_id" string="Last Invoice"/>
+          <field name="monta_last_invoice_payment_state" string="Last Invoice Payment" widget="badge"
+                 decoration-success="monta_last_invoice_payment_state in ('paid', 'in_payment')"
+                 decoration-warning="monta_last_invoice_payment_state == 'partial'"
+                 decoration-danger="monta_last_invoice_payment_state == 'not_paid'"/>
+          <field name="monta_mollie_mandate_info" string="Mandate Status"/>
+          <field name="monta_can_edit_ship_without_mollie" column_invisible="1"/>
+          <field name="monta_ship_without_mollie"
+                 widget="boolean_toggle"
+                 readonly="not monta_can_edit_ship_without_mollie"/>
+        </list>
+      </field>
+    </record>
+
+    <record id="action_server_monta_subscriptions_without_mandate" model="ir.actions.server">
+      <field name="name">Subscriptions Without Valid Mandate</field>
+      <field name="model_id" ref="sale.model_sale_order"/>
+      <field name="state">code</field>
+      <field name="code">
+action = model.action_open_subscriptions_without_mandate()
+      </field>
+    </record>
+
+    <menuitem id="menu_monta_subscriptions_without_mandate"
+              name="No Valid Mandate"
+              parent="monta_menu_root"
+              action="action_server_monta_subscriptions_without_mandate"
+              sequence="23"
+              groups="base.group_user"/>
   </data>
 </odoo>

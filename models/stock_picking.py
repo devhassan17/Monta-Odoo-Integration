@@ -84,6 +84,12 @@ class StockPicking(models.Model):
         copy=False,
         help="Check this to send an additional manual delivery with a unique -EXTRA number.",
     )
+    monta_mollie_payment_id = fields.Char(
+        string="Mollie Payment ID",
+        copy=False,
+        index=True,
+        help="Mollie payment ID (or checkout transaction reference) that authorized this delivery.",
+    )
     monta_push_state = fields.Selection(
         selection=[
             ("none", "Not Queued"),

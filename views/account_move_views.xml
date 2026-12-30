@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Invoice Form: "Send coffee" button + "Invoice without coffee" banner -->
+    <record id="view_move_form_monta_send_coffee" model="ir.ui.view">
+        <field name="name">account.move.form.monta.send.coffee</field>
+        <field name="model">account.move</field>
+        <field name="inherit_id" ref="account.view_move_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//form/header" position="inside">
+                <field name="monta_can_send_coffee" invisible="1"/>
+                <field name="monta_send_coffee_as_extra" invisible="1"/>
+                <button name="action_monta_send_coffee"
+                        type="object"
+                        string="Send coffee"
+                        class="btn-primary"
+                        groups="base.group_user"
+                        invisible="not monta_can_send_coffee or monta_send_coffee_as_extra"
+                        confirm="Send a coffee delivery to Monta for this invoice?"/>
+                <button name="action_monta_send_coffee"
+                        type="object"
+                        string="Send coffee"
+                        class="btn-primary"
+                        groups="base.group_user"
+                        invisible="not monta_can_send_coffee or not monta_send_coffee_as_extra"
+                        confirm="This invoice has no renewal period start date. Sending coffee will create an extra delivery (-EXTRA) and send it to Monta. Continue?"/>
+            </xpath>
+            <xpath expr="//sheet" position="before">
+                <field name="monta_coffee_skipped" invisible="1"/>
+                <div class="alert alert-warning mb-0" role="alert"
+                     invisible="not monta_coffee_skipped">
+                    <strong>Invoice without coffee:</strong>
+                    <field name="monta_coffee_skip_reason" readonly="1" nolabel="1"/>
+                </div>
+            </xpath>
+        </field>
+    </record>
+
+    <!-- List View: Invoice Without Coffee -->
+    <record id="view_monta_invoices_without_coffee_search" model="ir.ui.view">
+        <field name="name">account.move.monta.invoices.without.coffee.search</field>
+        <field name="model">account.move</field>
+        <field name="arch" type="xml">
+            <search string="Search Invoices Without Coffee">
+                <field name="name" string="Invoice"/>
+                <field name="monta_subscription_order_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="monta_coffee_skip_reason" string="Reason"/>
+                <filter string="Paid (Ready to Send)" name="paid_ready"
+                        domain="[('payment_state', 'in', ('paid', 'in_payment'))]"/>
+                <filter string="Not Paid Yet" name="not_paid"
+                        domain="[('payment_state', 'not in', ('paid', 'in_payment'))]"/>
+                <group expand="0" string="Group By">
+                    <filter string="Customer" name="grp_partner" context="{'group_by': 'partner_id'}"/>
+                    <filter string="Payment Status" name="grp_payment_state" context="{'group_by': 'payment_state'}"/>
+                    <filter string="Reason" name="grp_reason" context="{'group_by': 'monta_coffee_skip_reason'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="view_monta_invoices_without_coffee_list" model="ir.ui.view">
+        <field name="name">account.move.monta.invoices.without.coffee.list</field>
+        <field name="model">account.move</field>
+        <field name="arch" type="xml">
+            <list string="Invoice Without Coffee" create="0" default_order="monta_coffee_skipped_at desc"
+                  decoration-success="payment_state in ('paid', 'in_payment')"
+                  decoration-warning="payment_state not in ('paid', 'in_payment')">
+                <field name="name" string="Invoice"/>
+                <field name="monta_subscription_order_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="invoice_date" string="Invoice Date"/>
+                <field name="currency_id" column_invisible="1"/>
+                <field name="amount_total" string="Total"/>
+                <field name="payment_state" string="Payment Status" widget="badge"
+                       decoration-success="payment_state in ('paid', 'in_payment')"
+                       decoration-warning="payment_state == 'partial'"
+                       decoration-danger="payment_state == 'not_paid'"/>
+                <field name="monta_coffee_skip_reason" string="Reason"/>
+                <field name="monta_coffee_skipped_at" string="Skipped At"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_server_monta_invoices_without_coffee" model="ir.actions.server">
+        <field name="name">Invoice Without Coffee</field>
+        <field name="model_id" ref="account.model_account_move"/>
+        <field name="state">code</field>
+        <field name="code">
+action = model.action_open_invoices_without_coffee()
+        </field>
+    </record>
+
+    <menuitem id="menu_monta_invoices_without_coffee"
+              name="Invoice Without Coffee"
+              parent="monta_menu_root"
+              action="action_server_monta_invoices_without_coffee"
+              sequence="22"
+              groups="base.group_user"/>
+</odoo>
+
