@@ -532,9 +532,9 @@ class StockPicking(models.Model):
 
         tz_name = (cfg.warehouse_tz if cfg else "Europe/Amsterdam") or "Europe/Amsterdam"
         raw_shipped_dt = (
-            order_payload.get("Shipped")
+            meta.get("shipped_dt")
+            or order_payload.get("Shipped")
             or order_payload.get("ShippedDate")
-            or meta.get("delivery_date")
         )
         shipped_dt = OutboundSvc._parse_monta_dt_to_utc_naive(raw_shipped_dt, tz_name) or fields.Datetime.now()
         if not self.monta_shipped_at:
@@ -605,41 +605,42 @@ class StockPicking(models.Model):
             return False
 
         try:
-            self._monta_ensure_untracked_products()
-            is_short_shipment = False
-            for move in active_moves:
-                tgt = move_target_qty.get(move.id, move.product_uom_qty)
-                if tgt + 1e-6 < move.product_uom_qty:
-                    is_short_shipment = True
-                move.sudo().quantity = tgt
+            with self.env.cr.savepoint():
+                self._monta_ensure_untracked_products()
+                is_short_shipment = False
+                for move in active_moves:
+                    tgt = move_target_qty.get(move.id, move.product_uom_qty)
+                    if tgt + 1e-6 < move.product_uom_qty:
+                        is_short_shipment = True
+                    move.sudo().quantity = tgt
 
-            res = self.sudo().with_context(
-                skip_backorder=not is_short_shipment,
-                picking_label_report=False,
-                monta_skip_push=True,
-            ).button_validate()
-            # If Odoo returned a backorder confirmation wizard dict on a short shipment, process it automatically
-            if isinstance(res, dict) and res.get("res_model") == "stock.backorder.confirmation":
-                wiz_id = res.get("res_id")
-                wiz = (
-                    self.env["stock.backorder.confirmation"].sudo().browse(wiz_id)
-                    if wiz_id
-                    else self.env["stock.backorder.confirmation"].sudo().with_context(res.get("context") or {}).create({
-                        "pick_ids": [(4, self.id)],
-                    })
-                )
-                wiz.process()
+                res = self.sudo().with_context(
+                    skip_backorder=not is_short_shipment,
+                    picking_label_report=False,
+                    monta_skip_push=True,
+                ).button_validate()
+                # If Odoo returned a backorder confirmation wizard dict on a short shipment, process it automatically
+                if isinstance(res, dict) and res.get("res_model") == "stock.backorder.confirmation":
+                    wiz_id = res.get("res_id")
+                    wiz = (
+                        self.env["stock.backorder.confirmation"].sudo().browse(wiz_id)
+                        if wiz_id
+                        else self.env["stock.backorder.confirmation"].sudo().with_context(res.get("context") or {}).create({
+                            "pick_ids": [(4, self.id)],
+                        })
+                    )
+                    wiz.process()
 
-            self.sudo().write({
-                "date_done": shipped_dt,
-                "monta_confirm_error": False,
-            })
-            self.move_ids.filtered(lambda m: m.state == "done").sudo().write({"date": shipped_dt})
-            if self.move_line_ids:
-                self.move_line_ids.filtered(lambda ml: ml.state == "done").sudo().write({"date": shipped_dt})
+                self.sudo().write({
+                    "date_done": shipped_dt,
+                    "monta_confirm_error": False,
+                })
+                self.move_ids.filtered(lambda m: m.state == "done").sudo().write({"date": shipped_dt})
+                if self.move_line_ids:
+                    self.move_line_ids.filtered(lambda ml: ml.state == "done").sudo().write({"date": shipped_dt})
 
-            if "monta.confirmation.retry" in self.env:
-                self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "shipment_confirm")
+                if "monta.confirmation.retry" in self.env:
+                    self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "shipment_confirm")
             return True
         except Exception as exc:
             err = f"Validation error on shipped picking {self.name} ({ref}): {exc}"

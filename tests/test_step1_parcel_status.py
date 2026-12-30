@@ -13,6 +13,8 @@ Runs BOTH:
 
 Zero real HTTP calls are ever made.
 """
+import contextlib
+import copy
 import importlib
 import json
 import sys
@@ -47,7 +49,11 @@ except ImportError:
         Timeout=_Timeout,
     )
     requests.Session = _Session
+    requests_auth = types.ModuleType("requests.auth")
+    requests_auth.HTTPBasicAuth = lambda u, p: (u, p)
+    requests.auth = requests_auth
     sys.modules["requests"] = requests
+    sys.modules["requests.auth"] = requests_auth
 
 try:
     import odoo  # noqa: F401
@@ -87,6 +93,7 @@ def _ensure_local_odoo_shim():
     api_mod.depends = lambda *a, **kw: (lambda fn: fn)
     api_mod.constrains = lambda *a, **kw: (lambda fn: fn)
     api_mod.model_create_multi = lambda fn: fn
+    api_mod.Environment = object
 
     class _Field:
         def __init__(self, **kwargs):
@@ -163,6 +170,10 @@ if "Monta-Odoo-Integration" not in sys.modules:
     models_pkg.__path__ = [os.path.join(repo_root, "models")]
     sys.modules["monta_pkg.models"] = models_pkg
 
+    utils_pkg = types.ModuleType("monta_pkg.utils")
+    utils_pkg.__path__ = [os.path.join(repo_root, "utils")]
+    sys.modules["monta_pkg.utils"] = utils_pkg
+
 normalizer_mod = importlib.import_module(
     "odoo.addons.Monta-Odoo-Integration.services.monta_status_normalizer"
     if HAS_ODOO else "monta_pkg.services.monta_status_normalizer"
@@ -174,6 +185,10 @@ resolver_mod = importlib.import_module(
 sync_mod = importlib.import_module(
     "odoo.addons.Monta-Odoo-Integration.models.monta_status_sync"
     if HAS_ODOO else "monta_pkg.models.monta_status_sync"
+)
+picking_mod = importlib.import_module(
+    "odoo.addons.Monta-Odoo-Integration.models.stock_picking"
+    if HAS_ODOO else "monta_pkg.models.stock_picking"
 )
 
 MontaStatusNormalizer = normalizer_mod.MontaStatusNormalizer
@@ -273,15 +288,24 @@ class _SimEnv:
         self.tables = {
             "sale.order": {},
             "stock.picking": {},
+            "stock.move": {},
+            "stock.move.line": {},
+            "product.product": {},
             "ir.config_parameter": {},
             "monta.sale.log": [],
             "monta.order.status": [],
+            "monta.confirmation.retry": [],
         }
         self._seq = 1
         self._is_admin = is_admin
         self._is_superuser = False
         self.context = {}
         self.commits = []
+        self.service_calls = {
+            "run_outbound_import": 0,
+            "run_inbound_receipt_sync": 0,
+            "process_due_retries": 0,
+        }
 
         self.company = types.SimpleNamespace(id=1, name="Moyee Coffee", display_name="Moyee Coffee")
         self.user = types.SimpleNamespace(
@@ -290,7 +314,19 @@ class _SimEnv:
             has_group=lambda g: bool(self._is_admin and g == "base.group_system"),
         )
         self.registry = types.SimpleNamespace(in_test_mode=lambda: in_test_mode)
-        self.cr = types.SimpleNamespace(commit=self._on_commit)
+        self.cr = types.SimpleNamespace(commit=self._on_commit, savepoint=self._savepoint)
+
+    @contextlib.contextmanager
+    def _savepoint(self):
+        snapshot = copy.deepcopy(self.tables)
+        try:
+            yield
+        except BaseException:
+            self.tables = snapshot
+            raise
+
+    def __contains__(self, model_name):
+        return True
 
     def _on_commit(self):
         # Snapshot persisted check timestamps at commit time
@@ -319,22 +355,50 @@ class _SimEnv:
         if model_name == "monta.order.status":
             return _SimSnapshot(self)
         if model_name in ("monta.outbound.import.service", "monta.inbound.receipt.service", "monta.confirmation.retry"):
-            return _SimNoopService()
+            return _SimNoopService(self)
         return _SimRecordSet(self, model_name, [])
 
 
 class _SimNoopService:
+    def __init__(self, env=None):
+        self.env = env
+
     def sudo(self):
         return self
 
     def run_outbound_import(self):
+        if self.env is not None:
+            self.env.service_calls["run_outbound_import"] += 1
         return {}
 
     def run_inbound_receipt_sync(self):
+        if self.env is not None:
+            self.env.service_calls["run_inbound_receipt_sync"] += 1
         return {}
 
     def process_due_retries(self):
+        if self.env is not None:
+            self.env.service_calls["process_due_retries"] += 1
         return 0
+
+    def _parse_monta_dt_to_utc_naive(self, raw_dt, tz_name="Europe/Amsterdam"):
+        if not raw_dt:
+            return None
+        return datetime.strptime(str(raw_dt)[:19], "%Y-%m-%dT%H:%M:%S")
+
+    def extract_shipped_sku_quantities(self, client, order_payload):
+        return {}
+
+    def _get_on_hand_at_location(self, product, location):
+        return 100.0
+
+    def record_failure(self, **kwargs):
+        if self.env is not None:
+            self.env.tables["monta.confirmation.retry"].append({"action": "failure", **kwargs})
+
+    def mark_resolved(self, picking, op_type):
+        if self.env is not None:
+            self.env.tables["monta.confirmation.retry"].append({"action": "resolved", "picking": picking.id, "op": op_type})
 
 
 class _SimICP:
@@ -359,6 +423,7 @@ class _SimConfig:
         self.password = "test_api_pass"
         self.timeout = 10
         self.match_loose = True
+        self.warehouse_tz = "Europe/Amsterdam"
 
     def sudo(self):
         return self
@@ -401,7 +466,8 @@ class _SimRecordSet:
         "name", "state", "company_id", "create_date", "write_date",
         "monta_bun_import", "monta_order_id", "monta_status", "monta_status_group",
         "monta_status_code", "monta_status_source", "monta_track_trace",
-        "monta_last_sync", "monta_last_status_check", "monta_order_ref",
+        "monta_last_sync", "monta_last_status_check", "monta_not_found",
+        "monta_last_not_found_log_at", "monta_order_ref",
         "monta_delivery_message", "monta_delivery_date", "monta_status_raw",
         "monta_on_monta", "picking_ids",
     }
@@ -409,14 +475,43 @@ class _SimRecordSet:
         "name", "state", "picking_type_code", "company_id", "create_date", "write_date",
         "sale_id", "monta_pushed", "monta_bun_import", "monta_webshop_order_id",
         "monta_status", "monta_status_group", "monta_status_code", "monta_track_trace",
-        "monta_delivery_date", "monta_last_status_check",
+        "monta_delivery_date", "monta_last_status_check", "monta_not_found",
+        "monta_last_not_found_log_at", "monta_shipped_at", "monta_confirm_error",
+        "date_done",
     }
 
     def __init__(self, env, model_name, ids):
-        self.env = env
-        self._name = model_name
-        self._ids = list(dict.fromkeys(ids))
-        self._fields = self._SO_FIELDS if model_name == "sale.order" else self._PICK_FIELDS
+        object.__setattr__(self, "env", env)
+        object.__setattr__(self, "_name", model_name)
+        object.__setattr__(self, "_ids", list(dict.fromkeys(ids)))
+        object.__setattr__(
+            self,
+            "_fields",
+            self._SO_FIELDS if model_name == "sale.order" else self._PICK_FIELDS,
+        )
+
+    def __deepcopy__(self, memo):
+        return _SimRecordSet(self.env, self._name, list(self._ids))
+
+    def __eq__(self, other):
+        if isinstance(other, _SimRecordSet):
+            return self._name == other._name and self._ids == other._ids
+        return False
+
+    def __hash__(self):
+        return hash((self._name, tuple(self._ids)))
+
+    def __setattr__(self, name, value):
+        if name in ("env", "_name", "_ids", "_fields"):
+            object.__setattr__(self, name, value)
+            return
+        if len(self._ids) == 1 and self._id_exists():
+            self.write({name: value})
+            return
+        object.__setattr__(self, name, value)
+
+    def _id_exists(self):
+        return self._name in self.env.tables and self.id in self.env.tables[self._name]
 
     @property
     def ids(self):
@@ -488,6 +583,8 @@ class _SimRecordSet:
             "monta_track_trace": False,
             "monta_delivery_date": False,
             "monta_last_status_check": False,
+            "monta_not_found": False,
+            "monta_last_not_found_log_at": False,
         }
         if self._name == "sale.order":
             defaults.update({
@@ -498,7 +595,7 @@ class _SimRecordSet:
                 "monta_on_monta": False,
                 "picking_ids": [],
             })
-        else:
+        elif self._name == "stock.picking":
             defaults.update({
                 "name": f"Monta/OUT/{rid:05d}",
                 "state": "assigned",
@@ -506,6 +603,30 @@ class _SimRecordSet:
                 "sale_id": False,
                 "monta_pushed": False,
                 "monta_webshop_order_id": False,
+                "monta_shipped_at": False,
+                "monta_confirm_error": False,
+                "date_done": False,
+                "location_id": types.SimpleNamespace(id=224, display_name="Monta/Stock"),
+                "move_ids": [],
+                "move_line_ids": [],
+            })
+        elif self._name == "product.product":
+            defaults.update({
+                "name": f"Prod-{rid}",
+                "display_name": vals.get("name", f"Prod-{rid}"),
+                "default_code": f"SKU-{rid}",
+                "monta_sku": False,
+                "tracking": "none",
+            })
+        elif self._name == "stock.move":
+            defaults.update({
+                "name": f"Move-{rid}",
+                "state": "assigned",
+                "product_id": False,
+                "product_uom_qty": 1.0,
+                "quantity": 0.0,
+                "date": now,
+                "picking_id": False,
             })
         defaults.update(vals)
         self.env.tables[self._name][rid] = defaults
@@ -514,9 +635,16 @@ class _SimRecordSet:
             so_rec = defaults["sale_id"]
             so_data = self.env.tables["sale.order"][so_rec.id]
             so_data["picking_ids"].append(defaults)
+        if self._name == "stock.move" and defaults.get("picking_id"):
+            p_rec = defaults["picking_id"]
+            p_data = self.env.tables["stock.picking"][p_rec.id]
+            p_data["move_ids"].append(rid)
         return rec
 
     def write(self, vals):
+        if getattr(self.env, "_fail_on_write_pred", None):
+            if self.env._fail_on_write_pred(self, vals):
+                raise RuntimeError(f"Simulated DB error writing {vals} on {self._name} {self._ids}")
         now = fields_Now()
         for rid in self._ids:
             row = self.env.tables[self._name][rid]
@@ -551,27 +679,45 @@ class _SimRecordSet:
     def search_count(self, domain):
         return len(self.search(domain))
 
+    def _monta_ensure_untracked_products(self):
+        return picking_mod.StockPicking._monta_ensure_untracked_products(self)
+
+    def button_validate(self):
+        self.write({"state": "done"})
+        if self.move_ids:
+            self.move_ids.write({"state": "done"})
+        return True
+
     def _monta_validate_on_shipped_confirmation(self, webshop_order_id=None, meta=None):
+        if getattr(self.env, "_use_real_shipped_validation", False):
+            return picking_mod.StockPicking._monta_validate_on_shipped_confirmation(
+                self, webshop_order_id=webshop_order_id, meta=meta
+            )
         self.write({"state": "done"})
         return True
 
     def __getattr__(self, name):
         # Bind real methods from sync_mod.SaleOrder or sync_mod.StockPicking
-        cls = sync_mod.SaleOrder if self._name == "sale.order" else sync_mod.StockPicking
-        if hasattr(cls, name):
-            attr = getattr(cls, name)
-            if callable(attr):
-                return types.MethodType(attr, self)
+        if self._name in ("sale.order", "stock.picking"):
+            cls = sync_mod.SaleOrder if self._name == "sale.order" else sync_mod.StockPicking
+            if hasattr(cls, name):
+                attr = getattr(cls, name)
+                if callable(attr):
+                    return types.MethodType(attr, self)
         if len(self._ids) == 1 and name == "picking_ids" and self._name == "sale.order":
             return _SimRecordSet(
                 self.env,
                 "stock.picking",
                 [p["id"] for p in self._data.get("picking_ids", [])],
             )
+        if len(self._ids) == 1 and name == "move_ids" and self._name == "stock.picking":
+            return _SimRecordSet(self.env, "stock.move", list(self._data.get("move_ids", [])))
+        if len(self._ids) == 1 and name == "move_line_ids" and self._name == "stock.picking":
+            return _SimRecordSet(self.env, "stock.move.line", list(self._data.get("move_line_ids", [])))
         if len(self._ids) == 1 and name in self._data:
             return self._data[name]
         if name == "display_name" and len(self._ids) == 1:
-            return self._data.get("name", "")
+            return self._data.get("display_name") or self._data.get("name", "")
         raise AttributeError(f"{self._name} has no attribute '{name}'")
 
 
@@ -618,7 +764,10 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
             ("Onderweg naar servicepunt", "in_transit"),
             ("Shipped", "in_transit"),
             ("En route", "in_transit"),
-            ("Aflever status onbekend omdat de order 30 dagen geleden verzonden is via brievenbuspakje", "in_transit"),
+            (
+                "Aflever status onbekend omdat de order 30 dagen geleden verzonden is maar nog niet bij servicepunt of afgehaald van servicepunt",
+                "in_transit",
+            ),
             # Processing
             ("Picked", "processing"),
             ("Picking in progress", "processing"),
@@ -1205,6 +1354,477 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
 
         self.assertEqual(len(checked_refs), 50, "Clean-up button must check at most 50 records per click")
         self.assertIn("AGE-200D", checked_refs)
+
+    # ------------------------------------------------------------------
+    # 12. Review Point 1: FULL 30-day unknown delivery text -> 'in_transit' (never 'delivered')
+    # ------------------------------------------------------------------
+    def test_12_review_point1_full_30d_unknown_delivery_text(self):
+        full_text = (
+            "Aflever status onbekend omdat de order 30 dagen geleden "
+            "verzonden is maar nog niet bij servicepunt of afgehaald van "
+            "servicepunt"
+        )
+        self.assertEqual(MontaStatusNormalizer.group_from_text(full_text), "in_transit")
+        self.assertEqual(MontaStatusNormalizer.classify_group(full_text), "in_transit")
+
+    # ------------------------------------------------------------------
+    # 13. Review Point 2: Unshipped / uncompleted texts -> 'processing', never close
+    # ------------------------------------------------------------------
+    def test_13_review_point2_unshipped_and_not_completed_stay_processing_and_open(self):
+        texts = [
+            "Not shipped",
+            "Not yet shipped",
+            "To be shipped",
+            "Ready to be shipped",
+            "Nog niet verzonden",
+            "Order not completed",
+        ]
+        env = _SimEnv()
+        pickings = []
+        payloads = {}
+
+        for idx, txt in enumerate(texts, start=1):
+            with self.subTest(text=txt):
+                grp = MontaStatusNormalizer.group_from_text(txt)
+                self.assertEqual(grp, "processing")
+                self.assertEqual(MontaStatusNormalizer.classify_group(txt, shipped_dt=None), "processing")
+                self.assertFalse(MontaStatusNormalizer.should_close_delivery(grp, shipped_dt=None))
+
+            ref = f"UNSHIP-{idx}"
+            p = env["stock.picking"].create({
+                "monta_pushed": True,
+                "monta_webshop_order_id": ref,
+                "state": "assigned",
+            })
+            pickings.append((txt, p))
+            payloads[ref] = {
+                "Order": {
+                    "WebshopOrderId": ref,
+                    "DeliveryStatusDescription": txt,
+                    "Shipped": None,
+                }
+            }
+
+        def fake_http_get(url, params=None, timeout=None):
+            for key, body in payloads.items():
+                if url.endswith(f"/order/{key}"):
+                    m = MagicMock(status_code=200, text=json.dumps(body))
+                    m.json.return_value = body
+                    return m
+            return MagicMock(status_code=404, text="Not Found")
+
+        with patch.object(requests.Session, "get", side_effect=fake_http_get):
+            batch = env["stock.picking"].browse([p.id for _, p in pickings])
+            batch._monta_sync_batch()
+
+        for txt, p in pickings:
+            with self.subTest(synced_text=txt):
+                self.assertEqual(p.monta_status_group, "processing")
+                self.assertEqual(p.state, "assigned", f"'{txt}' must never close the delivery")
+
+    # ------------------------------------------------------------------
+    # 14. Review Point 3: All-or-nothing savepoints in _monta_validate_on_shipped_confirmation
+    #     and per-record savepoints in both _monta_sync_batch methods
+    # ------------------------------------------------------------------
+    def test_14_review_point3_all_or_nothing_savepoints_on_close_and_batch(self):
+        # Part A: Closing a delivery in _monta_validate_on_shipped_confirmation is all-or-nothing
+        env = _SimEnv()
+        env._use_real_shipped_validation = True
+
+        prod = env["product.product"].create({
+            "name": "Moyee Blend 1kg",
+            "default_code": "MOY-1KG",
+            "tracking": "lot",
+        })
+        so = env["sale.order"].create({"name": "C3001"})
+        picking = env["stock.picking"].create({
+            "sale_id": so,
+            "monta_pushed": True,
+            "monta_webshop_order_id": "C3001",
+            "state": "assigned",
+        })
+        orig_move_date = datetime(2026, 12, 25, 9, 0, 0)
+        move = env["stock.move"].create({
+            "picking_id": picking,
+            "product_id": prod,
+            "product_uom_qty": 4.0,
+            "quantity": 0.0,
+            "state": "assigned",
+            "date": orig_move_date,
+        })
+
+        # Fail AFTER move.quantity was set to 4.0 and button_validate() marked picking/move 'done',
+        # right when writing the done move's date at the end of the savepoint!
+        env._fail_on_write_pred = lambda rec, vals: (rec._name == "stock.move" and "date" in vals)
+        ok = picking._monta_validate_on_shipped_confirmation(
+            webshop_order_id="C3001",
+            meta={"shipped_dt": "2026-12-30T10:30:00", "status_raw": "{}"},
+        )
+        env._fail_on_write_pred = None
+
+        self.assertFalse(ok)
+        # Everything inside the savepoint rolled back completely:
+        self.assertEqual(picking.state, "assigned", "Picking state must roll back to assigned")
+        self.assertFalse(picking.date_done, "date_done must roll back to False")
+        self.assertEqual(move.state, "assigned", "Move state must roll back to assigned")
+        self.assertEqual(move.quantity, 0.0, "Move quantity must roll back to 0.0")
+        self.assertEqual(move.date, orig_move_date, "Move date must remain unchanged")
+        self.assertEqual(prod.tracking, "lot", "Product tracking mutation must roll back")
+        # After rollback, error metadata, log, and retry failure record WERE persisted:
+        self.assertIn("Simulated DB error", picking.monta_confirm_error or "")
+        err_logs = [l for l in env.tables["monta.sale.log"] if l.get("category") == "shipment_confirm"]
+        self.assertEqual(len(err_logs), 1)
+        retries = [r for r in env.tables["monta.confirmation.retry"] if r.get("action") == "failure"]
+        self.assertEqual(len(retries), 1)
+
+        # Part B: Per-record savepoint in BOTH StockPicking._monta_sync_batch and SaleOrder._monta_sync_batch
+        env_batch = _SimEnv()
+        so1 = env_batch["sale.order"].create({"name": "B-SO1", "monta_status": "Old-1"})
+        so2 = env_batch["sale.order"].create({"name": "B-SO2", "monta_status": "Old-2"})
+        so3 = env_batch["sale.order"].create({"name": "B-SO3", "monta_status": "Old-3"})
+        p1 = env_batch["stock.picking"].create({"sale_id": so1, "monta_pushed": True, "monta_webshop_order_id": "B-SO1", "monta_status": "Old-P1"})
+        p2 = env_batch["stock.picking"].create({"sale_id": so2, "monta_pushed": True, "monta_webshop_order_id": "B-SO2", "monta_status": "Old-P2"})
+        p3 = env_batch["stock.picking"].create({"sale_id": so3, "monta_pushed": True, "monta_webshop_order_id": "B-SO3", "monta_status": "Old-P3"})
+
+        def fake_resolve(self_res, ref):
+            return "Afgeleverd op huisadres", {
+                "source": "orders",
+                "monta_raw_status": "Afgeleverd op huisadres",
+                "monta_order_ref": ref,
+                "header_blocked": False,
+                "header_backorder": False,
+                "shipped_dt": "2026-12-30T11:00:00",
+                "status_raw": "{}",
+            }
+
+        orig_upsert_renewal = _SimSnapshot.upsert_for_renewal
+        orig_upsert_order = _SimSnapshot.upsert_for_order
+
+        def fail_second_renewal(snap_self, so_rec, pick_rec, ref, **kw):
+            if ref == "B-SO2":
+                raise RuntimeError("Simulated DB failure on B-SO2 snapshot after picking.write")
+            return orig_upsert_renewal(snap_self, so_rec, pick_rec, ref, **kw)
+
+        def fail_second_order(snap_self, so_rec, **kw):
+            if so_rec.name == "B-SO2":
+                raise RuntimeError("Simulated DB failure on B-SO2 snapshot after so.write")
+            return orig_upsert_order(snap_self, so_rec, **kw)
+
+        with patch.object(MontaStatusResolver, "resolve", autospec=True, side_effect=fake_resolve):
+            with patch.object(_SimSnapshot, "upsert_for_renewal", fail_second_renewal):
+                (p1 + p2 + p3)._monta_sync_batch()
+
+        self.assertEqual(p1.monta_status_group, "delivered")
+        self.assertEqual(p2.monta_status, "Old-P2", "B-SO2 partial picking write must roll back via savepoint")
+        self.assertFalse(p2.monta_status_group)
+        self.assertIsNot(p2.monta_last_status_check, False)
+        self.assertEqual(p3.monta_status_group, "delivered", "B-SO3 must still succeed after B-SO2 DB error")
+
+        # Reset B-SO1..3 SO statuses and verify SaleOrder._monta_sync_batch savepoint isolation too
+        so1.write({"monta_status": "Old-1", "monta_status_group": False})
+        so2.write({"monta_status": "Old-2", "monta_status_group": False})
+        so3.write({"monta_status": "Old-3", "monta_status_group": False})
+        with patch.object(MontaStatusResolver, "resolve", autospec=True, side_effect=fake_resolve):
+            with patch.object(_SimSnapshot, "upsert_for_order", fail_second_order):
+                (so1 + so2 + so3)._monta_sync_batch()
+
+        self.assertEqual(so1.monta_status_group, "delivered")
+        self.assertEqual(so2.monta_status, "Old-2", "B-SO2 partial SO write must roll back via savepoint")
+        self.assertFalse(so2.monta_status_group)
+        self.assertEqual(so3.monta_status_group, "delivered", "B-SO3 SO sync must still succeed after B-SO2 DB error")
+
+    # ------------------------------------------------------------------
+    # 15. Review Point 4: Skip /shipments and /orderevents for the rest of the run
+    #     once all lookups for one order return 404 (~1 request/order, not 11)
+    # ------------------------------------------------------------------
+    def test_15_review_point4_skip_404_shipments_and_orderevents_for_rest_of_run(self):
+        env = _SimEnv()
+        pickings = []
+        for i in range(1, 6):
+            p = env["stock.picking"].create({
+                "monta_pushed": True,
+                "monta_webshop_order_id": f"FAST-{i}",
+                "state": "assigned",
+            })
+            pickings.append(p)
+
+        calls_by_order = {f"FAST-{i}": [] for i in range(1, 6)}
+        current_order = {"ref": None}
+
+        def fake_http_get(url, params=None, timeout=None):
+            for i in range(1, 6):
+                ref = f"FAST-{i}"
+                if url.endswith(f"/order/{ref}"):
+                    current_order["ref"] = ref
+                    calls_by_order[ref].append("order")
+                    body = {
+                        "Order": {
+                            "WebshopOrderId": ref,
+                            "EorderGuid": f"guid-{i}",
+                            "DeliveryStatusDescription": "In distributie",
+                            "Shipped": "2026-12-30T09:00:00",
+                        }
+                    }
+                    m = MagicMock(status_code=200, text=json.dumps(body))
+                    m.json.return_value = body
+                    return m
+            if "/shipments" in url:
+                calls_by_order[current_order["ref"]].append("shipments")
+                return MagicMock(status_code=404, text="Not Found")
+            if "/orderevents" in url:
+                calls_by_order[current_order["ref"]].append("orderevents")
+                return MagicMock(status_code=404, text="Not Found")
+            return MagicMock(status_code=404, text="Not Found")
+
+        with patch.object(requests.Session, "get", side_effect=fake_http_get):
+            env["stock.picking"].cron_monta_sync_status(batch_limit=200)
+
+        # Order #1 probed shipments + orderevents (all 404), disabling both endpoints
+        self.assertIn("shipments", calls_by_order["FAST-1"])
+        self.assertIn("orderevents", calls_by_order["FAST-1"])
+        # Orders #2..#5 made ONLY 1 request each (GET /order/FAST-k), skipping /shipments and /orderevents!
+        for i in range(2, 6):
+            ref = f"FAST-{i}"
+            self.assertEqual(
+                calls_by_order[ref],
+                ["order"],
+                f"{ref} must make exactly 1 request to /order/{ref} (got {calls_by_order[ref]})",
+            )
+
+    # ------------------------------------------------------------------
+    # 16. Review Point 5: HTTP 401/403/429 stop batch at once (no check date, 1 log),
+    #     timeout/5xx stop after 5 in a row, and later cron parts still run
+    # ------------------------------------------------------------------
+    def test_16_review_point5_connection_401_403_429_halt_and_5_consecutive_5xx_timeout(self):
+        # Part A: Test HTTP 401, 403, and 429 connection-wide halt
+        for code in (401, 403, 429):
+            with self.subTest(http_code=code):
+                env = _SimEnv()
+                picks = [
+                    env["stock.picking"].create({
+                        "monta_pushed": True,
+                        "monta_webshop_order_id": f"HALT-{code}-{i}",
+                        "state": "assigned",
+                    })
+                    for i in range(1, 5)
+                ]
+
+                def fake_get_halt(url, params=None, timeout=None, _c=code):
+                    if url.endswith(f"/order/HALT-{_c}-1"):
+                        body = {"Order": {"WebshopOrderId": f"HALT-{_c}-1", "DeliveryStatusDescription": "Picked"}}
+                        m = MagicMock(status_code=200, text=json.dumps(body))
+                        m.json.return_value = body
+                        return m
+                    if "/shipments" in url or "/orderevents" in url:
+                        return MagicMock(status_code=404, text="Not Found")
+                    return MagicMock(status_code=_c, text=f"HTTP {_c}")
+
+                with patch.object(requests.Session, "get", side_effect=fake_get_halt):
+                    env["sale.order"].cron_monta_sync_status(batch_limit=200)
+
+                # Order #1 succeeded and kept its check date
+                self.assertIsNot(picks[0].monta_last_status_check, False)
+                # Order #2 (hit 401/403/429) and Orders #3-#4 do NOT have check date set
+                self.assertFalse(picks[1].monta_last_status_check)
+                self.assertFalse(picks[2].monta_last_status_check)
+                self.assertFalse(picks[3].monta_last_status_check)
+                # Exactly ONE log entry written for the picking batch halt (SO batch had 0 orders)
+                self.assertEqual(len(env.tables["monta.sale.log"]), 1)
+                self.assertIn(str(code), env.tables["monta.sale.log"][0]["name"])
+                # Later parts of cron_monta_sync_status still executed
+                self.assertEqual(env.service_calls["run_outbound_import"], 1)
+                self.assertEqual(env.service_calls["run_inbound_receipt_sync"], 1)
+                self.assertEqual(env.service_calls["process_due_retries"], 1)
+
+        # Part B: Timeout and 5xx stay per-order, reset on success, and stop after 5 in a row
+        env2 = _SimEnv()
+        # Create 10 pickings: #1-#2 fail (502/timeout), #3 succeeds (resets counter!), #4-#8 fail (5 in a row -> stop!), #9-#10 untouched
+        picks2 = [
+            env2["stock.picking"].create({
+                "monta_pushed": True,
+                "monta_webshop_order_id": f"SEQ-{i}",
+                "monta_status": f"Keep-{i}",
+                "state": "assigned",
+            })
+            for i in range(1, 11)
+        ]
+
+        def fake_get_5_in_a_row(url, params=None, timeout=None):
+            if "/shipments" in url or "/orderevents" in url:
+                return MagicMock(status_code=404, text="Not Found")
+            if url.endswith("/order/SEQ-3"):
+                body = {"Order": {"WebshopOrderId": "SEQ-3", "DeliveryStatusDescription": "Picked"}}
+                m = MagicMock(status_code=200, text=json.dumps(body))
+                m.json.return_value = body
+                return m
+            if any(url.endswith(f"/order/SEQ-{k}") for k in (1, 4, 6, 8)):
+                raise requests.Timeout("Monta read timeout")
+            return MagicMock(status_code=503, text="Service Unavailable")
+
+        with patch.object(requests.Session, "get", side_effect=fake_get_5_in_a_row):
+            env2["sale.order"].cron_monta_sync_status(batch_limit=200)
+
+        # #1, #2 failed per-order (stamped check date, kept old status)
+        # #3 succeeded (reset consecutive counter to 0)
+        # #4, #5, #6, #7, #8 failed 5 in a row (stamped check date, kept old status, then halted batch)
+        for idx in range(0, 8):
+            self.assertIsNot(picks2[idx].monta_last_status_check, False, f"SEQ-{idx + 1} should have check date")
+        self.assertEqual(picks2[2].monta_status, "Picked")
+        self.assertEqual(picks2[7].monta_status, "Keep-8")
+        # #9 and #10 were NOT checked because batch stopped after 5 consecutive transient errors (#4..#8)
+        self.assertFalse(picks2[8].monta_last_status_check, "SEQ-9 must not be checked after 5 errors in a row")
+        self.assertFalse(picks2[9].monta_last_status_check, "SEQ-10 must not be checked after 5 errors in a row")
+        # Later parts of cron still ran
+        self.assertEqual(env2.service_calls["run_outbound_import"], 1)
+        self.assertEqual(env2.service_calls["run_inbound_receipt_sync"], 1)
+        self.assertEqual(env2.service_calls["process_due_retries"], 1)
+
+    # ------------------------------------------------------------------
+    # 17. Review Point 6: Not found -> re-check max once per 24h (except new orders <24h),
+    #     and write at most ONE log entry per order per day
+    # ------------------------------------------------------------------
+    def test_17_review_point6_not_found_24h_recheck_and_one_log_per_day(self):
+        t0 = datetime(2026, 12, 30, 12, 0, 0)
+        sync_mod.fields.Datetime._now_override = t0
+        env = _SimEnv()
+
+        # Older order (3 days old) -> throttled to once per 24h after first not-found
+        p_old_nf = env["stock.picking"].create({
+            "monta_pushed": True,
+            "monta_webshop_order_id": "NF-OLD-3D",
+            "create_date": t0 - timedelta(days=3),
+            "monta_status": "Sent to Monta",
+            "state": "assigned",
+        })
+        # Young order (2 hours old, <24h) -> checked every run, but still logs only ONCE per day
+        p_young_nf = env["stock.picking"].create({
+            "monta_pushed": True,
+            "monta_webshop_order_id": "NF-YOUNG-2H",
+            "create_date": t0 - timedelta(hours=2),
+            "monta_status": "Sent to Monta",
+            "state": "assigned",
+        })
+
+        lookup_counts = {"NF-OLD-3D": 0, "NF-YOUNG-2H": 0}
+
+        def fake_resolve_nf(self_res, ref):
+            lookup_counts[ref] += 1
+            return None, {"not_found": True, "reason": "Order not found"}
+
+        with patch.object(MontaStatusResolver, "resolve", autospec=True, side_effect=fake_resolve_nf):
+            # Run 1 at T0: both checked, 1 log entry each
+            env["stock.picking"].cron_monta_sync_status(batch_limit=200)
+            self.assertEqual(lookup_counts, {"NF-OLD-3D": 1, "NF-YOUNG-2H": 1})
+            nf_logs_old = [l for l in env.tables["monta.sale.log"] if "NF-OLD-3D" in l["name"]]
+            nf_logs_young = [l for l in env.tables["monta.sale.log"] if "NF-YOUNG-2H" in l["name"]]
+            self.assertEqual(len(nf_logs_old), 1)
+            self.assertEqual(len(nf_logs_young), 1)
+
+            # Run 2 at T0 + 30 min: NF-OLD-3D skipped (<24h since check), NF-YOUNG-2H checked again (<24h old)
+            # WITHOUT writing a second log entry!
+            sync_mod.fields.Datetime._now_override = t0 + timedelta(minutes=30)
+            env["stock.picking"].cron_monta_sync_status(batch_limit=200)
+            self.assertEqual(lookup_counts["NF-OLD-3D"], 1, "Order >24h old must not be re-checked within 24h")
+            self.assertEqual(lookup_counts["NF-YOUNG-2H"], 2, "New order <24h old may be checked every run")
+            nf_logs_young = [l for l in env.tables["monta.sale.log"] if "NF-YOUNG-2H" in l["name"]]
+            self.assertEqual(len(nf_logs_young), 1, "Not-found log must be written at most once per order per day")
+
+            # Run 3 at T0 + 24h + 5m: NF-OLD-3D becomes due again and logs once for the new day
+            sync_mod.fields.Datetime._now_override = t0 + timedelta(hours=24, minutes=5)
+            env["stock.picking"].cron_monta_sync_status(batch_limit=200)
+            self.assertEqual(lookup_counts["NF-OLD-3D"], 2)
+            nf_logs_old = [l for l in env.tables["monta.sale.log"] if "NF-OLD-3D" in l["name"]]
+            self.assertEqual(len(nf_logs_old), 2)
+
+    # ------------------------------------------------------------------
+    # 18. Review Point 7: Staging 'Test ' prefix on Sale Order lookup,
+    #     base_pickings, and is_base_picking checks
+    # ------------------------------------------------------------------
+    def test_18_review_point7_staging_test_prefix_lookup_and_base_picking_checks(self):
+        env = _SimEnv()
+        so = env["sale.order"].create({"name": "C77777"})
+        p_base = env["stock.picking"].create({
+            "sale_id": so,
+            "monta_pushed": True,
+            "monta_webshop_order_id": "Test C77777",
+            "state": "assigned",
+        })
+        p_ren = env["stock.picking"].create({
+            "sale_id": so,
+            "monta_pushed": True,
+            "monta_webshop_order_id": "Test C77777-PICK12",
+            "state": "assigned",
+        })
+
+        # Reference & base picking helpers
+        self.assertEqual(so._monta_candidate_reference(), "Test C77777")
+        self.assertEqual(so._monta_get_base_pickings().ids, [p_base.id])
+        self.assertTrue(p_base._monta_is_base_picking_of_so())
+        self.assertFalse(p_ren._monta_is_base_picking_of_so())
+
+        queried_refs = []
+
+        def fake_resolve_staging(self_res, ref):
+            queried_refs.append(ref)
+            if ref == "Test C77777":
+                return "In distributie", {
+                    "source": "orders",
+                    "monta_raw_status": "In distributie",
+                    "monta_order_ref": "Test C77777",
+                    "header_blocked": False,
+                    "header_backorder": False,
+                    "shipped_dt": "2026-12-30T08:00:00",
+                    "status_raw": "{}",
+                }
+            if ref == "Test C77777-PICK12":
+                return "Picked", {
+                    "source": "orders",
+                    "monta_raw_status": "Picked",
+                    "monta_order_ref": "Test C77777-PICK12",
+                    "header_blocked": False,
+                    "header_backorder": False,
+                    "shipped_dt": None,
+                    "status_raw": "{}",
+                }
+            return None, {"not_found": True, "reason": "wrong ref"}
+
+        # 1) Manual SO sync queries 'Test C77777' (propagating to p_base & closing it)
+        #    and checks renewal 'Test C77777-PICK12' once (without treating p_base as a renewal!)
+        with patch.object(MontaStatusResolver, "resolve", autospec=True, side_effect=fake_resolve_staging):
+            so.action_monta_sync_status()
+
+        self.assertEqual(queried_refs, ["Test C77777", "Test C77777-PICK12"])
+        self.assertEqual(so.monta_status_group, "in_transit")
+        self.assertEqual(p_base.monta_status_group, "in_transit")
+        self.assertEqual(p_base.state, "done")
+        self.assertEqual(p_ren.monta_status_group, "processing")
+        self.assertEqual(p_ren.state, "assigned")
+
+        # 2) Picking sync on p_base ('Test C77777') mirrors delivered status back to SO,
+        #    whereas p_ren ('Test C77777-PICK12') does NOT overwrite SO status
+        def fake_resolve_pick_mirror(self_res, ref):
+            if ref == "Test C77777":
+                return "Afgeleverd op huisadres", {
+                    "source": "orders",
+                    "monta_raw_status": "Afgeleverd op huisadres",
+                    "monta_order_ref": ref,
+                    "shipped_dt": "2026-12-30T08:00:00",
+                    "status_raw": "{}",
+                }
+            return "Backorder", {
+                "source": "orders",
+                "monta_raw_status": "Backorder",
+                "monta_order_ref": ref,
+                "header_backorder": True,
+                "shipped_dt": None,
+                "status_raw": "{}",
+            }
+
+        with patch.object(MontaStatusResolver, "resolve", autospec=True, side_effect=fake_resolve_pick_mirror):
+            (p_base + p_ren)._monta_sync_batch()
+
+        self.assertEqual(so.monta_status_group, "delivered", "Staging base picking must mirror to SO, renewal must not overwrite it")
+        self.assertEqual(p_ren.monta_status_group, "backorder")
 
 
 # ==============================================================================

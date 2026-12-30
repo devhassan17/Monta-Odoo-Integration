@@ -13,6 +13,26 @@ from ..services.monta_status_resolver import MontaResolverHttpError, MontaStatus
 _logger = logging.getLogger(__name__)
 
 _BACKFILL_PARAM_KEY = "monta.status_group_backfilled_v1"
+_CONNECTION_HALT_CODES = (401, 403, 429)
+_MAX_CONSECUTIVE_TRANSIENT_ERRORS = 5
+
+
+def _is_base_webshop_id_for_so(webshop_id, so_name):
+    """
+    Return True if webshop_id is empty or matches the Sale Order's base reference
+    in live mode ('C12345') or staging mode ('Test C12345').
+    Returns False for renewals ('C12345-PICK99', 'Test C12345-PICK99', 'C12345-20270115').
+    """
+    if not webshop_id:
+        return True
+    w = str(webshop_id).strip().lower()
+    if not w:
+        return True
+    s = str(so_name or "").strip().lower()
+    if not s:
+        return False
+    s_dash = s.replace("/", "-")
+    return w in (s, f"test {s}", s_dash, f"test {s_dash}")
 
 
 def _split_open_and_other_pools(open_pool, other_pool, batch_limit):
@@ -20,7 +40,6 @@ def _split_open_and_other_pools(open_pool, other_pool, batch_limit):
     Allocate at most 60% of batch_limit (120 of 200) to open deliveries and
     reserve 40% (80 of 200) for closed/other records, with free slots spilling
     over to whichever side still has waiting candidates.
-    Works on both Odoo recordsets and plain Python lists.
     """
     batch_limit = max(1, int(batch_limit or 200))
     open_cap = int(batch_limit * 0.6)
@@ -50,6 +69,8 @@ def _build_non_terminal_and_age_domain(now, enforce_age_limits=True):
       - When enforce_age_limits=True:
           * Stops after 180 days.
           * Throttles records 60–180 days old to at most 1 check per 24 hours.
+          * Throttles 'not found' records older than 24 hours to at most 1 check
+            per 24 hours (orders younger than 24 hours may be checked every run).
     """
     domain = [
         "|",
@@ -64,6 +85,13 @@ def _build_non_terminal_and_age_domain(now, enforce_age_limits=True):
             ("create_date", ">", cutoff_180d),
             "|",
             ("create_date", ">=", cutoff_60d),
+            "|",
+            ("monta_last_status_check", "=", False),
+            ("monta_last_status_check", "<=", cutoff_24h),
+            "|",
+            ("monta_not_found", "=", False),
+            "|",
+            ("create_date", ">=", cutoff_24h),
             "|",
             ("monta_last_status_check", "=", False),
             ("monta_last_status_check", "<=", cutoff_24h),
@@ -121,6 +149,16 @@ class SaleOrder(models.Model):
         copy=False,
         index=True,
     )
+    monta_not_found = fields.Boolean(
+        string="Monta Not Found",
+        default=False,
+        copy=False,
+        index=True,
+    )
+    monta_last_not_found_log_at = fields.Datetime(
+        string="Monta Last Not-Found Log At",
+        copy=False,
+    )
 
     # ------------------------------------------------------------------
     # Commit & Backfill Helpers
@@ -154,8 +192,7 @@ class SaleOrder(models.Model):
         """
         Fill empty monta_status_group once from existing monta_status text
         locally in Python (zero HTTP calls to Monta).
-        NEVER backfill renewal pickings whose monta_webshop_order_id contains '-PICK',
-        because their historical status text may have been copied from the base order.
+        NEVER backfill renewal pickings whose monta_webshop_order_id contains '-PICK'.
         """
         ICP = self.env["ir.config_parameter"].sudo()
         if not force and ICP.get_param(_BACKFILL_PARAM_KEY) == "1":
@@ -164,7 +201,6 @@ class SaleOrder(models.Model):
         so_count = 0
         pick_count = 0
 
-        # 1. Sale Orders (exclude any with -PICK in monta_order_id just in case)
         orders = self.sudo().search([
             ("monta_status", "!=", False),
             ("monta_status_group", "=", False),
@@ -182,7 +218,6 @@ class SaleOrder(models.Model):
             })
             so_count += len(ids)
 
-        # 2. Stock Pickings (strictly exclude renewals where monta_webshop_order_id contains '-PICK')
         Picking = self.env["stock.picking"].sudo()
         pickings = Picking.search([
             ("monta_status", "!=", False),
@@ -207,11 +242,33 @@ class SaleOrder(models.Model):
         return {"orders": so_count, "pickings": pick_count}
 
     # ------------------------------------------------------------------
-    # Queue Selection
+    # Base Picking & Reference Helpers (Staging "Test " Aware)
     # ------------------------------------------------------------------
-    def _monta_candidate_reference(self):
+    def _monta_get_base_pickings(self):
         self.ensure_one()
-        return self.name
+        return self.picking_ids.filtered(
+            lambda p: p.picking_type_code == "outgoing"
+            and not p.monta_bun_import
+            and (p.monta_pushed or p.monta_webshop_order_id)
+            and _is_base_webshop_id_for_so(p.monta_webshop_order_id, self.name)
+        )
+
+    def _monta_candidate_reference(self):
+        """
+        Prefer the monta_webshop_order_id of the base delivery when set
+        (critical in staging mode where orders carry the 'Test ' prefix).
+        """
+        self.ensure_one()
+        base_pickings = self._monta_get_base_pickings()
+        active_with_wid = base_pickings.filtered(
+            lambda p: bool(p.monta_webshop_order_id) and p.state != "cancel"
+        )
+        if active_with_wid:
+            return active_with_wid[-1].monta_webshop_order_id
+        any_with_wid = base_pickings.filtered(lambda p: bool(p.monta_webshop_order_id))
+        if any_with_wid:
+            return any_with_wid[-1].monta_webshop_order_id
+        return self.monta_order_id or self.name
 
     @api.model
     def _monta_select_sale_orders_for_status_sync(self, batch_limit=200, enforce_age_limits=True, now=None):
@@ -229,7 +286,6 @@ class SaleOrder(models.Model):
             ("picking_ids.monta_webshop_order_id", "!=", False),
         ] + _build_non_terminal_and_age_domain(now, enforce_age_limits=enforce_age_limits)
 
-        # Open SOs = SOs with at least one open pushed/linked outgoing picking
         open_pick_domain = [
             ("picking_type_code", "=", "outgoing"),
             ("monta_bun_import", "=", False),
@@ -255,11 +311,6 @@ class SaleOrder(models.Model):
         return _split_open_and_other_pools(open_pool, other_pool, batch_limit)
 
     def action_monta_sync_status(self):
-        """
-        Manual sync from Sale Order form button. Never calls cr.commit().
-        Checks renewal pickings ONLY when invoked manually on a single Sale Order,
-        and only renewals not yet in ('delivered', 'returned', 'cancelled').
-        """
         _logger.info("[Monta] Manual sync for %d sales orders", len(self))
         self._monta_sync_batch(
             include_renewals=(len(self) == 1),
@@ -271,8 +322,9 @@ class SaleOrder(models.Model):
     def cron_monta_sync_status(self, batch_limit=200):
         self._monta_backfill_status_groups()
         now = fields.Datetime.now()
+        shared_resolvers = {}
 
-        # 1. Sync Sale Orders (initial/base orders only — NEVER renewal pickings here!)
+        # 1. Sync Sale Orders (base orders only — NEVER renewal pickings here)
         orders = self._monta_select_sale_orders_for_status_sync(
             batch_limit=batch_limit, enforce_age_limits=True, now=now
         )
@@ -281,6 +333,7 @@ class SaleOrder(models.Model):
             include_renewals=False,
             allow_commit=True,
             commit_every=20,
+            resolver_cache=shared_resolvers,
         )
 
         # 2. Sync Pickings (independent queue for base & renewal pickings, 120/80 split)
@@ -292,6 +345,7 @@ class SaleOrder(models.Model):
         pickings._monta_sync_batch(
             allow_commit=True,
             commit_every=20,
+            resolver_cache=shared_resolvers,
         )
 
         # 3. Pull Monta-originated shipped outbound orders (BUN & Portal)
@@ -319,8 +373,7 @@ class SaleOrder(models.Model):
     def action_monta_cleanup_old_statuses(self, batch_limit=50):
         """
         Manual one-time clean-up action (50 records per click, Monta Admins only).
-        Never starts automatically. Bypasses the 60d/180d age throttle so all
-        historical non-terminal parcels receive their final status.
+        Never starts automatically.
         """
         if not (self.env.is_superuser() or self.env.user.has_group("base.group_system")):
             raise AccessError(_("Only Monta Administrators can run the parcel status clean-up."))
@@ -328,6 +381,7 @@ class SaleOrder(models.Model):
         self._monta_backfill_status_groups()
         batch_limit = max(1, int(batch_limit or 50))
         now = fields.Datetime.now()
+        shared_resolvers = {}
 
         Picking = self.env["stock.picking"]
         pickings = Picking._monta_select_pickings_for_status_sync(
@@ -335,7 +389,11 @@ class SaleOrder(models.Model):
         )
         checked_count = len(pickings)
         if pickings:
-            pickings._monta_sync_batch(allow_commit=True, commit_every=20)
+            pickings._monta_sync_batch(
+                allow_commit=True,
+                commit_every=20,
+                resolver_cache=shared_resolvers,
+            )
 
         rem_slots = batch_limit - checked_count
         if rem_slots > 0:
@@ -348,6 +406,7 @@ class SaleOrder(models.Model):
                     include_renewals=False,
                     allow_commit=True,
                     commit_every=20,
+                    resolver_cache=shared_resolvers,
                 )
 
         remaining_pickings = Picking.sudo().search_count(
@@ -375,26 +434,29 @@ class SaleOrder(models.Model):
     def _monta_stamp_so_check_time(self, now, base_pickings=None):
         self.ensure_one()
         try:
-            self.with_context(skip_monta_write_hook=True).write({"monta_last_status_check": now})
-            if base_pickings:
-                base_pickings.write({"monta_last_status_check": now})
+            with self.env.cr.savepoint():
+                self.with_context(skip_monta_write_hook=True).write({"monta_last_status_check": now})
+                if base_pickings:
+                    base_pickings.write({"monta_last_status_check": now})
         except Exception:
             _logger.exception("[Monta] Failed to stamp monta_last_status_check on SO %s", self.name)
 
-    def _monta_sync_batch(self, include_renewals=False, allow_commit=False, commit_every=20):
+    def _monta_sync_batch(
+        self,
+        include_renewals=False,
+        allow_commit=False,
+        commit_every=20,
+        resolver_cache=None,
+    ):
         Snapshot = self.env["monta.order.status"].sudo()
         Log = self.env["monta.sale.log"].sudo()
-        resolver_by_company = {}
+        resolver_by_company = resolver_cache if resolver_cache is not None else {}
         processed = 0
+        consecutive_transient_errors = 0
 
         for so in self:
             now = fields.Datetime.now()
-            base_pickings = so.picking_ids.filtered(
-                lambda p: p.picking_type_code == "outgoing"
-                and not p.monta_bun_import
-                and (p.monta_pushed or p.monta_webshop_order_id)
-                and (p.monta_webshop_order_id == so.name or not p.monta_webshop_order_id)
-            )
+            base_pickings = so._monta_get_base_pickings()
             ref = so._monta_candidate_reference()
             if not ref:
                 _logger.warning("[Monta] %s has no reference; skipping", so.display_name)
@@ -414,13 +476,17 @@ class SaleOrder(models.Model):
                         "[Monta] Resolver init failed for company %s (%s): %s",
                         company.display_name, company.id, exc,
                     )
-                    Log.log_event(
-                        name=f"Status Sync Config Error [{so.name}]",
-                        payload={"order": so.name, "error": str(exc)},
-                        level="error",
-                        sale_order=so,
-                        category="status_sync",
-                    )
+                    try:
+                        with self.env.cr.savepoint():
+                            Log.log_event(
+                                name=f"Status Sync Config Error [{so.name}]",
+                                payload={"order": so.name, "error": str(exc)},
+                                level="error",
+                                sale_order=so,
+                                category="status_sync",
+                            )
+                    except Exception:
+                        pass
                     so._monta_stamp_so_check_time(now, base_pickings=base_pickings)
                     processed += 1
                     self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
@@ -429,54 +495,116 @@ class SaleOrder(models.Model):
             try:
                 status, meta = resolver.resolve(ref)
             except MontaResolverHttpError as http_exc:
-                # Timeout / HTTP 5xx / 429 is NOT "not found": keep old status, set check date, log error.
-                _logger.error("[Monta] %s (%s) -> API error during status check: %s", so.name, ref, http_exc)
-                Log.log_event(
-                    name=f"Status Sync API Error [{ref}]",
-                    payload={"order": so.name, "ref": ref, "status_code": http_exc.status_code, "error": str(http_exc)},
-                    level="error",
-                    sale_order=so,
-                    category="status_sync",
-                )
+                # Connection-wide errors (401, 403, 429): stop batch immediately, do NOT set check date, write ONE log.
+                if http_exc.status_code in _CONNECTION_HALT_CODES:
+                    _logger.error("[Monta] Connection-level HTTP %s on %s; halting SO status batch.", http_exc.status_code, ref)
+                    try:
+                        with self.env.cr.savepoint():
+                            Log.log_event(
+                                name=f"Monta Status Batch Halted (HTTP {http_exc.status_code})",
+                                payload={"order": so.name, "ref": ref, "status_code": http_exc.status_code, "error": str(http_exc)},
+                                level="error",
+                                category="status_sync",
+                            )
+                    except Exception:
+                        pass
+                    break
+
+                # Per-order timeout / 5xx: keep old status, set check date, log error, stop after 5 in a row.
+                consecutive_transient_errors += 1
+                _logger.error("[Monta] %s (%s) -> API error (%d/%d): %s", so.name, ref, consecutive_transient_errors, _MAX_CONSECUTIVE_TRANSIENT_ERRORS, http_exc)
+                try:
+                    with self.env.cr.savepoint():
+                        Log.log_event(
+                            name=f"Status Sync API Error [{ref}]",
+                            payload={"order": so.name, "ref": ref, "status_code": http_exc.status_code, "error": str(http_exc)},
+                            level="error",
+                            sale_order=so,
+                            category="status_sync",
+                        )
+                except Exception:
+                    pass
                 so._monta_stamp_so_check_time(now, base_pickings=base_pickings)
                 processed += 1
                 self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
+                if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    try:
+                        with self.env.cr.savepoint():
+                            Log.log_event(
+                                name=f"Monta Status Batch Stopped After {_MAX_CONSECUTIVE_TRANSIENT_ERRORS} Consecutive Errors",
+                                payload={"last_ref": ref, "error": str(http_exc)},
+                                level="error",
+                                category="status_sync",
+                            )
+                    except Exception:
+                        pass
+                    break
                 continue
             except Exception as exc:
+                consecutive_transient_errors += 1
                 _logger.exception("[Monta] %s (%s) -> resolve() failed: %s", so.name, ref, exc)
-                Log.log_event(
-                    name=f"Status Sync Exception [{ref}]",
-                    payload={"order": so.name, "ref": ref, "error": str(exc)},
-                    level="error",
-                    sale_order=so,
-                    category="status_sync",
-                )
+                try:
+                    with self.env.cr.savepoint():
+                        Log.log_event(
+                            name=f"Status Sync Exception [{ref}]",
+                            payload={"order": so.name, "ref": ref, "error": str(exc)},
+                            level="error",
+                            sale_order=so,
+                            category="status_sync",
+                        )
+                except Exception:
+                    pass
                 so._monta_stamp_so_check_time(now, base_pickings=base_pickings)
                 processed += 1
                 self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
+                if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    break
                 continue
 
+            # Reset consecutive transient counter on any valid Monta response (found or genuine 404)
+            consecutive_transient_errors = 0
             meta = meta or {}
             now = fields.Datetime.now()
 
-            # Genuine Not Found -> keep delivery open, keep old status text, stamp check time, log reason
+            # Genuine Not Found -> keep delivery open, keep old status text, log at most once per 24h
             if not status:
-                so_not_found_vals = {"monta_last_status_check": now}
+                nf_timestamps = [t for t in [so.monta_last_not_found_log_at] + [bp.monta_last_not_found_log_at for bp in base_pickings] if t]
+                last_nf_log = max(nf_timestamps) if nf_timestamps else False
+                should_log_nf = (
+                    not last_nf_log
+                    or last_nf_log <= now - timedelta(hours=24)
+                )
+                so_nf_vals = {
+                    "monta_last_status_check": now,
+                    "monta_not_found": True,
+                }
+                if should_log_nf:
+                    so_nf_vals["monta_last_not_found_log_at"] = now
                 if "monta_on_monta" in so._fields:
-                    so_not_found_vals["monta_on_monta"] = False
+                    so_nf_vals["monta_on_monta"] = False
+
                 try:
-                    so.with_context(skip_monta_write_hook=True).write(so_not_found_vals)
-                    if base_pickings:
-                        base_pickings.write({"monta_last_status_check": now})
-                    Log.log_event(
-                        name=f"Order Not Found in Monta [{ref}]",
-                        payload={"order": so.name, "ref": ref, "reason": meta.get("reason")},
-                        level="info",
-                        sale_order=so,
-                        category="status_sync",
-                    )
+                    with self.env.cr.savepoint():
+                        so.with_context(skip_monta_write_hook=True).write(so_nf_vals)
+                        if base_pickings:
+                            pick_nf_vals = {
+                                "monta_last_status_check": now,
+                                "monta_not_found": True,
+                            }
+                            if should_log_nf:
+                                pick_nf_vals["monta_last_not_found_log_at"] = now
+                            base_pickings.write(pick_nf_vals)
+                        if should_log_nf:
+                            Log.log_event(
+                                name=f"Order Not Found in Monta [{ref}]",
+                                payload={"order": so.name, "ref": ref, "reason": meta.get("reason")},
+                                level="info",
+                                sale_order=so,
+                                category="status_sync",
+                            )
                 except Exception:
-                    _logger.exception("[Monta] Failed recording not-found check date for %s", so.name)
+                    _logger.exception("[Monta] Failed recording not-found state for %s", so.name)
+                    so._monta_stamp_so_check_time(now, base_pickings=base_pickings)
 
                 _logger.warning("[Monta] %s (%s) -> not found in Monta (%s)", so.name, ref, meta.get("reason"))
                 processed += 1
@@ -500,6 +628,7 @@ class SaleOrder(models.Model):
                 "monta_track_trace": meta.get("track_trace"),
                 "monta_last_sync": now,
                 "monta_last_status_check": now,
+                "monta_not_found": False,
             }
             if "monta_order_ref" in so._fields:
                 vals_so["monta_order_ref"] = meta.get("monta_order_ref")
@@ -513,56 +642,57 @@ class SaleOrder(models.Model):
                 vals_so["monta_on_monta"] = bool(meta.get("monta_order_ref"))
 
             try:
-                so.with_context(skip_monta_write_hook=True).write(vals_so)
+                with self.env.cr.savepoint():
+                    so.with_context(skip_monta_write_hook=True).write(vals_so)
 
-                if base_pickings:
-                    vals_pick = {
-                        "monta_status": raw_status,
-                        "monta_status_group": group,
-                        "monta_status_code": meta.get("status_code"),
-                        "monta_track_trace": meta.get("track_trace"),
-                        "monta_delivery_date": meta.get("delivery_date"),
-                        "monta_last_status_check": now,
-                    }
-                    base_pickings.write(vals_pick)
+                    if base_pickings:
+                        vals_pick = {
+                            "monta_status": raw_status,
+                            "monta_status_group": group,
+                            "monta_status_code": meta.get("status_code"),
+                            "monta_track_trace": meta.get("track_trace"),
+                            "monta_delivery_date": meta.get("delivery_date"),
+                            "monta_last_status_check": now,
+                            "monta_not_found": False,
+                        }
+                        base_pickings.write(vals_pick)
 
-                    if MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt):
-                        for picking in base_pickings:
-                            if picking.state not in ("done", "cancel"):
-                                _logger.info("[Monta propagation] Closing base picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
-                                picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
+                        if MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt):
+                            for picking in base_pickings:
+                                if picking.state not in ("done", "cancel"):
+                                    _logger.info("[Monta propagation] Closing base picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
+                                    picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
+
+                    Snapshot.upsert_for_order(
+                        so,
+                        monta_order_ref=meta.get("monta_order_ref") or ref,
+                        monta_raw_status=raw_status,
+                        order_status=status,
+                        delivery_message=meta.get("delivery_message"),
+                        track_trace_url=meta.get("track_trace"),
+                        delivery_date=meta.get("delivery_date"),
+                        status_raw=meta.get("status_raw"),
+                        last_sync=now,
+                    )
             except Exception as exc:
-                _logger.exception("[Monta] SO status propagation to base pickings failed for %s: %s", so.name, exc)
+                _logger.exception("[Monta] SO status write/propagation failed for %s: %s", so.name, exc)
                 so._monta_stamp_so_check_time(now, base_pickings=base_pickings)
 
-            try:
-                Snapshot.upsert_for_order(
-                    so,
-                    monta_order_ref=meta.get("monta_order_ref") or so.name,
-                    monta_raw_status=raw_status,
-                    order_status=status,
-                    delivery_message=meta.get("delivery_message"),
-                    track_trace_url=meta.get("track_trace"),
-                    delivery_date=meta.get("delivery_date"),
-                    status_raw=meta.get("status_raw"),
-                    last_sync=now,
-                )
-            except Exception as exc:
-                _logger.exception("[Monta] Snapshot upsert failed for %s: %s", so.name, exc)
-
-            # Manual single-SO sync ONLY: check non-terminal renewals via their own independent Picking sync
-            # (Zero fallback to SO status/meta; cron never enters this branch).
+            # Manual single-SO sync ONLY: check non-terminal renewals independently
             if include_renewals:
                 renewal_pickings = so.picking_ids.filtered(
                     lambda p: p.picking_type_code == "outgoing"
                     and not p.monta_bun_import
                     and p.monta_pushed
                     and p.monta_webshop_order_id
-                    and p.monta_webshop_order_id != so.name
+                    and not p._monta_is_base_picking_of_so()
                     and (not p.monta_status_group or p.monta_status_group not in MontaStatusNormalizer.TERMINAL_GROUPS)
                 )
                 if renewal_pickings:
-                    renewal_pickings._monta_sync_batch(allow_commit=False)
+                    renewal_pickings._monta_sync_batch(
+                        allow_commit=False,
+                        resolver_cache=resolver_by_company,
+                    )
 
             processed += 1
             self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
@@ -584,6 +714,25 @@ class StockPicking(models.Model):
         copy=False,
         index=True,
     )
+    monta_not_found = fields.Boolean(
+        string="Monta Not Found",
+        default=False,
+        copy=False,
+        index=True,
+    )
+    monta_last_not_found_log_at = fields.Datetime(
+        string="Monta Last Not-Found Log At",
+        copy=False,
+    )
+
+    def _monta_is_base_picking_of_so(self):
+        self.ensure_one()
+        return bool(
+            self.sale_id
+            and self.picking_type_code == "outgoing"
+            and not self.monta_bun_import
+            and _is_base_webshop_id_for_so(self.monta_webshop_order_id, self.sale_id.name)
+        )
 
     def _monta_candidate_reference(self):
         self.ensure_one()
@@ -606,13 +755,6 @@ class StockPicking(models.Model):
 
     @api.model
     def _monta_select_pickings_for_status_sync(self, batch_limit=200, enforce_age_limits=True, now=None):
-        """
-        Select up to batch_limit outgoing Monta pickings:
-          - At most 120 of 200 slots for open pickings (state != 'done'),
-            and 80 of 200 for closed ('done') pickings awaiting final T&T status,
-            with unused slots spilling over to the other group.
-          - Within each group: never-checked first, then oldest check date.
-        """
         now = now or fields.Datetime.now()
         common_domain = self._monta_base_picking_sync_domain() + _build_non_terminal_and_age_domain(
             now, enforce_age_limits=enforce_age_limits
@@ -643,16 +785,18 @@ class StockPicking(models.Model):
     def _monta_stamp_picking_check_time(self, now):
         self.ensure_one()
         try:
-            self.write({"monta_last_status_check": now})
+            with self.env.cr.savepoint():
+                self.write({"monta_last_status_check": now})
         except Exception:
             _logger.exception("[Monta] Failed to stamp monta_last_status_check on picking %s", self.name)
 
-    def _monta_sync_batch(self, allow_commit=False, commit_every=20):
+    def _monta_sync_batch(self, allow_commit=False, commit_every=20, resolver_cache=None):
         Snapshot = self.env["monta.order.status"].sudo()
         Log = self.env["monta.sale.log"].sudo()
         SaleOrderModel = self.env["sale.order"]
-        resolver_by_company = {}
+        resolver_by_company = resolver_cache if resolver_cache is not None else {}
         processed = 0
+        consecutive_transient_errors = 0
 
         for picking in self:
             now = fields.Datetime.now()
@@ -671,14 +815,18 @@ class StockPicking(models.Model):
                     resolver_by_company[company.id] = resolver
                 except Exception as exc:
                     _logger.error("[Monta] Resolver init failed for company %s: %s", company.display_name, exc)
-                    Log.log_event(
-                        name=f"Picking Status Sync Config Error [{picking.name}]",
-                        payload={"picking": picking.name, "ref": ref, "error": str(exc)},
-                        level="error",
-                        sale_order=picking.sale_id,
-                        picking=picking,
-                        category="status_sync",
-                    )
+                    try:
+                        with self.env.cr.savepoint():
+                            Log.log_event(
+                                name=f"Picking Status Sync Config Error [{picking.name}]",
+                                payload={"picking": picking.name, "ref": ref, "error": str(exc)},
+                                level="error",
+                                sale_order=picking.sale_id,
+                                picking=picking,
+                                category="status_sync",
+                            )
+                    except Exception:
+                        pass
                     picking._monta_stamp_picking_check_time(now)
                     processed += 1
                     SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
@@ -687,54 +835,125 @@ class StockPicking(models.Model):
             try:
                 status, meta = resolver.resolve(ref)
             except MontaResolverHttpError as http_exc:
-                # Timeout / HTTP 5xx / 429 is NOT "not found": keep old status, set check date, log error.
-                _logger.error("[Monta] Picking %s (%s) -> API error during status check: %s", picking.name, ref, http_exc)
-                Log.log_event(
-                    name=f"Picking Status Sync API Error [{ref}]",
-                    payload={
-                        "picking": picking.name,
-                        "ref": ref,
-                        "status_code": http_exc.status_code,
-                        "error": str(http_exc),
-                    },
-                    level="error",
-                    sale_order=picking.sale_id,
-                    picking=picking,
-                    category="status_sync",
-                )
+                # Connection-wide errors (401, 403, 429): stop batch immediately, do NOT set check date, write ONE log.
+                if http_exc.status_code in _CONNECTION_HALT_CODES:
+                    _logger.error("[Monta] Connection-level HTTP %s on %s; halting Picking status batch.", http_exc.status_code, ref)
+                    try:
+                        with self.env.cr.savepoint():
+                            Log.log_event(
+                                name=f"Monta Picking Status Batch Halted (HTTP {http_exc.status_code})",
+                                payload={"picking": picking.name, "ref": ref, "status_code": http_exc.status_code, "error": str(http_exc)},
+                                level="error",
+                                category="status_sync",
+                            )
+                    except Exception:
+                        pass
+                    break
+
+                # Per-order timeout / 5xx: keep old status, set check date, log error, stop after 5 in a row.
+                consecutive_transient_errors += 1
+                _logger.error("[Monta] Picking %s (%s) -> API error (%d/%d): %s", picking.name, ref, consecutive_transient_errors, _MAX_CONSECUTIVE_TRANSIENT_ERRORS, http_exc)
+                try:
+                    with self.env.cr.savepoint():
+                        Log.log_event(
+                            name=f"Picking Status Sync API Error [{ref}]",
+                            payload={
+                                "picking": picking.name,
+                                "ref": ref,
+                                "status_code": http_exc.status_code,
+                                "error": str(http_exc),
+                            },
+                            level="error",
+                            sale_order=picking.sale_id,
+                            picking=picking,
+                            category="status_sync",
+                        )
+                except Exception:
+                    pass
                 picking._monta_stamp_picking_check_time(now)
                 processed += 1
                 SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
+                if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    try:
+                        with self.env.cr.savepoint():
+                            Log.log_event(
+                                name=f"Monta Picking Status Batch Stopped After {_MAX_CONSECUTIVE_TRANSIENT_ERRORS} Consecutive Errors",
+                                payload={"last_ref": ref, "error": str(http_exc)},
+                                level="error",
+                                category="status_sync",
+                            )
+                    except Exception:
+                        pass
+                    break
                 continue
             except Exception as exc:
+                consecutive_transient_errors += 1
                 _logger.exception("[Monta] Picking %s (%s) -> resolve() failed: %s", picking.name, ref, exc)
-                Log.log_event(
-                    name=f"Picking Status Sync Exception [{ref}]",
-                    payload={"picking": picking.name, "ref": ref, "error": str(exc)},
-                    level="error",
-                    sale_order=picking.sale_id,
-                    picking=picking,
-                    category="status_sync",
-                )
+                try:
+                    with self.env.cr.savepoint():
+                        Log.log_event(
+                            name=f"Picking Status Sync Exception [{ref}]",
+                            payload={"picking": picking.name, "ref": ref, "error": str(exc)},
+                            level="error",
+                            sale_order=picking.sale_id,
+                            picking=picking,
+                            category="status_sync",
+                        )
+                except Exception:
+                    pass
                 picking._monta_stamp_picking_check_time(now)
                 processed += 1
                 SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
+                if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    break
                 continue
 
+            consecutive_transient_errors = 0
             meta = meta or {}
             now = fields.Datetime.now()
 
-            # Genuine Not Found -> keep delivery open, keep old status text, stamp check time, log reason
+            # Genuine Not Found -> keep delivery open, keep old status text, log at most once per 24h
             if not status:
-                picking._monta_stamp_picking_check_time(now)
-                Log.log_event(
-                    name=f"Picking Order Not Found in Monta [{ref}]",
-                    payload={"picking": picking.name, "ref": ref, "reason": meta.get("reason")},
-                    level="info",
-                    sale_order=picking.sale_id,
-                    picking=picking,
-                    category="status_sync",
+                is_base_of_so = picking._monta_is_base_picking_of_so()
+                nf_timestamps = [picking.monta_last_not_found_log_at]
+                if is_base_of_so and picking.sale_id.monta_last_not_found_log_at:
+                    nf_timestamps.append(picking.sale_id.monta_last_not_found_log_at)
+                nf_timestamps = [t for t in nf_timestamps if t]
+                last_nf_log = max(nf_timestamps) if nf_timestamps else False
+                should_log_nf = (
+                    not last_nf_log
+                    or last_nf_log <= now - timedelta(hours=24)
                 )
+                nf_vals = {
+                    "monta_last_status_check": now,
+                    "monta_not_found": True,
+                }
+                if should_log_nf:
+                    nf_vals["monta_last_not_found_log_at"] = now
+                try:
+                    with self.env.cr.savepoint():
+                        picking.write(nf_vals)
+                        if is_base_of_so:
+                            so_nf_vals = {
+                                "monta_last_status_check": now,
+                                "monta_not_found": True,
+                            }
+                            if should_log_nf:
+                                so_nf_vals["monta_last_not_found_log_at"] = now
+                            picking.sale_id.with_context(skip_monta_write_hook=True).write(so_nf_vals)
+                        if should_log_nf:
+                            Log.log_event(
+                                name=f"Picking Order Not Found in Monta [{ref}]",
+                                payload={"picking": picking.name, "ref": ref, "reason": meta.get("reason")},
+                                level="info",
+                                sale_order=picking.sale_id,
+                                picking=picking,
+                                category="status_sync",
+                            )
+                except Exception:
+                    _logger.exception("[Monta] Failed recording not-found state on picking %s", picking.name)
+                    picking._monta_stamp_picking_check_time(now)
+
                 _logger.warning("[Monta] Picking %s (%s) -> not found in Monta (%s)", picking.name, ref, meta.get("reason"))
                 processed += 1
                 SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
@@ -756,56 +975,50 @@ class StockPicking(models.Model):
                 "monta_track_trace": meta.get("track_trace"),
                 "monta_delivery_date": meta.get("delivery_date"),
                 "monta_last_status_check": now,
+                "monta_not_found": False,
             }
             try:
-                picking.write(vals)
+                with self.env.cr.savepoint():
+                    picking.write(vals)
 
-                # Mirror ONLY to parent SO if this is the BASE delivery (never for renewals!)
-                is_base_picking = (
-                    picking.sale_id
-                    and "-pick" not in (picking.monta_webshop_order_id or "").lower()
-                    and (picking.monta_webshop_order_id == picking.sale_id.name or not picking.monta_webshop_order_id)
-                )
-                if picking.sale_id and is_base_picking:
-                    vals_so = {
-                        "monta_status": raw_status,
-                        "monta_status_group": group,
-                        "monta_status_code": meta.get("status_code"),
-                        "monta_track_trace": meta.get("track_trace"),
-                        "monta_last_sync": now,
-                        "monta_last_status_check": now,
-                    }
-                    if "monta_delivery_date" in picking.sale_id._fields:
-                        vals_so["monta_delivery_date"] = meta.get("delivery_date")
-                    if "monta_delivery_message" in picking.sale_id._fields:
-                        vals_so["monta_delivery_message"] = meta.get("delivery_message")
-                    picking.sale_id.with_context(skip_monta_write_hook=True).write(vals_so)
+                    # Mirror ONLY to parent SO if this is the BASE delivery (supports 'Test ' staging prefix; never renewals)
+                    if picking._monta_is_base_picking_of_so():
+                        vals_so = {
+                            "monta_status": raw_status,
+                            "monta_status_group": group,
+                            "monta_status_code": meta.get("status_code"),
+                            "monta_track_trace": meta.get("track_trace"),
+                            "monta_last_sync": now,
+                            "monta_last_status_check": now,
+                            "monta_not_found": False,
+                        }
+                        if "monta_delivery_date" in picking.sale_id._fields:
+                            vals_so["monta_delivery_date"] = meta.get("delivery_date")
+                        if "monta_delivery_message" in picking.sale_id._fields:
+                            vals_so["monta_delivery_message"] = meta.get("delivery_message")
+                        picking.sale_id.with_context(skip_monta_write_hook=True).write(vals_so)
 
-                # Close delivery when shipped_dt is set OR group is in warehouse-left groups
-                if MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt) and picking.state not in ("done", "cancel"):
-                    _logger.info("[Monta] Closing picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
-                    picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
+                    if MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt) and picking.state not in ("done", "cancel"):
+                        _logger.info("[Monta] Closing picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
+                        picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
+
+                    if picking.sale_id:
+                        Snapshot.upsert_for_renewal(
+                            picking.sale_id,
+                            picking,
+                            ref,
+                            monta_order_ref=meta.get("monta_order_ref") or ref,
+                            monta_raw_status=raw_status,
+                            status=status,
+                            delivery_message=meta.get("delivery_message"),
+                            track_trace=meta.get("track_trace"),
+                            delivery_date=meta.get("delivery_date"),
+                            status_raw=meta.get("status_raw"),
+                            last_sync=now,
+                        )
             except Exception as exc:
                 _logger.exception("[Monta] Picking %s (%s) -> write/validate failed: %s", picking.name, ref, exc)
                 picking._monta_stamp_picking_check_time(now)
-
-            try:
-                if picking.sale_id:
-                    Snapshot.upsert_for_renewal(
-                        picking.sale_id,
-                        picking,
-                        ref,
-                        monta_order_ref=meta.get("monta_order_ref") or ref,
-                        monta_raw_status=raw_status,
-                        status=status,
-                        delivery_message=meta.get("delivery_message"),
-                        track_trace=meta.get("track_trace"),
-                        delivery_date=meta.get("delivery_date"),
-                        status_raw=meta.get("status_raw"),
-                        last_sync=now,
-                    )
-            except Exception as exc:
-                _logger.exception("[Monta] Snapshot upsert failed for picking %s: %s", picking.name, exc)
 
             processed += 1
             SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)

@@ -79,6 +79,10 @@ class MontaStatusNormalizer:
         "returned to sender",
         "return to sender",
     )
+    _UNKNOWN_DELIVERY_30D_PATTERNS = (
+        "aflever status onbekend",
+        "30 dagen geleden verzonden",
+    )
     _PICKUP_READY_PATTERNS = (
         "afgeleverd (ligt klaar)",
         "ligt klaar",
@@ -87,6 +91,18 @@ class MontaStatusNormalizer:
     _ANNOUNCED_PATTERNS = (
         "voorgemeld",
         "nog niet in distributie",
+    )
+    _NOT_SHIPPED_OR_COMPLETED_PATTERNS = (
+        "not yet shipped",
+        "ready to be shipped",
+        "to be shipped",
+        "not shipped",
+        "unshipped",
+        "nog niet verzonden",
+        "niet verzonden",
+        "order not completed",
+        "not completed",
+        "not complete",
     )
     _NOT_DELIVERED_PATTERNS = (
         "kon niet worden afgeleverd",
@@ -110,8 +126,6 @@ class MontaStatusNormalizer:
         "onderweg naar servicepunt",
         "onderweg",
         "en route",
-        "aflever status onbekend",
-        "30 dagen geleden verzonden",
         "in transit",
         "shipped",
         "despatched",
@@ -170,10 +184,14 @@ class MontaStatusNormalizer:
 
         if any(p in low for p in cls._RETURNED_PATTERNS):
             return "returned"
+        if any(p in low for p in cls._UNKNOWN_DELIVERY_30D_PATTERNS):
+            return "in_transit"
         if any(p in low for p in cls._PICKUP_READY_PATTERNS):
             return "pickup_ready"
         if any(p in low for p in cls._ANNOUNCED_PATTERNS):
             return "announced"
+        if any(p in low for p in cls._NOT_SHIPPED_OR_COMPLETED_PATTERNS):
+            return "processing"
         if any(p in low for p in cls._NOT_DELIVERED_PATTERNS):
             # Carrier tried or could not deliver yet — left warehouse, never 'delivered'
             return "in_transit"

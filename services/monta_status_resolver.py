@@ -61,6 +61,7 @@ class MontaStatusResolver:
         self.s.headers.update(
             {"Accept": "application/json", "Cache-Control": "no-cache", "Pragma": "no-cache"}
         )
+        self._disabled_endpoints = set()
 
     # -------------------------
     # Small helpers
@@ -364,51 +365,69 @@ class MontaStatusResolver:
         valid_refs = [v for v in refs.values() if v]
 
         # ---------------------------
-        # Shipments (first priority)
+        # Shipments (first priority; disable for rest of run if all lookups return 404)
         # ---------------------------
         ship_status = ship_tt = ship_date = ship_msg = None
         ship_raw_status = None
         ship_src = None
 
-        for p, lbl in self._iter_lookup_params(refs, "shipments"):
-            scS, ships = self._get("shipments", p)
-            for sh in self._as_list(ships):
-                if isinstance(sh, dict) and any(self._pick(sh, f) for f in self._MATCH_FIELDS):
-                    if not any(self._score(vr, sh)[0] == 100 for vr in valid_refs):
-                        continue
-                # Capture the raw status description exactly as Monta returns it
-                raw_desc = self._pick(sh, "DeliveryStatusDescription", "ShipmentStatus", "Status", "CurrentStatus")
-                st = (
-                    raw_desc
-                    or ("Shipped" if (isinstance(sh, dict) and (sh.get("IsShipped") or sh.get("ShippedDate"))) else None)
-                    or str((sh or {}).get("ShipmentStatus") or "")
-                )
-                if st:
-                    ship_status = st
-                    ship_raw_status = raw_desc or st
-                    ship_tt = ship_tt or self._pick(sh, "TrackAndTraceLink", "TrackAndTraceUrl", "TrackAndTrace", "TrackingUrl")
-                    ship_date = ship_date or self._pick(sh, "DeliveryDate", "ShippedDate", "EstimatedDeliveryTo", "LatestDeliveryDate")
-                    ship_msg = ship_msg or self._pick(sh, "BlockedMessage", "DeliveryMessage", "Message", "Reason")
-                    ship_src = lbl
+        if "shipments" not in self._disabled_endpoints:
+            ship_attempts = 0
+            ship_404s = 0
+            for p, lbl in self._iter_lookup_params(refs, "shipments"):
+                scS, ships = self._get("shipments", p)
+                ship_attempts += 1
+                if scS == 404:
+                    ship_404s += 1
+                    continue
+                for sh in self._as_list(ships):
+                    if isinstance(sh, dict) and any(self._pick(sh, f) for f in self._MATCH_FIELDS):
+                        if not any(self._score(vr, sh)[0] == 100 for vr in valid_refs):
+                            continue
+                    # Capture the raw status description exactly as Monta returns it
+                    raw_desc = self._pick(sh, "DeliveryStatusDescription", "ShipmentStatus", "Status", "CurrentStatus")
+                    st = (
+                        raw_desc
+                        or ("Shipped" if (isinstance(sh, dict) and (sh.get("IsShipped") or sh.get("ShippedDate"))) else None)
+                        or str((sh or {}).get("ShipmentStatus") or "")
+                    )
+                    if st:
+                        ship_status = st
+                        ship_raw_status = raw_desc or st
+                        ship_tt = ship_tt or self._pick(sh, "TrackAndTraceLink", "TrackAndTraceUrl", "TrackAndTrace", "TrackingUrl")
+                        ship_date = ship_date or self._pick(sh, "DeliveryDate", "ShippedDate", "EstimatedDeliveryTo", "LatestDeliveryDate")
+                        ship_msg = ship_msg or self._pick(sh, "BlockedMessage", "DeliveryMessage", "Message", "Reason")
+                        ship_src = lbl
+                        break
+                if ship_status:
                     break
-            if ship_status:
-                break
+            if ship_attempts > 0 and ship_404s == ship_attempts:
+                self._disabled_endpoints.add("shipments")
 
         # ---------------------------
-        # Order events (second priority)
+        # Order events (second priority; disable for rest of run if all lookups return 404)
         # ---------------------------
         event_status = event_msg = event_tt = event_date = None
         event_raw_status = None
         event_src = None
 
-        if not ship_status:
+        if not ship_status and "orderevents" not in self._disabled_endpoints:
+            ev_attempts = 0
+            ev_404s = 0
             for p, lbl in self._iter_lookup_params(refs, "orderevents"):
                 scE, ev = self._get("orderevents", p)
+                ev_attempts += 1
+                if scE == 404:
+                    ev_404s += 1
+                    continue
                 lst = self._as_list(ev)
                 if not lst:
                     continue
 
                 e = lst[0]
+                if isinstance(e, dict) and any(self._pick(e, f) for f in self._MATCH_FIELDS):
+                    if not any(self._score(vr, e)[0] == 100 for vr in valid_refs):
+                        continue
                 # Capture the raw status description exactly as Monta returns it
                 raw_desc = self._pick(e, "DeliveryStatusDescription", "Status", "CurrentStatus", "ActionCode")
                 event_status = (
@@ -424,6 +443,8 @@ class MontaStatusResolver:
 
                 if event_status:
                     break
+            if ev_attempts > 0 and ev_404s == ev_attempts:
+                self._disabled_endpoints.add("orderevents")
 
         # ---------------------------
         # Header status (fallback + override)
