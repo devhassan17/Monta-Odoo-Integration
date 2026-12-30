@@ -9,6 +9,14 @@ import requests
 _logger = logging.getLogger(__name__)
 
 
+class MontaResolverHttpError(Exception):
+    """Raised when Monta returns HTTP 429 / 5xx / auth error or times out (not 'not found')."""
+
+    def __init__(self, message, status_code=0):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class MontaStatusResolver:
     """
     Freshest wins (shipments → orderevents → orders), but:
@@ -25,6 +33,7 @@ class MontaStatusResolver:
         "InternalWebshopOrderId",
         "EorderGUID",
         "EorderGuid",
+        "MontaEorderGuid",
     )
 
     def __init__(self, env, company=None):
@@ -60,7 +69,21 @@ class MontaStatusResolver:
         params = dict(params or {})
         params["_ts"] = int(time.time())
         url = urljoin(self.base, (path or "").lstrip("/"))
-        r = self.s.get(url, params=params, timeout=self.timeout)
+        try:
+            r = self.s.get(url, params=params, timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise MontaResolverHttpError(
+                f"Network/timeout error on GET {path}: {exc}",
+                status_code=0,
+            ) from exc
+
+        if r.status_code == 429 or r.status_code >= 500 or r.status_code in (401, 403):
+            body_preview = (r.text or "")[:300]
+            raise MontaResolverHttpError(
+                f"Monta HTTP {r.status_code} on GET {path}: {body_preview}",
+                status_code=r.status_code,
+            )
+
         try:
             data = r.json()
         except Exception:
@@ -95,53 +118,61 @@ class MontaStatusResolver:
                 return v
         return None
 
+    @staticmethod
+    def _truthy_flag(val):
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes")
+        return False
+
+    @classmethod
+    def _extract_order_shipped_dt(cls, o):
+        """
+        Return ONLY the order's own Shipped / ShippedDate timestamp string.
+        Never use PlannedShipmentDate, DeliveryDate, or estimated dates.
+        """
+        if not isinstance(o, dict):
+            return None
+        for key in ("Shipped", "ShippedDate", "shippedDate"):
+            val = o.get(key)
+            if isinstance(val, str) and val.strip() and val.strip().lower() not in ("false", "none", "null"):
+                return val.strip()
+        return None
+
     # -------------------------
     # Matching / search helpers
     # -------------------------
     def _score(self, target, rec):
+        """Exact case-insensitive match only. 'C123' must never match 'C123-PICK9'."""
         t = self._lower(target)
         if not t or not isinstance(rec, dict):
             return (0, "")
 
-        best = (0, "")
         for f in self._MATCH_FIELDS:
             val = self._pick(rec, f)
             s = self._lower(val)
             if not s:
                 continue
-
             if s == t:
-                sc = 100
-            elif self.allow_loose and s.startswith(t):
-                sc = 85
-            elif self.allow_loose and t in s:
-                sc = 70
-            else:
-                sc = 0
+                return (100, val or "")
 
-            if sc > best[0]:
-                best = (sc, val or "")
-                if sc >= 100:
-                    break
-
-        return best
+        return (0, "")
 
     def _pick_best(self, target, payload):
         lst = self._as_list(payload)
         if not lst:
             return None
 
-        threshold = 100 if not self.allow_loose else 60
-        best_sc, best_rec = 0, None
-
         for rec in lst:
-            sc, _ = self._score(target, rec)
-            if sc > best_sc:
-                best_sc, best_rec = sc, rec
-                if sc >= 100:
-                    break
+            candidate = rec.get("Order") if (isinstance(rec, dict) and isinstance(rec.get("Order"), dict)) else rec
+            sc, _ = self._score(target, candidate)
+            if sc == 100:
+                return candidate
 
-        return best_rec if best_sc >= threshold else None
+        return None
 
     def _iter_lookup_params(self, refs: dict, endpoint_kind: str):
         """
@@ -181,25 +212,25 @@ class MontaStatusResolver:
                 yield p, lbl
 
     # -------------------------
-    # Header status logic (unchanged)
+    # Header status logic
     # -------------------------
     @staticmethod
     def _status_from_flags(o):
         if not isinstance(o, dict):
             return None
 
-        is_blocked = MontaStatusResolver._pick(o, "IsBlocked", "isBlocked", "blocked")
-        if is_blocked:
+        if MontaStatusResolver._is_blocked_header(o):
             msg = MontaStatusResolver._pick(o, "BlockedMessage", "blockedMessage", "message")
             return "Blocked" + (f" — {msg}" if msg else "")
 
-        is_backorder = MontaStatusResolver._pick(o, "IsBackorder", "IsBackOrder", "isBackorder", "isBackOrder", "backorder")
-        if is_backorder or str(MontaStatusResolver._pick(o, "Backorder") or "").lower() in ("1", "true", "yes"):
+        if MontaStatusResolver._is_backorder_header(o):
             return "Backorder"
 
-        is_shipped = MontaStatusResolver._pick(o, "IsShipped", "isShipped", "shipped")
-        shipped_date = MontaStatusResolver._pick(o, "ShippedDate", "shippedDate", "shipped_date")
-        if is_shipped or shipped_date:
+        shipped_date = MontaStatusResolver._extract_order_shipped_dt(o)
+        is_shipped = MontaStatusResolver._truthy_flag(
+            MontaStatusResolver._pick(o, "IsShipped", "isShipped")
+        ) or bool(shipped_date)
+        if is_shipped:
             st = "Shipped"
             tt_code = MontaStatusResolver._pick(o, "TrackAndTraceCode", "trackAndTraceCode", "track_and_trace_code", "TrackAndTraceLink", "trackAndTraceLink")
             if tt_code:
@@ -210,7 +241,9 @@ class MontaStatusResolver:
 
         if MontaStatusResolver._pick(o, "Picked", "picked"):
             return "Picked"
-        if MontaStatusResolver._pick(o, "IsPicking", "isPicking", "picking"):
+        if MontaStatusResolver._truthy_flag(
+            MontaStatusResolver._pick(o, "Picking", "IsPicking", "isPicking", "picking")
+        ):
             return "Picking in progress"
         ready = MontaStatusResolver._pick(o, "ReadyToPick", "readyToPick", "ready_to_pick")
         if ready and ready != "NotReady":
@@ -237,25 +270,22 @@ class MontaStatusResolver:
     def _is_blocked_header(o):
         if not isinstance(o, dict):
             return False
-        if MontaStatusResolver._pick(o, "IsBlocked", "isBlocked", "blocked"):
-            return True
-
-        blocked_msg = MontaStatusResolver._lower(MontaStatusResolver._pick(o, "BlockedMessage", "blockedMessage", "message") or "")
-        if "blocked" in blocked_msg:
-            return True
+        for k in ("Blocked", "IsBlocked", "isBlocked", "blocked"):
+            if k in o and MontaStatusResolver._truthy_flag(o.get(k)):
+                return True
 
         status_text = MontaStatusResolver._lower(
             MontaStatusResolver._pick(o, "DeliveryStatusDescription", "deliveryStatusDescription", "Status", "status", "CurrentStatus", "currentStatus") or ""
         )
-        return "blocked" in status_text
+        return ("blocked" in status_text) or ("geblokkeerd" in status_text)
 
     @staticmethod
     def _is_backorder_header(o):
         if not isinstance(o, dict):
             return False
-        is_backorder = MontaStatusResolver._pick(o, "IsBackorder", "IsBackOrder", "isBackorder", "isBackOrder", "backorder")
-        if is_backorder or str(MontaStatusResolver._pick(o, "Backorder") or "").lower() in ("1", "true", "yes"):
-            return True
+        for k in ("Backorder", "IsBackorder", "IsBackOrder", "isBackorder", "isBackOrder", "backorder"):
+            if k in o and MontaStatusResolver._truthy_flag(o.get(k)):
+                return True
 
         status_text = MontaStatusResolver._lower(
             MontaStatusResolver._pick(o, "DeliveryStatusDescription", "deliveryStatusDescription", "Status", "status", "CurrentStatus", "currentStatus") or ""
@@ -263,14 +293,21 @@ class MontaStatusResolver:
         return ("backorder" in status_text) or ("back order" in status_text)
 
     # -------------------------
-    # Find order (unchanged behavior)
+    # Find order (exact match only, unwraps OrderDto)
     # -------------------------
     def _find_order(self, order_ref, tried):
         tried.append({"direct": f"order/{order_ref}"})
         scd, direct = self._get(f"order/{order_ref}")
         if 200 <= scd < 300 and isinstance(direct, dict) and direct:
-            items = self._as_list(direct)
-            return items[0] if items and isinstance(items[0], dict) else direct
+            if isinstance(direct.get("Order"), dict):
+                cand = direct["Order"]
+            else:
+                items = self._as_list(direct)
+                cand = items[0] if items and isinstance(items[0], dict) else direct
+            if isinstance(cand, dict) and cand:
+                has_any_ref = any(self._pick(cand, f) for f in self._MATCH_FIELDS)
+                if not has_any_ref or self._score(order_ref, cand)[0] == 100:
+                    return cand
 
         params_list = [
             {"orderNumber": order_ref},
@@ -299,21 +336,21 @@ class MontaStatusResolver:
         tried = []
         cand = self._find_order(order_ref, tried)
         if not cand:
-            # Fallback: strip renewal suffix like -PICK19378 and try the base order ID
-            import re
-            base_ref = re.sub(r'-PICK\d+$', '', order_ref, flags=re.IGNORECASE)
-            if base_ref and base_ref != order_ref:
-                _logger.info("[Monta] %s not found directly, retrying with base ref %s", order_ref, base_ref)
-                cand = self._find_order(base_ref, tried)
-        if not cand:
-            return None, {"reason": "Order not found or not matching searched reference", "tried": tried}
+            # Never strip -PICK or fall back to another order. Not found = not found.
+            return None, {
+                "not_found": True,
+                "reason": "Order not found or not matching searched reference",
+                "tried": tried,
+            }
 
         # fetch full order by Id if available
         cand_id = self._pick(cand, "Id", "id")
         if isinstance(cand, dict) and cand_id:
             scid, full = self._get(f"order/{cand_id}")
             if 200 <= scid < 300 and isinstance(full, dict) and full:
-                cand = full
+                unwrapped = full.get("Order") if isinstance(full.get("Order"), dict) else full
+                if isinstance(unwrapped, dict) and unwrapped:
+                    cand = unwrapped
 
         refs = {
             "orderId": self._pick(cand, "Id", "id", "orderId"),
@@ -323,6 +360,8 @@ class MontaStatusResolver:
             "orderGuid": self._pick(cand, "EorderGUID", "EorderGuid", "eorderGuid", "orderGuid"),
             "webshopOrderId": self._pick(cand, "WebshopOrderId", "webshopOrderId", "InternalWebshopOrderId", "internalWebshopOrderId"),
         }
+
+        valid_refs = [v for v in refs.values() if v]
 
         # ---------------------------
         # Shipments (first priority)
@@ -334,6 +373,9 @@ class MontaStatusResolver:
         for p, lbl in self._iter_lookup_params(refs, "shipments"):
             scS, ships = self._get("shipments", p)
             for sh in self._as_list(ships):
+                if isinstance(sh, dict) and any(self._pick(sh, f) for f in self._MATCH_FIELDS):
+                    if not any(self._score(vr, sh)[0] == 100 for vr in valid_refs):
+                        continue
                 # Capture the raw status description exactly as Monta returns it
                 raw_desc = self._pick(sh, "DeliveryStatusDescription", "ShipmentStatus", "Status", "CurrentStatus")
                 st = (
@@ -406,8 +448,14 @@ class MontaStatusResolver:
         dd = ship_date or event_date or header_date
         dm = ship_msg or event_msg or header_msg
 
-        # Raw status = the exact status text from Monta's API (no enrichment)
-        raw_status = ship_raw_status or event_raw_status or header_raw_status or status_txt
+        # Raw status = the exact status text from Monta's API (never BlockedMessage)
+        clean_flag_status = (
+            "Blocked" if self._is_blocked_header(cand)
+            else ("Backorder" if self._is_backorder_header(cand)
+                  else ("Shipped" if self._extract_order_shipped_dt(cand) else header_txt))
+        )
+        raw_status = ship_raw_status or event_raw_status or header_raw_status or clean_flag_status or "Received / Pending workflow"
+        order_shipped_dt = self._extract_order_shipped_dt(cand)
 
         header_blocked = self._is_blocked_header(cand)
         header_backord = self._is_backorder_header(cand)
@@ -439,6 +487,9 @@ class MontaStatusResolver:
             "delivery_message": dm,
             "monta_order_ref": stable_ref,
             "monta_raw_status": raw_status,
+            "header_blocked": bool(header_blocked),
+            "header_backorder": bool(header_backord),
+            "shipped_dt": order_shipped_dt,
             "status_raw": json.dumps(
                 {
                     "order": cand,
@@ -447,6 +498,7 @@ class MontaStatusResolver:
                     "event_status": event_status,
                     "header_blocked": header_blocked,
                     "header_backorder": header_backord,
+                    "shipped_dt": order_shipped_dt,
                     "final_status": status_txt,
                     "raw_status": raw_status,
                 },

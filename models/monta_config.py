@@ -497,3 +497,8 @@ class MontaConfig(models.Model):
         """Manual trigger button in Monta Configuration to run report-only stock drift check."""
         self.ensure_one()
         return self.env["monta.stock.diff"].action_run_check_from_ui()
+
+    def action_cleanup_old_parcel_statuses(self):
+        """Manual trigger button (Monta Admins only) to clean up 50 non-terminal parcel statuses per click."""
+        self.ensure_one()
+        return self.env["sale.order"].action_monta_cleanup_old_statuses(batch_limit=50)

@@ -1,3 +1,12 @@
 # -*- coding: utf-8 -*-
-from . import test_bun_and_stock_drift
+try:
+    import odoo as _odoo  # noqa: F401
+    _HAS_REAL_ODOO = hasattr(_odoo, "release")
+except ImportError:
+    _HAS_REAL_ODOO = False
+
+if _HAS_REAL_ODOO:
+    from . import test_bun_and_stock_drift
+from . import test_step1_parcel_status
+
 
