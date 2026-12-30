@@ -2,6 +2,7 @@
 import json
 import logging
 import time
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin
 
 import requests
@@ -25,6 +26,11 @@ class MontaStatusResolver:
     """
 
     _LIST_KEYS = ("Items", "items", "Data", "data", "results", "Results", "value")
+    # Pacing: at most 5 requests per second
+    _MIN_REQUEST_INTERVAL = 0.2
+    # HTTP 429 handling in the cron: wait Retry-After (default 30s, max 60s) and retry once
+    _RETRY_AFTER_DEFAULT = 30
+    _RETRY_AFTER_MAX = 60
     _MATCH_FIELDS = (
         "OrderNumber",
         "Reference",
@@ -62,21 +68,73 @@ class MontaStatusResolver:
             {"Accept": "application/json", "Cache-Control": "no-cache", "Pragma": "no-cache"}
         )
         self._disabled_endpoints = set()
+        self._last_request_at = None
+        # Only the cron sets this to True; forms and the clean-up button stop at once on 429.
+        self.wait_on_rate_limit = False
 
     # -------------------------
     # Small helpers
     # -------------------------
-    def _get(self, path, params=None):
-        params = dict(params or {})
-        params["_ts"] = int(time.time())
-        url = urljoin(self.base, (path or "").lstrip("/"))
+    def _sleep(self, seconds):
+        """The only place that waits. Tests mock this method."""
+        if seconds and seconds > 0:
+            time.sleep(seconds)
+
+    def _pace(self):
+        """Keep at most 5 requests per second."""
+        now = time.monotonic()
+        if self._last_request_at is not None:
+            wait = self._MIN_REQUEST_INTERVAL - (now - self._last_request_at)
+            if wait > 0:
+                self._sleep(wait)
+                now = time.monotonic()
+        self._last_request_at = now
+
+    @classmethod
+    def _retry_after_seconds(cls, response):
+        """Retry-After in seconds: 30 when missing or unreadable, never more than 60."""
+        raw = None
         try:
-            r = self.s.get(url, params=params, timeout=self.timeout)
+            raw = (response.headers or {}).get("Retry-After")
+        except Exception:
+            raw = None
+        seconds = None
+        if isinstance(raw, (str, bytes, int, float)) and not isinstance(raw, bool):
+            txt = raw.decode() if isinstance(raw, bytes) else str(raw)
+            txt = txt.strip()
+            try:
+                seconds = float(txt)
+            except ValueError:
+                try:
+                    when = parsedate_to_datetime(txt)
+                    seconds = when.timestamp() - time.time()
+                except Exception:
+                    seconds = None
+        if seconds is None:
+            seconds = cls._RETRY_AFTER_DEFAULT
+        return max(0.0, min(float(cls._RETRY_AFTER_MAX), float(seconds)))
+
+    def _send_get(self, url, path, params):
+        self._pace()
+        try:
+            return self.s.get(url, params=params, timeout=self.timeout)
         except requests.RequestException as exc:
             raise MontaResolverHttpError(
                 f"Network/timeout error on GET {path}: {exc}",
                 status_code=0,
             ) from exc
+
+    def _get(self, path, params=None):
+        params = dict(params or {})
+        params["_ts"] = int(time.time())
+        url = urljoin(self.base, (path or "").lstrip("/"))
+        r = self._send_get(url, path, params)
+
+        if r.status_code == 429 and self.wait_on_rate_limit:
+            wait_s = self._retry_after_seconds(r)
+            _logger.warning("[Monta] HTTP 429 on GET %s; waiting %.0fs and retrying once.", path, wait_s)
+            self._sleep(wait_s)
+            r = self._send_get(url, path, params)
 
         if r.status_code == 429 or r.status_code >= 500 or r.status_code in (401, 403):
             body_preview = (r.text or "")[:300]
@@ -297,6 +355,10 @@ class MontaStatusResolver:
     # Find order (exact match only, unwraps OrderDto)
     # -------------------------
     def _find_order(self, order_ref, tried):
+        """
+        Our order number is always the Monta WebshopOrderId, so ONE request to
+        GET order/{ref} decides: a 404 there IS 'not found'. No /orders searches.
+        """
         tried.append({"direct": f"order/{order_ref}"})
         scd, direct = self._get(f"order/{order_ref}")
         if 200 <= scd < 300 and isinstance(direct, dict) and direct:
@@ -309,24 +371,6 @@ class MontaStatusResolver:
                 has_any_ref = any(self._pick(cand, f) for f in self._MATCH_FIELDS)
                 if not has_any_ref or self._score(order_ref, cand)[0] == 100:
                     return cand
-
-        params_list = [
-            {"orderNumber": order_ref},
-            {"reference": order_ref},
-            {"clientReference": order_ref},
-            {"webshopOrderId": order_ref},
-            {"internalWebshopOrderId": order_ref},
-            {"eorderGuid": order_ref},
-            {"search": order_ref},
-        ]
-        for p in params_list:
-            tried.append(p.copy())
-            sc, payload = self._get("orders", p)
-            if not (200 <= sc < 300):
-                continue
-            cand = self._pick_best(order_ref, payload)
-            if cand:
-                return cand
 
         return None
 
@@ -344,15 +388,7 @@ class MontaStatusResolver:
                 "tried": tried,
             }
 
-        # fetch full order by Id if available
-        cand_id = self._pick(cand, "Id", "id")
-        if isinstance(cand, dict) and cand_id:
-            scid, full = self._get(f"order/{cand_id}")
-            if 200 <= scid < 300 and isinstance(full, dict) and full:
-                unwrapped = full.get("Order") if isinstance(full.get("Order"), dict) else full
-                if isinstance(unwrapped, dict) and unwrapped:
-                    cand = unwrapped
-
+        # GET order/{ref} already returns the full OrderDto: no second fetch by Id.
         refs = {
             "orderId": self._pick(cand, "Id", "id", "orderId"),
             "orderNumber": self._pick(cand, "OrderNumber", "orderNumber") or order_ref,

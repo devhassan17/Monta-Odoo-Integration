@@ -18,6 +18,7 @@ import copy
 import importlib
 import json
 import sys
+import time
 import types
 import unittest
 from datetime import datetime, timedelta
@@ -734,8 +735,12 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
         sync_mod.fields.Datetime._now_override = datetime(2026, 12, 30, 12, 0, 0)
         if not HAS_ODOO:
             sys.modules["odoo.tools"].config["test_enable"] = True
+        # Never really wait in tests (pacing and Retry-After use MontaStatusResolver._sleep)
+        self._sleep_patcher = patch.object(MontaStatusResolver, "_sleep", lambda self_res, seconds: None)
+        self._sleep_patcher.start()
 
     def tearDown(self):
+        self._sleep_patcher.stop()
         sync_mod.fields.Datetime._now_override = None
 
     # ------------------------------------------------------------------
@@ -1825,6 +1830,259 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
 
         self.assertEqual(so.monta_status_group, "delivered", "Staging base picking must mirror to SO, renewal must not overwrite it")
         self.assertEqual(p_ren.monta_status_group, "backorder")
+
+    # ------------------------------------------------------------------
+    # 19. Fix 1: ONE request per order. 404 on order/{ref} IS 'not found'
+    #     (no /orders searches) and no second fetch by Id.
+    # ------------------------------------------------------------------
+    def test_19_fix1_one_request_per_order_no_orders_searches(self):
+        env = _SimEnv()
+        pickings = [
+            env["stock.picking"].create({
+                "monta_pushed": True,
+                "monta_webshop_order_id": f"NF-{i}",
+                "monta_status": "Sent to Monta",
+                "state": "assigned",
+            })
+            for i in range(1, 6)
+        ]
+        calls = []
+
+        def fake_http_get(url, params=None, timeout=None):
+            calls.append(url)
+            return MagicMock(status_code=404, text="Not Found")
+
+        with patch.object(requests.Session, "get", side_effect=fake_http_get):
+            env["stock.picking"].browse([p.id for p in pickings])._monta_sync_batch()
+
+        self.assertEqual(len(calls), 5, f"Expected 1 request per not-found order, got {calls}")
+        for i, url in enumerate(calls, start=1):
+            self.assertTrue(url.endswith(f"/order/NF-{i}"), url)
+        self.assertFalse([u for u in calls if "/orders" in u], "No /orders searches may be sent")
+        for p in pickings:
+            self.assertTrue(p.monta_not_found)
+            self.assertEqual(p.monta_status, "Sent to Monta")
+
+        # Found order with an Id: still 1 request (no extra GET order/{Id})
+        resolver = MontaStatusResolver(env, company=env.company)
+        resolver._disabled_endpoints.update({"shipments", "orderevents"})
+        found_calls = []
+        body = {"Order": {"Id": 98765, "WebshopOrderId": "FOUND-1", "DeliveryStatusDescription": "Picked"}}
+
+        def fake_found(url, params=None, timeout=None):
+            found_calls.append(url)
+            if url.endswith("/order/FOUND-1"):
+                m = MagicMock(status_code=200, text=json.dumps(body))
+                m.json.return_value = body
+                return m
+            return MagicMock(status_code=404, text="Not Found")
+
+        with patch.object(resolver.s, "get", side_effect=fake_found):
+            st, meta = resolver.resolve("FOUND-1")
+        self.assertEqual(st, "Picked")
+        self.assertEqual(len(found_calls), 1, f"Expected 1 request for a found order, got {found_calls}")
+
+    # ------------------------------------------------------------------
+    # 20. Fix 2: at most 5 requests per second; the wait is in _sleep()
+    # ------------------------------------------------------------------
+    def test_20_fix2_pacing_at_most_5_requests_per_second(self):
+        env = _SimEnv()
+        resolver = MontaStatusResolver(env, company=env.company)
+        clock = {"t": 1000.0}
+        sleeps = []
+        request_times = []
+
+        def fake_sleep(self_res, seconds):
+            sleeps.append(seconds)
+            clock["t"] += seconds
+
+        def fake_http_get(url, params=None, timeout=None):
+            request_times.append(clock["t"])
+            return MagicMock(status_code=404, text="Not Found")
+
+        fake_time = types.SimpleNamespace(
+            monotonic=lambda: clock["t"],
+            time=time.time,
+            sleep=time.sleep,
+        )
+        with patch.object(resolver_mod, "time", fake_time), \
+                patch.object(MontaStatusResolver, "_sleep", autospec=True, side_effect=fake_sleep), \
+                patch.object(resolver.s, "get", side_effect=fake_http_get):
+            for i in range(6):
+                resolver._get(f"order/PACE-{i}")
+            # After a quiet second, the next request needs no wait
+            clock["t"] += 1.0
+            sleeps_before = len(sleeps)
+            resolver._get("order/PACE-LATE")
+
+        self.assertEqual(len(request_times), 7)
+        self.assertEqual(len(sleeps), 5, f"Expected 5 waits for 6 back-to-back requests, got {sleeps}")
+        for s in sleeps:
+            self.assertAlmostEqual(s, 0.2, places=6)
+        self.assertEqual(len(sleeps), sleeps_before, "No wait after a quiet second")
+        for a, b in zip(request_times, request_times[1:]):
+            self.assertGreaterEqual(b - a + 1e-9, 0.2)
+        # Never more than 5 requests inside any 1-second window
+        for i in range(len(request_times)):
+            in_window = [t for t in request_times if request_times[i] <= t < request_times[i] + 1.0]
+            self.assertLessEqual(len(in_window), 5)
+
+    # ------------------------------------------------------------------
+    # 21. Fix 3: HTTP 429 in the cron waits Retry-After (30s default, max 60s)
+    #     and retries once; a form or the clean-up button stops at once.
+    # ------------------------------------------------------------------
+    def test_21_fix3_http_429_wait_and_retry_only_in_cron(self):
+        # Retry-After parsing
+        self.assertEqual(MontaStatusResolver._retry_after_seconds(MagicMock(headers={})), 30.0)
+        self.assertEqual(MontaStatusResolver._retry_after_seconds(MagicMock(headers={"Retry-After": "12"})), 12.0)
+        self.assertEqual(MontaStatusResolver._retry_after_seconds(MagicMock(headers={"Retry-After": "300"})), 60.0)
+        self.assertEqual(MontaStatusResolver._retry_after_seconds(MagicMock(headers={"Retry-After": "soon"})), 30.0)
+
+        def ok_body(ref, text="Picked"):
+            body = {"Order": {"WebshopOrderId": ref, "DeliveryStatusDescription": text}}
+            m = MagicMock(status_code=200, text=json.dumps(body), headers={})
+            m.json.return_value = body
+            return m
+
+        def resp_429(headers=None):
+            return MagicMock(status_code=429, text="Too Many Requests", headers=headers or {})
+
+        def long_waits(sleep_mock):
+            return [c.args[1] for c in sleep_mock.call_args_list if c.args[1] >= 1]
+
+        # A) Cron: 429 with Retry-After 12 -> wait 12s, retry once -> success
+        env = _SimEnv()
+        p = env["stock.picking"].create({"monta_pushed": True, "monta_webshop_order_id": "RL-1", "state": "assigned"})
+        order_calls = {"n": 0}
+
+        def fake_a(url, params=None, timeout=None):
+            if url.endswith("/order/RL-1"):
+                order_calls["n"] += 1
+                return resp_429({"Retry-After": "12"}) if order_calls["n"] == 1 else ok_body("RL-1")
+            return MagicMock(status_code=404, text="Not Found", headers={})
+
+        with patch.object(MontaStatusResolver, "_sleep", autospec=True) as sleep_mock, \
+                patch.object(requests.Session, "get", side_effect=fake_a):
+            env["stock.picking"].cron_monta_sync_status(batch_limit=200)
+        self.assertEqual(long_waits(sleep_mock), [12.0])
+        self.assertEqual(order_calls["n"], 2)
+        self.assertEqual(p.monta_status, "Picked")
+        self.assertIsNot(p.monta_last_status_check, False)
+
+        # B) Cron: 429 twice (no Retry-After) -> waits 30s once, then stops the batch as before
+        env_b = _SimEnv()
+        p1 = env_b["stock.picking"].create({"monta_pushed": True, "monta_webshop_order_id": "RL2-1", "state": "assigned"})
+        p2 = env_b["stock.picking"].create({"monta_pushed": True, "monta_webshop_order_id": "RL2-2", "state": "assigned"})
+        calls_b = []
+
+        def fake_b(url, params=None, timeout=None):
+            calls_b.append(url)
+            return resp_429()
+
+        with patch.object(MontaStatusResolver, "_sleep", autospec=True) as sleep_mock_b, \
+                patch.object(requests.Session, "get", side_effect=fake_b):
+            env_b["stock.picking"].cron_monta_sync_status(batch_limit=200)
+        self.assertEqual(long_waits(sleep_mock_b), [30.0])
+        self.assertEqual(len(calls_b), 2, "Exactly one retry of the same request")
+        self.assertTrue(all(u.endswith("/order/RL2-1") for u in calls_b))
+        self.assertFalse(p1.monta_last_status_check)
+        self.assertFalse(p2.monta_last_status_check)
+        self.assertEqual(len(env_b.tables["monta.sale.log"]), 1)
+        self.assertIn("429", env_b.tables["monta.sale.log"][0]["name"])
+
+        # C) Form button: no wait, stop at once
+        env_c = _SimEnv()
+        pc = env_c["stock.picking"].create({"monta_pushed": True, "monta_webshop_order_id": "FORM-1", "state": "assigned"})
+        calls_c = []
+
+        def fake_c(url, params=None, timeout=None):
+            calls_c.append(url)
+            return resp_429({"Retry-After": "5"})
+
+        with patch.object(MontaStatusResolver, "_sleep", autospec=True) as sleep_mock_c, \
+                patch.object(requests.Session, "get", side_effect=fake_c):
+            pc.action_monta_sync_status()
+        self.assertEqual(long_waits(sleep_mock_c), [])
+        self.assertEqual(len(calls_c), 1)
+        self.assertFalse(pc.monta_last_status_check)
+
+        # D) Clean-up button: no wait, stop at once
+        env_d = _SimEnv(is_admin=True)
+        for i in range(3):
+            env_d["stock.picking"].create({"monta_pushed": True, "monta_webshop_order_id": f"CLEAN-{i}", "state": "assigned"})
+        calls_d = []
+
+        def fake_d(url, params=None, timeout=None):
+            calls_d.append(url)
+            return resp_429({"Retry-After": "5"})
+
+        with patch.object(MontaStatusResolver, "_sleep", autospec=True) as sleep_mock_d, \
+                patch.object(requests.Session, "get", side_effect=fake_d):
+            env_d["sale.order"].action_monta_cleanup_old_statuses()
+        self.assertEqual(long_waits(sleep_mock_d), [])
+        self.assertEqual(len(calls_d), 1)
+
+    # ------------------------------------------------------------------
+    # 22. Fix 4: clean-up message shows real numbers and the early stop
+    # ------------------------------------------------------------------
+    def test_22_fix4_cleanup_message_real_numbers_and_stop_reason(self):
+        env = _SimEnv(is_admin=True)
+        for i in range(1, 51):
+            env["stock.picking"].create({
+                "monta_pushed": True,
+                "monta_webshop_order_id": f"CU-{i:02d}",
+                "state": "assigned",
+            })
+        not_found_ids = {3, 7, 11}
+        error_ids = {5, 9}
+
+        def fake_http_get(url, params=None, timeout=None):
+            for i in range(1, 51):
+                ref = f"CU-{i:02d}"
+                if url.endswith(f"/order/{ref}"):
+                    if i == 28:
+                        return MagicMock(status_code=429, text="Too Many Requests", headers={})
+                    if i in not_found_ids:
+                        return MagicMock(status_code=404, text="Not Found", headers={})
+                    if i in error_ids:
+                        return MagicMock(status_code=500, text="Internal Server Error", headers={})
+                    if i > 28:
+                        raise AssertionError(f"{ref} must not be requested after the 429 stop")
+                    body = {"Order": {
+                        "WebshopOrderId": ref,
+                        "DeliveryStatusDescription": "Afgeleverd op huisadres",
+                        "Shipped": "2026-12-29T10:00:00",
+                    }}
+                    m = MagicMock(status_code=200, text=json.dumps(body), headers={})
+                    m.json.return_value = body
+                    return m
+            return MagicMock(status_code=404, text="Not Found", headers={})
+
+        with patch.object(requests.Session, "get", side_effect=fake_http_get):
+            res = env["sale.order"].action_monta_cleanup_old_statuses()
+
+        msg = res["params"]["message"]
+        self.assertIn("Checked 27, not found 3, errors 2, remaining 28.", msg)
+        self.assertIn("Stopped: too many requests.", msg)
+        self.assertEqual(res["params"]["type"], "warning")
+
+        # Normal run without a stop: no stop text
+        env2 = _SimEnv(is_admin=True)
+        env2["stock.picking"].create({"monta_pushed": True, "monta_webshop_order_id": "CU-OK", "state": "assigned"})
+
+        def fake_ok(url, params=None, timeout=None):
+            if url.endswith("/order/CU-OK"):
+                body = {"Order": {"WebshopOrderId": "CU-OK", "DeliveryStatusDescription": "Picked"}}
+                m = MagicMock(status_code=200, text=json.dumps(body), headers={})
+                m.json.return_value = body
+                return m
+            return MagicMock(status_code=404, text="Not Found", headers={})
+
+        with patch.object(requests.Session, "get", side_effect=fake_ok):
+            res2 = env2["sale.order"].action_monta_cleanup_old_statuses()
+        self.assertIn("Checked 1, not found 0, errors 0, remaining 1.", res2["params"]["message"])
+        self.assertNotIn("Stopped", res2["params"]["message"])
+        self.assertEqual(res2["params"]["type"], "success")
 
 
 # ==============================================================================

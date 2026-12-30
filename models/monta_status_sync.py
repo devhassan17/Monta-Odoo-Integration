@@ -329,24 +329,33 @@ class SaleOrder(models.Model):
             batch_limit=batch_limit, enforce_age_limits=True, now=now
         )
         _logger.info("[Monta] Cron sync starting for %d orders", len(orders))
-        orders._monta_sync_batch(
+        so_stats = orders._monta_sync_batch(
             include_renewals=False,
             allow_commit=True,
             commit_every=20,
             resolver_cache=shared_resolvers,
-        )
+            wait_on_rate_limit=True,
+        ) or {}
 
         # 2. Sync Pickings (independent queue for base & renewal pickings, 120/80 split)
-        Picking = self.env["stock.picking"]
-        pickings = Picking._monta_select_pickings_for_status_sync(
-            batch_limit=batch_limit, enforce_age_limits=True, now=fields.Datetime.now()
-        )
-        _logger.info("[Monta] Cron sync starting for %d pickings", len(pickings))
-        pickings._monta_sync_batch(
-            allow_commit=True,
-            commit_every=20,
-            resolver_cache=shared_resolvers,
-        )
+        #    Skipped when the order batch already stopped on 401/403/429 (same connection).
+        if so_stats.get("stopped") and so_stats.get("stop_code") in _CONNECTION_HALT_CODES:
+            _logger.warning(
+                "[Monta] Skipping picking status batch: order batch stopped on HTTP %s.",
+                so_stats.get("stop_code"),
+            )
+        else:
+            Picking = self.env["stock.picking"]
+            pickings = Picking._monta_select_pickings_for_status_sync(
+                batch_limit=batch_limit, enforce_age_limits=True, now=fields.Datetime.now()
+            )
+            _logger.info("[Monta] Cron sync starting for %d pickings", len(pickings))
+            pickings._monta_sync_batch(
+                allow_commit=True,
+                commit_every=20,
+                resolver_cache=shared_resolvers,
+                wait_on_rate_limit=True,
+            )
 
         # 3. Pull Monta-originated shipped outbound orders (BUN & Portal)
         try:
@@ -387,44 +396,66 @@ class SaleOrder(models.Model):
         pickings = Picking._monta_select_pickings_for_status_sync(
             batch_limit=batch_limit, enforce_age_limits=False, now=now
         )
-        checked_count = len(pickings)
+        totals = {"checked": 0, "not_found": 0, "errors": 0, "stopped": False, "stop_code": 0}
+
+        def _add(stats):
+            stats = stats or {}
+            for key in ("checked", "not_found", "errors"):
+                totals[key] += int(stats.get(key) or 0)
+            if stats.get("stopped"):
+                totals["stopped"] = True
+                totals["stop_code"] = stats.get("stop_code")
+
+        # Clean-up button: never wait on HTTP 429, stop at once.
         if pickings:
-            pickings._monta_sync_batch(
+            _add(pickings._monta_sync_batch(
                 allow_commit=True,
                 commit_every=20,
                 resolver_cache=shared_resolvers,
-            )
+                wait_on_rate_limit=False,
+            ))
 
-        rem_slots = batch_limit - checked_count
-        if rem_slots > 0:
+        rem_slots = batch_limit - len(pickings)
+        if rem_slots > 0 and not totals["stopped"]:
             orders = self._monta_select_sale_orders_for_status_sync(
                 batch_limit=rem_slots, enforce_age_limits=False, now=fields.Datetime.now()
             )
-            checked_count += len(orders)
             if orders:
-                orders._monta_sync_batch(
+                _add(orders._monta_sync_batch(
                     include_renewals=False,
                     allow_commit=True,
                     commit_every=20,
                     resolver_cache=shared_resolvers,
-                )
+                    wait_on_rate_limit=False,
+                ))
 
         remaining_pickings = Picking.sudo().search_count(
             Picking._monta_base_picking_sync_domain()
             + _build_non_terminal_and_age_domain(now, enforce_age_limits=False)
         )
+        message = _(
+            "Checked %(checked)d, not found %(not_found)d, errors %(errors)d, remaining %(rem)d.",
+            checked=totals["checked"],
+            not_found=totals["not_found"],
+            errors=totals["errors"],
+            rem=remaining_pickings,
+        )
+        if totals["stopped"]:
+            code = totals["stop_code"]
+            if code == 429:
+                message += " " + _("Stopped: too many requests.")
+            elif code in (401, 403):
+                message += " " + _("Stopped: Monta refused the login (HTTP %(code)s).", code=code)
+            else:
+                message += " " + _("Stopped: %(n)d errors in a row.", n=_MAX_CONSECUTIVE_TRANSIENT_ERRORS)
         return {
             "type": "ir.actions.client",
             "tag": "display_notification",
             "params": {
                 "title": _("Monta Parcel Status Clean-Up"),
-                "message": _(
-                    "Checked %(checked)d parcel(s) in this batch. Remaining non-terminal deliveries: %(rem)d.",
-                    checked=checked_count,
-                    rem=remaining_pickings,
-                ),
-                "type": "success",
-                "sticky": False,
+                "message": message,
+                "type": "warning" if totals["stopped"] else "success",
+                "sticky": bool(totals["stopped"]),
             },
         }
 
@@ -447,12 +478,14 @@ class SaleOrder(models.Model):
         allow_commit=False,
         commit_every=20,
         resolver_cache=None,
+        wait_on_rate_limit=False,
     ):
         Snapshot = self.env["monta.order.status"].sudo()
         Log = self.env["monta.sale.log"].sudo()
         resolver_by_company = resolver_cache if resolver_cache is not None else {}
         processed = 0
         consecutive_transient_errors = 0
+        stats = {"checked": 0, "not_found": 0, "errors": 0, "stopped": False, "stop_code": 0}
 
         for so in self:
             now = fields.Datetime.now()
@@ -472,6 +505,7 @@ class SaleOrder(models.Model):
                     resolver = MontaStatusResolver(self.env, company=company)
                     resolver_by_company[company.id] = resolver
                 except Exception as exc:
+                    stats["errors"] += 1
                     _logger.error(
                         "[Monta] Resolver init failed for company %s (%s): %s",
                         company.display_name, company.id, exc,
@@ -492,11 +526,14 @@ class SaleOrder(models.Model):
                     self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
                     continue
 
+            resolver.wait_on_rate_limit = bool(wait_on_rate_limit)
             try:
                 status, meta = resolver.resolve(ref)
             except MontaResolverHttpError as http_exc:
                 # Connection-wide errors (401, 403, 429): stop batch immediately, do NOT set check date, write ONE log.
                 if http_exc.status_code in _CONNECTION_HALT_CODES:
+                    stats["stopped"] = True
+                    stats["stop_code"] = http_exc.status_code
                     _logger.error("[Monta] Connection-level HTTP %s on %s; halting SO status batch.", http_exc.status_code, ref)
                     try:
                         with self.env.cr.savepoint():
@@ -512,6 +549,7 @@ class SaleOrder(models.Model):
 
                 # Per-order timeout / 5xx: keep old status, set check date, log error, stop after 5 in a row.
                 consecutive_transient_errors += 1
+                stats["errors"] += 1
                 _logger.error("[Monta] %s (%s) -> API error (%d/%d): %s", so.name, ref, consecutive_transient_errors, _MAX_CONSECUTIVE_TRANSIENT_ERRORS, http_exc)
                 try:
                     with self.env.cr.savepoint():
@@ -528,6 +566,8 @@ class SaleOrder(models.Model):
                 processed += 1
                 self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
                 if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    stats["stopped"] = True
+                    stats["stop_code"] = "errors"
                     try:
                         with self.env.cr.savepoint():
                             Log.log_event(
@@ -542,6 +582,7 @@ class SaleOrder(models.Model):
                 continue
             except Exception as exc:
                 consecutive_transient_errors += 1
+                stats["errors"] += 1
                 _logger.exception("[Monta] %s (%s) -> resolve() failed: %s", so.name, ref, exc)
                 try:
                     with self.env.cr.savepoint():
@@ -558,6 +599,8 @@ class SaleOrder(models.Model):
                 processed += 1
                 self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
                 if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    stats["stopped"] = True
+                    stats["stop_code"] = "errors"
                     break
                 continue
 
@@ -606,6 +649,7 @@ class SaleOrder(models.Model):
                     _logger.exception("[Monta] Failed recording not-found state for %s", so.name)
                     so._monta_stamp_so_check_time(now, base_pickings=base_pickings)
 
+                stats["not_found"] += 1
                 _logger.warning("[Monta] %s (%s) -> not found in Monta (%s)", so.name, ref, meta.get("reason"))
                 processed += 1
                 self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
@@ -675,6 +719,7 @@ class SaleOrder(models.Model):
                         last_sync=now,
                     )
             except Exception as exc:
+                stats["errors"] += 1
                 _logger.exception("[Monta] SO status write/propagation failed for %s: %s", so.name, exc)
                 so._monta_stamp_so_check_time(now, base_pickings=base_pickings)
 
@@ -698,6 +743,8 @@ class SaleOrder(models.Model):
             self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
 
         self._monta_maybe_commit(allow_commit, processed, commit_every=commit_every, force=True)
+        stats["checked"] = processed
+        return stats
 
 
 class StockPicking(models.Model):
@@ -778,7 +825,7 @@ class StockPicking(models.Model):
             batch_limit=batch_limit, enforce_age_limits=True, now=fields.Datetime.now()
         )
         _logger.info("[Monta] Picking Cron sync starting for %d pickings", len(pickings))
-        pickings._monta_sync_batch(allow_commit=True, commit_every=20)
+        pickings._monta_sync_batch(allow_commit=True, commit_every=20, wait_on_rate_limit=True)
         _logger.info("[Monta] Picking Cron sync finished")
         return True
 
@@ -790,13 +837,14 @@ class StockPicking(models.Model):
         except Exception:
             _logger.exception("[Monta] Failed to stamp monta_last_status_check on picking %s", self.name)
 
-    def _monta_sync_batch(self, allow_commit=False, commit_every=20, resolver_cache=None):
+    def _monta_sync_batch(self, allow_commit=False, commit_every=20, resolver_cache=None, wait_on_rate_limit=False):
         Snapshot = self.env["monta.order.status"].sudo()
         Log = self.env["monta.sale.log"].sudo()
         SaleOrderModel = self.env["sale.order"]
         resolver_by_company = resolver_cache if resolver_cache is not None else {}
         processed = 0
         consecutive_transient_errors = 0
+        stats = {"checked": 0, "not_found": 0, "errors": 0, "stopped": False, "stop_code": 0}
 
         for picking in self:
             now = fields.Datetime.now()
@@ -814,6 +862,7 @@ class StockPicking(models.Model):
                     resolver = MontaStatusResolver(self.env, company=company)
                     resolver_by_company[company.id] = resolver
                 except Exception as exc:
+                    stats["errors"] += 1
                     _logger.error("[Monta] Resolver init failed for company %s: %s", company.display_name, exc)
                     try:
                         with self.env.cr.savepoint():
@@ -832,11 +881,14 @@ class StockPicking(models.Model):
                     SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
                     continue
 
+            resolver.wait_on_rate_limit = bool(wait_on_rate_limit)
             try:
                 status, meta = resolver.resolve(ref)
             except MontaResolverHttpError as http_exc:
                 # Connection-wide errors (401, 403, 429): stop batch immediately, do NOT set check date, write ONE log.
                 if http_exc.status_code in _CONNECTION_HALT_CODES:
+                    stats["stopped"] = True
+                    stats["stop_code"] = http_exc.status_code
                     _logger.error("[Monta] Connection-level HTTP %s on %s; halting Picking status batch.", http_exc.status_code, ref)
                     try:
                         with self.env.cr.savepoint():
@@ -852,6 +904,7 @@ class StockPicking(models.Model):
 
                 # Per-order timeout / 5xx: keep old status, set check date, log error, stop after 5 in a row.
                 consecutive_transient_errors += 1
+                stats["errors"] += 1
                 _logger.error("[Monta] Picking %s (%s) -> API error (%d/%d): %s", picking.name, ref, consecutive_transient_errors, _MAX_CONSECUTIVE_TRANSIENT_ERRORS, http_exc)
                 try:
                     with self.env.cr.savepoint():
@@ -874,6 +927,8 @@ class StockPicking(models.Model):
                 processed += 1
                 SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
                 if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    stats["stopped"] = True
+                    stats["stop_code"] = "errors"
                     try:
                         with self.env.cr.savepoint():
                             Log.log_event(
@@ -888,6 +943,7 @@ class StockPicking(models.Model):
                 continue
             except Exception as exc:
                 consecutive_transient_errors += 1
+                stats["errors"] += 1
                 _logger.exception("[Monta] Picking %s (%s) -> resolve() failed: %s", picking.name, ref, exc)
                 try:
                     with self.env.cr.savepoint():
@@ -905,6 +961,8 @@ class StockPicking(models.Model):
                 processed += 1
                 SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
                 if consecutive_transient_errors >= _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                    stats["stopped"] = True
+                    stats["stop_code"] = "errors"
                     break
                 continue
 
@@ -954,6 +1012,7 @@ class StockPicking(models.Model):
                     _logger.exception("[Monta] Failed recording not-found state on picking %s", picking.name)
                     picking._monta_stamp_picking_check_time(now)
 
+                stats["not_found"] += 1
                 _logger.warning("[Monta] Picking %s (%s) -> not found in Monta (%s)", picking.name, ref, meta.get("reason"))
                 processed += 1
                 SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
@@ -1017,6 +1076,7 @@ class StockPicking(models.Model):
                             last_sync=now,
                         )
             except Exception as exc:
+                stats["errors"] += 1
                 _logger.exception("[Monta] Picking %s (%s) -> write/validate failed: %s", picking.name, ref, exc)
                 picking._monta_stamp_picking_check_time(now)
 
@@ -1024,3 +1084,5 @@ class StockPicking(models.Model):
             SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every)
 
         SaleOrderModel._monta_maybe_commit(allow_commit, processed, commit_every=commit_every, force=True)
+        stats["checked"] = processed
+        return stats
