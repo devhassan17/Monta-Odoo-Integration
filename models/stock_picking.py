@@ -65,6 +65,20 @@ class StockPicking(models.Model):
         string="Monta Push Error",
         copy=False,
     )
+    monta_push_attempts = fields.Integer(
+        string="Monta Pending Push Attempts",
+        default=0,
+        copy=False,
+    )
+    monta_push_next_retry_at = fields.Datetime(
+        string="Monta Next Pending Retry At",
+        copy=False,
+        index=True,
+    )
+    monta_push_last_error_kind = fields.Char(
+        string="Monta Last Pending Error Kind",
+        copy=False,
+    )
     monta_bun_import = fields.Boolean(
         string="Imported from Monta (BUN/Portal)",
         default=False,
@@ -246,6 +260,11 @@ class StockPicking(models.Model):
     def _monta_log_not_sent_reason(self, reason):
         """Helper to post plain text chatter logs on picking and Sales Order when skipped/blocked."""
         self.ensure_one()
+        reasons_bucket = self.env.context.get("_monta_ineligible_reasons")
+        if isinstance(reasons_bucket, list):
+            reasons_bucket.append(reason)
+        if self.env.context.get("monta_collect_ineligible_reason"):
+            return
         msg = f"⚠️ Monta Integration: Subscription delivery {self.name} is not sent to Monta due to: {reason}"
         self.message_post(body=msg)
         if self.sale_id:
@@ -576,7 +595,7 @@ class StockPicking(models.Model):
         if not check_all_orders and so:
             domain.append(("sale_id", "=", so.id))
         elif check_all_orders and webshop_order_id:
-            domain.append(("monta_webshop_order_id", "!=", False))
+            domain.append(("monta_webshop_order_id", "=", webshop_order_id.strip()))
 
         candidates = self.sudo().search(domain, order="id asc")
         for other in candidates:
@@ -609,6 +628,9 @@ class StockPicking(models.Model):
             "monta_pushed": False,
             "monta_push_state": "error",
             "monta_push_error": error_msg,
+            "monta_push_attempts": 0,
+            "monta_push_next_retry_at": False,
+            "monta_push_last_error_kind": False,
         })
         if webshop_order_id and sale_order:
             Status = self.env["monta.order.status"].sudo()
@@ -650,6 +672,17 @@ class StockPicking(models.Model):
                 error_message=error_msg,
             )
 
+    @api.model
+    def _monta_classify_pending_error_kind(self, status_code=0, is_get_verify=False):
+        prefix = "get" if is_get_verify else "post"
+        if status_code == 429:
+            return f"{prefix}_429"
+        if isinstance(status_code, int) and status_code >= 500:
+            return f"{prefix}_5xx"
+        if not status_code:
+            return f"{prefix}_timeout"
+        return f"{prefix}_{status_code}"
+
     def _monta_record_push_pending(
         self,
         sale_order,
@@ -658,19 +691,35 @@ class StockPicking(models.Model):
         is_renewal=False,
         status_code=0,
         body=None,
+        error_kind=None,
     ):
         """
         Keep delivery in 'pending' after a transient failure (timeout, network error,
-        429, 5xx, or failed verification GET). Never creates monta.confirmation.retry
-        so only the recovery cron retries it with the same number.
+        429, 5xx, or failed verification GET).
+        - Back-off schedule: 5 min, 15 min, then 60 min between retries.
+        - Posts a chatter note ONLY on the first transient failure or when the error
+          kind changes; otherwise updates monta_push_error without spamming notes.
+        - Resolves any open outbound_push monta.confirmation.retry so ONLY the
+          recovery cron retries this delivery.
         """
         self.ensure_one()
         now = fields.Datetime.now()
+        kind = error_kind or self._monta_classify_pending_error_kind(status_code=status_code)
+        prev_kind = (self.monta_push_last_error_kind or "").strip()
+        should_post_note = (not prev_kind) or (prev_kind != kind)
+
+        attempts = int(self.monta_push_attempts or 0) + 1
+        delay_mins = 5 if attempts == 1 else (15 if attempts == 2 else 60)
+        next_retry_at = now + timedelta(minutes=delay_mins)
+
         self.sudo().write({
             "monta_pushed": False,
             "monta_push_state": "pending",
             "monta_push_queued_at": now,
             "monta_push_error": pending_msg,
+            "monta_push_attempts": attempts,
+            "monta_push_next_retry_at": next_retry_at,
+            "monta_push_last_error_kind": kind,
         })
         if webshop_order_id and sale_order:
             Status = self.env["monta.order.status"].sudo()
@@ -686,10 +735,15 @@ class StockPicking(models.Model):
             else:
                 Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_pend)
 
-        msg = f"⏳ Monta Integration: Delivery {self.name} ({webshop_order_id or 'no ref'}) stays pending and will be retried: {pending_msg}"
-        self.message_post(body=msg)
-        if sale_order:
-            sale_order.message_post(body=msg)
+        # Resolve any existing outbound_push retry so only the recovery cron sends it again
+        if "monta.confirmation.retry" in self.env:
+            self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+
+        if should_post_note:
+            msg = f"⏳ Monta Integration: Delivery {self.name} ({webshop_order_id or 'no ref'}) stays pending and will be retried: {pending_msg}"
+            self.message_post(body=msg)
+            if sale_order:
+                sale_order.message_post(body=msg)
 
     def _monta_make_webshop_order_id(self, so, invoice=None):
         self.ensure_one()
@@ -1181,7 +1235,7 @@ class StockPicking(models.Model):
             return (
                 "pending",
                 f"Monta reported {webshop_order_id} already exists, but verification GET failed (HTTP {get_status}). Will check again later.",
-                get_body,
+                {"_get_status_code": get_status, "body": get_body},
                 None,
             )
 
@@ -1300,6 +1354,9 @@ class StockPicking(models.Model):
             "monta_pushed": True,
             "monta_push_state": "sent",
             "monta_push_error": False,
+            "monta_push_attempts": 0,
+            "monta_push_next_retry_at": False,
+            "monta_push_last_error_kind": False,
             "monta_last_push": now,
             "monta_status": (
                 (f"Blocked — {blocked_reason}" if blocked_reason else "Blocked")
@@ -1418,6 +1475,9 @@ class StockPicking(models.Model):
             "monta_push_state": "pending",
             "monta_push_queued_at": now,
             "monta_push_error": False,
+            "monta_push_attempts": 0,
+            "monta_push_next_retry_at": False,
+            "monta_push_last_error_kind": False,
         })
 
         if is_renewal:
@@ -1518,7 +1578,8 @@ class StockPicking(models.Model):
             return 0
 
         cap = min(max(1, int(limit or 50)), 50)
-        cutoff = fields.Datetime.now() - timedelta(minutes=2)
+        now = fields.Datetime.now()
+        cutoff = now - timedelta(minutes=2)
         pending = self.sudo().search(
             [
                 ("picking_type_code", "=", "outgoing"),
@@ -1527,10 +1588,16 @@ class StockPicking(models.Model):
                 ("monta_push_state", "=", "pending"),
                 ("state", "not in", ("done", "cancel")),
                 "|",
+                "&",
+                ("monta_push_next_retry_at", "!=", False),
+                ("monta_push_next_retry_at", "<=", now),
+                "&",
+                ("monta_push_next_retry_at", "=", False),
+                "|",
                 ("monta_push_queued_at", "=", False),
                 ("monta_push_queued_at", "<=", cutoff),
             ],
-            order="monta_push_queued_at asc, id asc",
+            order="monta_push_next_retry_at asc, monta_push_queued_at asc, id asc",
             limit=cap,
         )
         if not pending:
@@ -1569,7 +1636,30 @@ class StockPicking(models.Model):
         if db_state in ("done", "cancel"):
             return False
 
-        if not self._is_monta_push_eligible():
+        if db_push_state == "pending":
+            ineligible_reasons = []
+            eligible = self.with_context(
+                monta_collect_ineligible_reason=True,
+                _monta_ineligible_reasons=ineligible_reasons,
+            )._is_monta_push_eligible()
+            if not eligible:
+                reason = (
+                    ineligible_reasons[-1]
+                    if ineligible_reasons
+                    else "Delivery is not eligible to push to Monta."
+                )
+                so_ref = sale_order or self.sale_id
+                wid_ref = self.monta_webshop_order_id or False
+                is_ren_ref = bool(wid_ref and so_ref and not self._monta_is_base_webshop_id(wid_ref, so_ref))
+                self._monta_record_push_error(
+                    so_ref,
+                    reason,
+                    webshop_order_id=wid_ref,
+                    is_renewal=is_ren_ref,
+                    record_retry=False,
+                )
+                return False
+        elif not self._is_monta_push_eligible():
             return False
 
         if not sale_order:
@@ -1716,13 +1806,15 @@ class StockPicking(models.Model):
                     )
                     return True
                 if outcome == "pending":
+                    get_code = verified_body.get("_get_status_code", 0) if isinstance(verified_body, dict) else 0
                     self._monta_record_push_pending(
                         sale_order,
                         msg,
                         webshop_order_id=webshop_order_id,
                         is_renewal=is_renewal,
-                        status_code=status,
+                        status_code=get_code or status,
                         body=verified_body or body,
+                        error_kind=self._monta_classify_pending_error_kind(status_code=get_code, is_get_verify=True),
                     )
                     return False
                 # outcome == "error" (cancelled, deleted, or used by another delivery)

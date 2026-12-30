@@ -1151,6 +1151,9 @@ if not HAS_ODOO:
             "monta_push_state": True,
             "monta_push_queued_at": True,
             "monta_push_error": True,
+            "monta_push_attempts": True,
+            "monta_push_next_retry_at": True,
+            "monta_push_last_error_kind": True,
             "create_date": True,
         }
 
@@ -1170,6 +1173,9 @@ if not HAS_ODOO:
                 "monta_push_state": "none",
                 "monta_push_queued_at": False,
                 "monta_push_error": False,
+                "monta_push_attempts": 0,
+                "monta_push_next_retry_at": False,
+                "monta_push_last_error_kind": False,
             }
 
         def create(self, vals):
@@ -1189,6 +1195,8 @@ if not HAS_ODOO:
                 "monta_renewal_invoice_id", "monta_renewal_period_start",
                 "monta_is_extra_delivery", "monta_push_state",
                 "monta_push_queued_at", "monta_push_error",
+                "monta_push_attempts", "monta_push_next_retry_at",
+                "monta_push_last_error_kind",
             ):
                 raw.pop(k, None)
             raw["state"] = "draft"
@@ -2300,6 +2308,207 @@ class TestStep2NoDoubleRenewalsUnit(unittest.TestCase):
         )
         self.assertEqual(p_regular_newer._monta_make_webshop_order_id(so3, invoice=inv_mar), "Test C99501-20270315")
 
+    # ------------------------------------------------------------------
+    # 16. Staging Correction 1: Pending retry notes deduped by error kind
+    #     + backoff schedule (5, 15, then 60 minutes)
+    # ------------------------------------------------------------------
+    def test_16_pending_notes_deduped_and_backoff_5_15_60_minutes(self):
+        env = self._new_tx_env()
+        so = self._make_sub_so(env, "C99601")
+        self._make_initial_posted_invoice_and_delivery(env, so)
+        env.cr.commit()
+
+        # 1st timeout at 10:00 -> 1 note written, next_retry_at = 10:05 (+5 min)
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 10, 0, 0)
+        self.registry.http_handler = lambda m, p, pl: (0, {"error": "Read timed out #1"})
+        tx = self._new_tx_env()
+        self._make_invoice(tx, tx["sale.order"].browse(so.id), "INV/BK1", deferred_start_date=date(2027, 1, 15))._post()
+        tx.cr.commit()
+
+        chk = self._new_tx_env()
+        p = chk["stock.picking"].search([("origin", "like", "INV/BK1")], limit=1)
+        self.assertEqual(p.monta_push_state, "pending")
+        self.assertEqual(p.monta_push_attempts, 1)
+        self.assertEqual(p.monta_push_next_retry_at, datetime(2027, 1, 15, 10, 5, 0))
+        self.assertEqual(len(self._messages(p)), 1)
+        self.assertEqual(len(self._messages(chk["sale.order"].browse(so.id))), 1)
+
+        # At 10:04 (before 5 min) -> recovery cron must NOT retry yet
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 10, 4, 0)
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 0)
+
+        # 2nd timeout at 10:05 -> NO new note, monta_push_error updated, next_retry_at = 10:20 (+15 min)
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 10, 5, 0)
+        self.registry.http_handler = lambda m, p, pl: (0, {"error": "Read timed out #2"})
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 1)
+        chk2 = self._new_tx_env()
+        p2 = chk2["stock.picking"].browse(p.id)
+        self.assertEqual(p2.monta_push_attempts, 2)
+        self.assertEqual(p2.monta_push_next_retry_at, datetime(2027, 1, 15, 10, 20, 0))
+        self.assertIn("Read timed out #2", p2.monta_push_error)
+        self.assertEqual(len(self._messages(p2)), 1, "Same error kind must NOT post a second note")
+        self.assertEqual(len(self._messages(chk2["sale.order"].browse(so.id))), 1)
+
+        # At 10:19 (before 15 min) -> must NOT retry yet
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 10, 19, 0)
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 0)
+
+        # 3rd timeout at 10:20 -> still 1 note, next_retry_at = 11:20 (+60 min)
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 10, 20, 0)
+        self.registry.http_handler = lambda m, p, pl: (0, {"error": "Read timed out #3"})
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 1)
+        chk3 = self._new_tx_env()
+        p3 = chk3["stock.picking"].browse(p.id)
+        self.assertEqual(p3.monta_push_attempts, 3)
+        self.assertEqual(p3.monta_push_next_retry_at, datetime(2027, 1, 15, 11, 20, 0))
+        self.assertEqual(len(self._messages(p3)), 1)
+
+        # At 11:19 (before 60 min) -> must NOT retry yet
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 11, 19, 0)
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 0)
+
+        # 4th timeout at 11:20 -> still 1 note, still +60 min (12:20)
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 11, 20, 0)
+        self.registry.http_handler = lambda m, p, pl: (0, {"error": "Read timed out #4"})
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 1)
+        chk4 = self._new_tx_env()
+        p4 = chk4["stock.picking"].browse(p.id)
+        self.assertEqual(p4.monta_push_attempts, 4)
+        self.assertEqual(p4.monta_push_next_retry_at, datetime(2027, 1, 15, 12, 20, 0))
+        self.assertEqual(len(self._messages(p4)), 1, "4 timeouts = 1 note only")
+
+        # 5th attempt at 12:20 changes error kind to HTTP 503 (post_5xx) -> writes 2nd note!
+        odoo.fields.Datetime._now_override = datetime(2027, 1, 15, 12, 20, 0)
+        self.registry.http_handler = lambda m, p, pl: (503, {"error": "Service Unavailable"})
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 1)
+        chk5 = self._new_tx_env()
+        p5 = chk5["stock.picking"].browse(p.id)
+        self.assertEqual(p5.monta_push_last_error_kind, "post_5xx")
+        self.assertEqual(len(self._messages(p5)), 2, "Changing error kind must write a new note")
+        self.assertEqual(len(self._messages(chk5["sale.order"].browse(so.id))), 2)
+
+    # ------------------------------------------------------------------
+    # 17. Staging Correction 2: Pending delivery that becomes ineligible ->
+    #     set to 'error' with reason and ONE note; Push to Monta works later
+    # ------------------------------------------------------------------
+    def test_17_pending_ineligible_moves_to_error_one_note_and_push_works_later(self):
+        env = self._new_tx_env()
+        so = self._make_sub_so(env, "C99701")
+        self._make_initial_posted_invoice_and_delivery(env, so)
+        # Create a pending delivery that will be processed by the recovery cron
+        p = env["stock.picking"].create({
+            "picking_type_id": self.out_type.id,
+            "partner_id": self.partner.id,
+            "origin": "C99701 (Subscription Renewal - INV/INEL)",
+            "sale_id": so.id,
+            "location_id": self.loc_stock.id,
+            "location_dest_id": self.loc_cust.id,
+            "company_id": self.company.id,
+            "state": "assigned",
+            "monta_webshop_order_id": "C99701-20270115",
+            "monta_push_state": "pending",
+            "monta_push_queued_at": datetime(2027, 1, 15, 9, 0, 0),
+            "move_ids": [(0, 0, {
+                "name": self.product.name,
+                "product_id": self.product.id,
+                "product_uom_qty": 1.0,
+                "product_uom": self.uom.id,
+                "location_id": self.loc_stock.id,
+                "location_dest_id": self.loc_cust.id,
+                "company_id": self.company.id,
+            })],
+        })
+        # Now make it ineligible via Route Filter (enabled, skip subscriptions OFF, no routes)
+        env["monta.config"].get_singleton().write({
+            "enable_route_filter": True,
+            "route_filter_skip_subscriptions": False,
+        })
+        env.cr.commit()
+
+        self.registry.http_calls.clear()
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 1)
+        self.assertEqual(len(self.registry.http_calls), 0)
+
+        chk = self._new_tx_env()
+        p_err = chk["stock.picking"].browse(p.id)
+        self.assertEqual(p_err.monta_push_state, "error")
+        self.assertIn("Route Filter", p_err.monta_push_error)
+        self.assertEqual(len(self._messages(p_err)), 1, "Must write exactly ONE note on picking")
+        self.assertEqual(len(self._messages(chk["sale.order"].browse(so.id))), 1, "Must write exactly ONE note on SO")
+
+        # Next cron run must NOT pick it up again (no longer pending, no repeated notes)
+        self.assertEqual(self._new_tx_env()["stock.picking"]._cron_monta_process_pending_pushes(), 0)
+        self.assertEqual(len(self._messages(self._new_tx_env()["stock.picking"].browse(p.id))), 1)
+
+        # Later, fix eligibility and click "Push to Monta" -> must succeed!
+        fix_env = self._new_tx_env()
+        fix_env["monta.config"].get_singleton().write({"enable_route_filter": False})
+        p_fix = fix_env["stock.picking"].browse(p.id)
+        self.registry.http_handler = lambda m, path, pl: (200, {"OrderId": 997})
+        res = p_fix.action_send_renewal_to_monta()
+        self.assertEqual(res, "queued")
+        fix_env.cr.commit()
+
+        chk2 = self._new_tx_env()
+        p_done = chk2["stock.picking"].browse(p.id)
+        self.assertTrue(p_done.monta_pushed)
+        self.assertEqual(p_done.monta_push_state, "sent")
+        self.assertEqual(self.registry.http_calls[0][2]["WebshopOrderId"], "C99701-20270115")
+
+    # ------------------------------------------------------------------
+    # 18. Staging Correction 3 & 4: Retry ending in timeout resolves
+    #     monta.confirmation.retry (one job only) + exact domain in check_all_orders
+    # ------------------------------------------------------------------
+    def test_18_retry_timeout_resolves_confirmation_retry_and_exact_domain_lookup(self):
+        env = self._new_tx_env()
+        so = self._make_sub_so(env, "C99801")
+        self._make_initial_posted_invoice_and_delivery(env, so)
+        env.cr.commit()
+
+        # 1. Fail with clear 400 -> creates monta.confirmation.retry (state='pending')
+        self.registry.http_handler = lambda m, path, pl: (400, {"Message": "Temporary validation issue"})
+        tx1 = self._new_tx_env()
+        self._make_invoice(tx1, tx1["sale.order"].browse(so.id), "INV/RTO", deferred_start_date=date(2027, 1, 15))._post()
+        tx1.cr.commit()
+
+        chk1 = self._new_tx_env()
+        p = chk1["stock.picking"].search([("origin", "like", "INV/RTO")], limit=1)
+        retry = chk1["monta.confirmation.retry"].search([("picking_id", "=", p.id)], limit=1)
+        self.assertTrue(retry)
+        self.assertEqual(retry.state, "pending")
+        self.assertEqual(p.monta_push_state, "error")
+
+        # 2. Retry runs and hits a timeout -> picking becomes 'pending' AND retry is RESOLVED!
+        self.registry.http_handler = lambda m, path, pl: (0, {"error": "Read timed out"})
+        retry._execute_single_retry()
+        chk1.cr.commit()
+
+        chk2 = self._new_tx_env()
+        p2 = chk2["stock.picking"].browse(p.id)
+        retry2 = chk2["monta.confirmation.retry"].browse(retry.id)
+        self.assertEqual(p2.monta_push_state, "pending")
+        self.assertFalse(p2.monta_pushed)
+        self.assertEqual(retry2.state, "resolved", "Retry must be resolved so only the recovery cron sends it again")
+
+        # 3. Verify Correction 4: check_all_orders=True puts the exact number in the search domain
+        seen_domains = []
+        orig_search = _SimStockPicking.search
+
+        def spy_search(self_p, domain, limit=None, order=None):
+            seen_domains.append(list(domain))
+            return orig_search(self_p, domain, limit=limit, order=order)
+
+        with patch.object(_SimStockPicking, "search", spy_search):
+            p2._monta_find_blocking_other_picking(
+                so=p2.sale_id,
+                webshop_order_id="C99801-20270115",
+                check_all_orders=True,
+            )
+        self.assertTrue(
+            any(("monta_webshop_order_id", "=", "C99801-20270115") in d for d in seen_domains),
+            f"Expected exact monta_webshop_order_id in search domain, got: {seen_domains}",
+        )
+
 
 # ==============================================================================
 # Real Odoo 18 TransactionCase Suite (runs inside `odoo-bin --test-enable`)
@@ -2355,6 +2564,9 @@ if HAS_ODOO:
                 vals_prod["type"] = "product"
             self.product = self.env["product.product"].sudo().create(vals_prod)
 
+            self.registry.enter_test_mode(self.env.cr)
+            self.addCleanup(self.registry.leave_test_mode)
+
             self.client_calls = []
             self.mock_handler = None
 
@@ -2368,7 +2580,14 @@ if HAS_ODOO:
             p.start()
             self.addCleanup(p.stop)
 
+        def _run_postcommit(self):
+            self.env.flush_all()
+            self.env.cr.postcommit.run()
+            self.env.invalidate_all()
+
         def _make_so(self, name, is_sub=True):
+            if "recurring_invoice" in self.product._fields:
+                self.product.sudo().write({"recurring_invoice": is_sub})
             vals = {
                 "name": name,
                 "partner_id": self.partner.id,
@@ -2376,12 +2595,14 @@ if HAS_ODOO:
                 "warehouse_id": self.warehouse.id,
                 "order_line": [Command.create({"product_id": self.product.id, "product_uom_qty": 1.0})],
             }
-            if is_sub and "subscription_state" in self.env["sale.order"]._fields:
-                vals["subscription_state"] = "3_progress"
-            if is_sub and "is_subscription" in self.env["sale.order"]._fields:
-                vals["is_subscription"] = True
+            if is_sub and "plan_id" in self.env["sale.order"]._fields and "sale.subscription.plan" in self.env:
+                plan = self.env["sale.subscription.plan"].sudo().search([], limit=1)
+                if plan:
+                    vals["plan_id"] = plan.id
             so = self.env["sale.order"].sudo().create(vals)
             so.sudo().with_context(monta_skip_push=True).write({"state": "sale"})
+            if is_sub and "subscription_state" in so._fields:
+                so.sudo().with_context(monta_skip_push=True).write({"subscription_state": "3_progress"})
             return so
 
         def _make_invoice(self, so, deferred_start=None):
@@ -2394,6 +2615,8 @@ if HAS_ODOO:
             }
             if deferred_start and "deferred_start_date" in self.env["account.move.line"]._fields:
                 line_vals["deferred_start_date"] = deferred_start
+            if deferred_start and "deferred_end_date" in self.env["account.move.line"]._fields:
+                line_vals["deferred_end_date"] = deferred_start + timedelta(days=30)
             return self.env["account.move"].sudo().create({
                 "move_type": "out_invoice",
                 "partner_id": self.partner.id,
@@ -2432,7 +2655,7 @@ if HAS_ODOO:
             inv3 = self._make_invoice(so, deferred_start=date(2027, 2, 15))
             inv3.action_post()
             self.assertEqual(len(self.client_calls), 0, "Zero HTTP calls before postcommit.run()")
-            self.env.cr.postcommit.run()
+            self._run_postcommit()
 
             if "deferred_start_date" in self.env["account.move.line"]._fields:
                 posts = [c for c in self.client_calls if c[0] == "POST"]
@@ -2441,6 +2664,10 @@ if HAS_ODOO:
 
         def test_real_02_duplicate_exists_blocked_vs_cancelled_and_extra_resend(self):
             so = self._make_so("QA-S2-002", is_sub=False)
+            group = self.env["procurement.group"].sudo().create({
+                "name": so.name,
+                "sale_id": so.id,
+            })
             p = self.env["stock.picking"].sudo().with_context(monta_skip_push=True).create({
                 "picking_type_id": self.warehouse.out_type_id.id,
                 "location_id": self.stock_loc.id,
@@ -2448,6 +2675,7 @@ if HAS_ODOO:
                 "partner_id": self.partner.id,
                 "company_id": self.company.id,
                 "sale_id": so.id,
+                "group_id": group.id,
                 "origin": so.name,
                 "monta_webshop_order_id": "QA-S2-002-20270115",
                 "move_ids": [Command.create({
@@ -2457,9 +2685,11 @@ if HAS_ODOO:
                     "product_uom": self.product.uom_id.id,
                     "location_id": self.stock_loc.id,
                     "location_dest_id": self.customer_loc.id,
+                    "group_id": group.id,
                 })],
             })
             p.with_context(monta_skip_push=True).action_confirm()
+            p = p.with_context(monta_skip_push=False)
 
             dup_body = {"OrderInvalidReasons": [{"Message": "WebshopOrderId already exists"}]}
             self.mock_handler = lambda m, path, pl: (
@@ -2467,7 +2697,7 @@ if HAS_ODOO:
             )
             res = p.action_send_renewal_to_monta()
             self.assertEqual(res, "queued")
-            self.env.cr.postcommit.run()
+            self._run_postcommit()
             self.assertFalse(p.monta_pushed)
             self.assertEqual(p.monta_push_state, "error")
             self.assertIn("Mark this as an extra delivery to send it again.", p.monta_push_error or "")
@@ -2477,7 +2707,7 @@ if HAS_ODOO:
             p.write({"monta_is_extra_delivery": True})
             p.action_send_renewal_to_monta()
             self.assertEqual(p.monta_webshop_order_id, "QA-S2-002-EXTRA1")
-            self.env.cr.postcommit.run()
+            self._run_postcommit()
             self.assertTrue(p.monta_pushed)
             self.assertEqual(p.monta_push_state, "sent")
 

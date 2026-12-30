@@ -179,6 +179,9 @@ class MontaConfirmationRetry(models.Model):
                     if ok is True:
                         self.mark_resolved(picking, "outbound_push")
                         return True
+                    if picking.monta_push_state == "pending":
+                        self.mark_resolved(picking, "outbound_push")
+                        return True
                     return False
 
                 if self.operation_type == "shipment_confirm":
