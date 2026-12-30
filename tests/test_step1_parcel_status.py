@@ -2146,7 +2146,7 @@ if HAS_ODOO:
                 self.get_calls.append(url)
                 for suffix, resp in self.http_routes.items():
                     if url.endswith(suffix):
-                        return resp() if callable(resp) else resp
+                        return resp
                 return _http_response(self.default_status, {} if self.default_status != 404 else None)
 
             def fake_client_request(client_self, order, method, path, payload=None, headers=None):
@@ -2202,6 +2202,7 @@ if HAS_ODOO:
             if so:
                 group = self.env["procurement.group"].sudo().create({"name": ref, "sale_id": so.id})
                 vals["group_id"] = group.id
+                move_vals["group_id"] = group.id
             vals.update(extra)
             picking = self.env["stock.picking"].sudo().with_context(monta_skip_push=True).create(vals)
             picking.with_context(monta_skip_push=True).action_confirm()
