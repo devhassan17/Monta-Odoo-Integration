@@ -9,5 +9,6 @@ if _HAS_REAL_ODOO:
     from . import test_bun_and_stock_drift
 from . import test_step1_parcel_status
 from . import test_step2_no_double_renewals
+from . import test_step3_done_and_cancel
 
 

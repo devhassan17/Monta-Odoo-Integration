@@ -90,9 +90,20 @@ class MontaConfig(models.Model):
     )
     validate_only_on_monta_shipped = fields.Boolean(
         string="Validate Deliveries Only on Monta Shipped Confirmation",
-        default=True,
-        help="Keep Monta-pushed deliveries (including PNLMD/OUT subscription renewals) open at push time, "
-             "and validate them with Monta's actual shipped quantities and shipped timestamp once Monta reports Shipped.",
+        default=False,
+        help="When ON: keep all Monta-pushed deliveries (including subscription renewals) open at push time, "
+             "and validate them with Monta's actual shipped quantities and shipped timestamp once Monta reports Shipped. "
+             "When OFF: Deliveries are done when Monta has received the order, also when no parcel leaves.",
+    )
+    unshipped_alert_since = fields.Datetime(
+        string="Unshipped (>2 Business Days) Alert Baseline",
+        help="Daily alert for unshipped deliveries only counts deliveries pushed on or after this timestamp "
+             "(still capped to the last 30 days). Set automatically on first activation so old deliveries do not flood the first alert.",
+    )
+    unshipped_last_alert_date = fields.Date(
+        string="Last Daily Unshipped Alert Date",
+        readonly=True,
+        help="Warehouse date (YYYY-MM-DD) when the daily unshipped (>2 business days) internal alert was last sent.",
     )
     use_fixed_renewal_order_id = fields.Boolean(
         string="Fixed Renewal Order Number & Post-Commit Push",
@@ -141,7 +152,8 @@ class MontaConfig(models.Model):
         "config_id",
         "user_id",
         string="Alert Users (Supply Chain & Finance)",
-        help="Users notified via Odoo activities when SKU conflicts, unforecasted receipts, failed confirmations, or stock drift occur.",
+        domain="[('share', '=', False)]",
+        help="Internal users notified via Odoo activities when SKU conflicts, unforecasted receipts, failed confirmations, or stock drift occur.",
     )
     alert_emails = fields.Char(
         string="Alert Emails",
@@ -346,17 +358,40 @@ class MontaConfig(models.Model):
     # -------------------------
     # Alerting & SKU Primary helpers
     # -------------------------
+    def write(self, vals):
+        if vals.get("validate_only_on_monta_shipped") and "unshipped_alert_since" not in vals:
+            now = fields.Datetime.now()
+            for rec in self:
+                if not rec.unshipped_alert_since:
+                    super(MontaConfig, rec).write({"unshipped_alert_since": now})
+        return super(MontaConfig, self).write(vals)
+
+    def _monta_internal_alert_users(self):
+        """Return only active internal Odoo users from alert_user_ids (never portal/customer users)."""
+        cfg = self.get_singleton()
+        users = cfg.alert_user_ids
+        if not users:
+            return users
+        return users.filtered(
+            lambda u: bool(getattr(u, "active", True))
+            and not bool(getattr(u, "share", False))
+            and (not hasattr(u, "has_group") or u.has_group("base.group_user"))
+        )
+
     def notify_alert(self, subject, body_text, target_record=None):
         """
         Send non-blocking alert notifications (Odoo Todo activities + optional email)
-        to configured Supply Chain / Finance recipients. Never auto-adjusts stock.
+        to configured internal Supply Chain / Finance recipients. Never auto-adjusts stock,
+        never notifies portal/customer users.
         """
         cfg = self.get_singleton()
         from odoo.tools import html_escape
 
+        internal_users = cfg._monta_internal_alert_users()
+
         # 1. Create mail.activity on target_record if it inherits mail.activity.mixin
-        if target_record and hasattr(target_record, "activity_schedule") and cfg.alert_user_ids:
-            for user in cfg.alert_user_ids:
+        if target_record and hasattr(target_record, "activity_schedule") and internal_users:
+            for user in internal_users:
                 try:
                     with self.env.cr.savepoint():
                         existing = self.env["mail.activity"].sudo().search([
@@ -377,17 +412,18 @@ class MontaConfig(models.Model):
         elif target_record and hasattr(target_record, "message_post"):
             try:
                 with self.env.cr.savepoint():
-                    partner_ids = cfg.alert_user_ids.mapped("partner_id").ids if cfg.alert_user_ids else []
+                    partner_ids = internal_users.mapped("partner_id").ids if internal_users else []
                     target_record.sudo().message_post(
                         body=f"⚠️ <b>{html_escape(subject)}</b><br/>{html_escape(body_text or '')}",
                         partner_ids=partner_ids,
+                        subtype_xmlid="mail.mt_note",
                     )
             except Exception:
                 pass
 
-        # 2. Optional outbound email
+        # 2. Existing outbound email to internal alert users + configured alert_emails
         emails_raw = (cfg.alert_emails or "").strip()
-        user_emails = [u.email.strip() for u in cfg.alert_user_ids if u.email and u.email.strip()]
+        user_emails = [u.email.strip() for u in internal_users if u.email and u.email.strip()]
         extra_emails = [e.strip() for e in emails_raw.split(",") if e.strip()]
         all_emails = sorted(set(user_emails + extra_emails))
         if all_emails and "mail.mail" in self.env:

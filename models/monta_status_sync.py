@@ -78,42 +78,58 @@ def _split_open_and_other_pools(open_pool, other_pool, batch_limit):
     return open_pool[:take_open] + other_pool[:take_other]
 
 
-def _build_non_terminal_and_age_domain(now, enforce_age_limits=True):
+def _build_age_limits_domain(now, enforce_age_limits=True):
+    """Build age/not-found throttling domain (without status-group terminal filter)."""
+    if not enforce_age_limits:
+        return []
+    cutoff_60d = now - timedelta(days=60)
+    cutoff_180d = now - timedelta(days=180)
+    cutoff_24h = now - timedelta(hours=24)
+    return [
+        ("create_date", ">", cutoff_180d),
+        "|",
+        ("create_date", ">=", cutoff_60d),
+        "|",
+        ("monta_last_status_check", "=", False),
+        ("monta_last_status_check", "<=", cutoff_24h),
+        "|",
+        ("monta_not_found", "=", False),
+        "|",
+        ("create_date", ">=", cutoff_24h),
+        "|",
+        ("monta_last_status_check", "=", False),
+        ("monta_last_status_check", "<=", cutoff_24h),
+    ]
+
+
+def _build_non_terminal_and_age_domain(now, enforce_age_limits=True, include_open_delivered_returned=False):
     """
     Build domain tail that:
       - Explicitly includes empty monta_status_group (False/NULL) alongside
         groups not in ('delivered', 'returned', 'cancelled') — keeping
         'blocked' and 'error' in rotation.
+      - When include_open_delivered_returned=True (for open deliveries, state != 'done'):
+        keeps 'delivered' and 'returned' in rotation until closed in Odoo
+        (only excludes 'cancelled' when not waiting for cancel).
       - When enforce_age_limits=True:
           * Stops after 180 days.
           * Throttles records 60–180 days old to at most 1 check per 24 hours.
           * Throttles 'not found' records older than 24 hours to at most 1 check
             per 24 hours (orders younger than 24 hours may be checked every run).
     """
-    domain = [
-        "|",
-        ("monta_status_group", "=", False),
-        ("monta_status_group", "not in", list(MontaStatusNormalizer.TERMINAL_GROUPS)),
-    ]
-    if enforce_age_limits:
-        cutoff_60d = now - timedelta(days=60)
-        cutoff_180d = now - timedelta(days=180)
-        cutoff_24h = now - timedelta(hours=24)
-        domain.extend([
-            ("create_date", ">", cutoff_180d),
+    if include_open_delivered_returned:
+        domain = [
             "|",
-            ("create_date", ">=", cutoff_60d),
+            ("monta_status_group", "=", False),
+            ("monta_status_group", "!=", "cancelled"),
+        ]
+    else:
+        domain = [
             "|",
-            ("monta_last_status_check", "=", False),
-            ("monta_last_status_check", "<=", cutoff_24h),
-            "|",
-            ("monta_not_found", "=", False),
-            "|",
-            ("create_date", ">=", cutoff_24h),
-            "|",
-            ("monta_last_status_check", "=", False),
-            ("monta_last_status_check", "<=", cutoff_24h),
-        ])
+            ("monta_status_group", "=", False),
+            ("monta_status_group", "not in", list(MontaStatusNormalizer.TERMINAL_GROUPS)),
+        ]
+    domain.extend(_build_age_limits_domain(now, enforce_age_limits=enforce_age_limits))
     return domain
 
 
@@ -447,7 +463,19 @@ class SaleOrder(models.Model):
 
         remaining_pickings = Picking.sudo().search_count(
             Picking._monta_base_picking_sync_domain()
-            + _build_non_terminal_and_age_domain(now, enforce_age_limits=False)
+            + [
+                "|",
+                "&",
+                ("state", "!=", "done"),
+                "|",
+                ("monta_status_group", "=", False),
+                ("monta_status_group", "!=", "cancelled"),
+                "&",
+                ("state", "=", "done"),
+                "|",
+                ("monta_status_group", "=", False),
+                ("monta_status_group", "not in", list(MontaStatusNormalizer.TERMINAL_GROUPS)),
+            ]
         )
         message = _(
             "Checked %(checked)d, not found %(not_found)d, errors %(errors)d, remaining %(rem)d.",
@@ -717,9 +745,15 @@ class SaleOrder(models.Model):
                         }
                         base_pickings.write(vals_pick)
 
-                        if MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt):
+                        if group == "cancelled":
                             for picking in base_pickings:
                                 if picking.state not in ("done", "cancel"):
+                                    picking._monta_handle_status_cancelled_in_monta(ref)
+                        elif MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt):
+                            for picking in base_pickings:
+                                if picking.state not in ("done", "cancel"):
+                                    if getattr(picking, "monta_cancel_state", "none") == "pending":
+                                        picking._monta_handle_cancel_refused_already_shipped(ref)
                                     _logger.info("[Monta propagation] Closing base picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
                                     picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
 
@@ -819,11 +853,27 @@ class StockPicking(models.Model):
     @api.model
     def _monta_select_pickings_for_status_sync(self, batch_limit=200, enforce_age_limits=True, now=None):
         now = now or fields.Datetime.now()
-        common_domain = self._monta_base_picking_sync_domain() + _build_non_terminal_and_age_domain(
-            now, enforce_age_limits=enforce_age_limits
+        base = self._monta_base_picking_sync_domain()
+        # Open deliveries stay in the queue even when monta_status_group is 'delivered'
+        # or 'returned', until they are closed ('done'/'cancel') in Odoo.
+        open_domain = (
+            base
+            + [("state", "!=", "done")]
+            + _build_non_terminal_and_age_domain(
+                now,
+                enforce_age_limits=enforce_age_limits,
+                include_open_delivered_returned=True,
+            )
         )
-        open_domain = common_domain + [("state", "!=", "done")]
-        closed_domain = common_domain + [("state", "=", "done")]
+        closed_domain = (
+            base
+            + [("state", "=", "done")]
+            + _build_non_terminal_and_age_domain(
+                now,
+                enforce_age_limits=enforce_age_limits,
+                include_open_delivered_returned=False,
+            )
+        )
 
         open_pool = _search_priority_bucket(self, open_domain, batch_limit)
         closed_pool = _search_priority_bucket(self, closed_domain, batch_limit)
@@ -1073,7 +1123,11 @@ class StockPicking(models.Model):
                             vals_so["monta_delivery_message"] = meta.get("delivery_message")
                         picking.sale_id.with_context(skip_monta_write_hook=True).write(vals_so)
 
-                    if MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt) and picking.state not in ("done", "cancel"):
+                    if group == "cancelled" and picking.state not in ("done", "cancel"):
+                        picking._monta_handle_status_cancelled_in_monta(ref)
+                    elif MontaStatusNormalizer.should_close_delivery(group, shipped_dt=shipped_dt) and picking.state not in ("done", "cancel"):
+                        if getattr(picking, "monta_cancel_state", "none") == "pending":
+                            picking._monta_handle_cancel_refused_already_shipped(ref)
                         _logger.info("[Monta] Closing picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
                         picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
 

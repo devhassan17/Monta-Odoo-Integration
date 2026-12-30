@@ -589,8 +589,44 @@ class SaleOrder(models.Model):
         for order in self:
             if order.monta_bun_import:
                 continue
-            if order._is_company_allowed():
-                order._monta_delete(note="Cancelled")
+            # stock.picking.action_cancel() is the single source of truth for Monta cancellation.
+            # Correction 5: if the order is now cancelled while a delivery stayed open (refused or waiting
+            # for cancel in Monta), post a clear internal Log Note on the order.
+            open_outgoing = order.picking_ids.filtered(
+                lambda p: p.picking_type_code == "outgoing"
+                and not p.monta_bun_import
+                and p.state not in ("done", "cancel")
+            )
+            for p in open_outgoing:
+                try:
+                    if p.monta_cancel_state == "refused":
+                        order.message_post(
+                            body=(
+                                f"⚠️ Monta Integration: Order is cancelled, but delivery {p.name} still goes out "
+                                f"(Monta refused cancel: {p.monta_cancel_error or 'already being handled'})."
+                            ),
+                            subtype_xmlid="mail.mt_note",
+                        )
+                    elif p.monta_cancel_state == "pending" or p._monta_has_open_cancel_retry():
+                        order.message_post(
+                            body=f"⏳ Monta Integration: Order is cancelled, but delivery {p.name} waits for cancel in Monta.",
+                            subtype_xmlid="mail.mt_note",
+                        )
+                except Exception:
+                    _logger.exception("[Monta Cancel] Failed posting order-cancelled note on %s for %s", order.name, p.name)
+
+            # Legacy fallback ONLY when the SO had zero outgoing pickings and was pushed at SO level
+            has_any_outgoing = bool(order.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing"))
+            if not has_any_outgoing and order.monta_sync_state == "sent" and order._is_company_allowed():
+                try:
+                    status, body = order._monta_delete(note="Cancelled")
+                    if not (isinstance(status, int) and (200 <= status < 300 or status == 404)):
+                        order.message_post(
+                            body=f"⚠️ Monta Integration: Order cancel returned HTTP {status}: {body}",
+                            subtype_xmlid="mail.mt_note",
+                        )
+                except Exception as exc:
+                    _logger.warning("[Monta Cancel] Legacy SO-level delete failed for %s: %s", order.name, exc)
         return res
 
     # ---------------------------------------------------------------------

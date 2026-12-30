@@ -322,19 +322,28 @@ class _SimCursor:
         sql_low = " ".join(str(sql).lower().split())
         params = params or ()
         self._last_rows = []
-        if "for update nowait" in sql_low and "stock_picking" in sql_low:
+        if ("for update nowait" in sql_low or "for no key update" in sql_low) and "stock_picking" in sql_low:
             pid = params[0]
             self._db.row_lock_calls.append(pid)
             if pid in self._db.locked_picking_ids:
                 raise RuntimeError(f"could not obtain lock on row in relation stock_picking (id={pid})")
             rec = self._state.get("stock.picking", {}).get(pid)
             if rec:
-                self._last_rows = [(
-                    rec.get("state"),
-                    rec.get("monta_pushed", False),
-                    rec.get("monta_push_state", "none"),
-                    rec.get("monta_webshop_order_id", False),
-                )]
+                if "monta_cancel_state" in sql_low:
+                    self._last_rows = [(
+                        rec.get("state"),
+                        rec.get("monta_pushed", False),
+                        rec.get("monta_push_state", "none"),
+                        rec.get("monta_cancel_state", "none"),
+                        rec.get("monta_webshop_order_id", False),
+                    )]
+                else:
+                    self._last_rows = [(
+                        rec.get("state"),
+                        rec.get("monta_pushed", False),
+                        rec.get("monta_push_state", "none"),
+                        rec.get("monta_webshop_order_id", False),
+                    )]
         elif "pg_try_advisory_xact_lock" in sql_low:
             key = params[0]
             self._db.advisory_lock_calls.append(("try", key))
@@ -994,6 +1003,7 @@ if not HAS_ODOO:
         record_failure = RealRetry.record_failure
         mark_resolved = RealRetry.mark_resolved
         _execute_single_retry = RealRetry._execute_single_retry
+        process_due_cancel_retries = RealRetry.process_due_cancel_retries
         process_due_retries = RealRetry.process_due_retries
 
     class _SimOutboundSvc(_SimRecordSet):
@@ -1154,6 +1164,9 @@ if not HAS_ODOO:
             "monta_push_attempts": True,
             "monta_push_next_retry_at": True,
             "monta_push_last_error_kind": True,
+            "monta_cancel_state": True,
+            "monta_cancel_error": True,
+            "monta_cancel_requested_at": True,
             "create_date": True,
         }
 
@@ -1176,6 +1189,9 @@ if not HAS_ODOO:
                 "monta_push_attempts": 0,
                 "monta_push_next_retry_at": False,
                 "monta_push_last_error_kind": False,
+                "monta_cancel_state": "none",
+                "monta_cancel_error": False,
+                "monta_cancel_requested_at": False,
             }
 
         def create(self, vals):

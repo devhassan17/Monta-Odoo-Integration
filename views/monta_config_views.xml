@@ -86,6 +86,8 @@
                             <field name="alert_emails" placeholder="finance@moyeecoffee.com, supplychain@moyeecoffee.com"/>
                             <field name="stock_diff_pct_threshold"/>
                             <field name="stock_diff_eur_threshold"/>
+                            <field name="unshipped_alert_since"/>
+                            <field name="unshipped_last_alert_date" readonly="1"/>
                             <button name="action_auto_assign_primary_skus"
                                     type="object"
                                     string="Auto-Mark 1-to-1 SKUs as Primary"

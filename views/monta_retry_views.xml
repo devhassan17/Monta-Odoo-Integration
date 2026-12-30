@@ -130,6 +130,43 @@ action = model.action_open_shipped_open_24h_pickings()
         </field>
     </record>
 
+    <!-- Sent to Monta, Not Shipped After 2 Business Days (Last 30 Days, Open + Done) -->
+    <record id="view_monta_unshipped_2d_list" model="ir.ui.view">
+        <field name="name">stock.picking.monta.unshipped.2d.list</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <list string="Sent to Monta, Not Shipped After 2 Days" create="0" default_order="monta_last_push asc"
+                  decoration-danger="state == 'done'"
+                  decoration-warning="state != 'done'">
+                <field name="name" string="Delivery"/>
+                <field name="sale_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID"/>
+                <field name="monta_last_push" string="Sent to Monta"/>
+                <field name="monta_status" string="Monta Status"/>
+                <field name="monta_status_group" string="Status Group" optional="show"/>
+                <field name="monta_last_status_check" string="Last Check"/>
+                <field name="state" widget="badge"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_server_monta_unshipped_2d" model="ir.actions.server">
+        <field name="name">Sent to Monta, Not Shipped After 2 Days</field>
+        <field name="model_id" ref="stock.model_stock_picking"/>
+        <field name="state">code</field>
+        <field name="code">
+action = model.action_open_unshipped_2d_pickings()
+        </field>
+    </record>
+
+    <menuitem id="menu_monta_unshipped_2d"
+              name="Not Shipped (&gt;2 Days)"
+              parent="monta_menu_root"
+              action="action_server_monta_unshipped_2d"
+              sequence="24"
+              groups="base.group_user"/>
+
     <menuitem id="menu_monta_shipped_open_24h"
               name="Shipped, Open &gt;24h"
               parent="monta_menu_root"

@@ -4,8 +4,12 @@ import json
 import logging
 import re
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 from odoo import SUPERUSER_ID, api, fields, models, tools, _
 
@@ -13,6 +17,18 @@ _logger = logging.getLogger(__name__)
 
 _EXTRA_SUFFIX_RE = re.compile(r"-EXTRA(\d+)$", re.IGNORECASE)
 _COPY_EXTRA_HINT = "Mark this as an extra delivery to send it again."
+_DAILY_UNSHIPPED_ACTIVITY_SUMMARY = "Monta: Sent deliveries not shipped after 2 business days"
+_CANCEL_NOT_VERIFIED_MARKERS = (
+    "not yet verified",
+    "not verified",
+    "nog niet geverifieerd",
+)
+_CANCEL_ALREADY_CANCELLED_MARKERS = (
+    "already cancelled",
+    "already canceled",
+    "reeds geannuleerd",
+    "al geannuleerd",
+)
 
 
 def _monta_lock_key_int64(tag, value):
@@ -25,7 +41,31 @@ class StockPicking(models.Model):
 
     monta_pushed = fields.Boolean(string="Pushed to Monta", default=False, copy=False)
     monta_webshop_order_id = fields.Char(string="Monta Webshop Order ID", copy=False, index=True)
-    monta_last_push = fields.Datetime(string="Monta Last Push", copy=False)
+    monta_last_push = fields.Datetime(string="Monta Last Push", copy=False, index=True)
+    monta_cancel_state = fields.Selection(
+        selection=[
+            ("none", "Not Cancelled"),
+            ("pending", "Waiting for Cancel in Monta"),
+            ("cancelled", "Cancelled in Monta"),
+            ("refused", "Cancel Refused by Monta"),
+        ],
+        string="Monta Cancel State",
+        default="none",
+        copy=False,
+        index=True,
+    )
+    monta_cancel_error = fields.Text(
+        string="Monta Cancel Error",
+        copy=False,
+    )
+    monta_cancel_requested_at = fields.Datetime(
+        string="Monta Cancel Requested At",
+        copy=False,
+    )
+    monta_last_stock_alert_date = fields.Date(
+        string="Last Monta Low-Stock Alert Date",
+        copy=False,
+    )
     monta_renewal_invoice_id = fields.Many2one(
         comodel_name="account.move",
         string="Monta Renewal Invoice",
@@ -257,6 +297,218 @@ class StockPicking(models.Model):
             "target": "current",
         }
 
+    @api.model
+    def _monta_get_warehouse_tz(self, cfg=None):
+        tz_name = ((cfg.warehouse_tz if cfg else None) or "Europe/Amsterdam").strip() or "Europe/Amsterdam"
+        if ZoneInfo is not None:
+            try:
+                return ZoneInfo(tz_name)
+            except Exception:
+                pass
+        try:
+            import pytz
+            return pytz.timezone(tz_name)
+        except Exception:
+            return timezone.utc
+
+    @api.model
+    def _monta_today_in_warehouse_tz(self, cfg=None, now=None):
+        now = now or fields.Datetime.now()
+        if isinstance(now, str):
+            now = fields.Datetime.from_string(now)
+        tz = self._monta_get_warehouse_tz(cfg=cfg)
+        utc_dt = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        return utc_dt.astimezone(tz).date()
+
+    @api.model
+    def _monta_subtract_business_days(self, now, business_days=2, cfg=None):
+        """
+        Subtract ``business_days`` Mon–Fri working days from UTC-naive ``now`` in the
+        warehouse timezone (Europe/Amsterdam) and return a UTC-naive datetime.
+        Weekends (Sat/Sun) do not count as working days: a timestamp falling on
+        Saturday or Sunday is clamped to Saturday 00:00 (end of Friday) before stepping back.
+        """
+        if isinstance(now, str):
+            now = fields.Datetime.from_string(now)
+        tz = self._monta_get_warehouse_tz(cfg=cfg)
+        utc_dt = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        local_dt = utc_dt.astimezone(tz)
+
+        # If currently on Saturday (5) or Sunday (6), clamp to end of Friday (Saturday 00:00)
+        if local_dt.weekday() == 5:
+            local_dt = local_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif local_dt.weekday() == 6:
+            local_dt = (local_dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+        remaining = max(0, int(business_days or 0))
+        while remaining > 0:
+            local_dt -= timedelta(days=1)
+            if local_dt.weekday() < 5:
+                remaining -= 1
+
+        return local_dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+    @api.model
+    def _monta_unshipped_2d_domain(self, now=None, use_alert_baseline=False):
+        """
+        Domain for deliveries sent to Monta (monta_pushed=True, including 'done' deliveries
+        created while validate_only_on_monta_shipped is OFF) with no shipped/cancelled
+        Monta status group after 2 business days from monta_last_push.
+        - List view (use_alert_baseline=False): last 30 days.
+        - Daily alert (use_alert_baseline=True): last 30 days AND >= cfg.unshipped_alert_since.
+        """
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        now = now or fields.Datetime.now()
+        if isinstance(now, str):
+            now = fields.Datetime.from_string(now)
+
+        cutoff_2bd = self._monta_subtract_business_days(now, business_days=2, cfg=cfg)
+        floor_dt = now - timedelta(days=30)
+        if use_alert_baseline and cfg and cfg.unshipped_alert_since:
+            baseline = cfg.unshipped_alert_since
+            if isinstance(baseline, str):
+                baseline = fields.Datetime.from_string(baseline)
+            if baseline > floor_dt:
+                floor_dt = baseline
+
+        return [
+            ("picking_type_code", "=", "outgoing"),
+            ("monta_bun_import", "=", False),
+            ("state", "!=", "cancel"),
+            ("monta_pushed", "=", True),
+            ("monta_last_push", "!=", False),
+            ("monta_last_push", "<=", cutoff_2bd),
+            ("monta_last_push", ">=", floor_dt),
+            "|",
+            ("monta_status_group", "=", False),
+            ("monta_status_group", "not in", ["in_transit", "pickup_ready", "delivered", "returned", "cancelled"]),
+        ]
+
+    @api.model
+    def action_open_unshipped_2d_pickings(self):
+        """Open list of deliveries sent to Monta but not shipped after 2 business days (last 30 days)."""
+        domain = self._monta_unshipped_2d_domain(use_alert_baseline=False)
+        view = self.env.ref("Monta-Odoo-Integration.view_monta_unshipped_2d_list", raise_if_not_found=False)
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Sent to Monta, Not Shipped After 2 Days"),
+            "res_model": "stock.picking",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": domain,
+            "target": "current",
+        }
+
+    @api.model
+    def _cron_monta_alert_unshipped_2d(self, now=None):
+        """
+        Daily internal alert for deliveries sent to Monta that have not shipped after
+        2 business days.
+        - Uses cfg.unshipped_alert_since baseline so old deliveries never flood the first alert.
+        - Internal users only (never portal/customer users), NO emails added.
+        - Creates ONE Odoo To-Do activity per internal user (updates yesterday's open
+          activity instead of creating a second one).
+        - Runs at most once per warehouse day.
+        """
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if not cfg or not cfg.enabled:
+            return 0
+
+        now = now or fields.Datetime.now()
+        if isinstance(now, str):
+            now = fields.Datetime.from_string(now)
+        today = self._monta_today_in_warehouse_tz(cfg=cfg, now=now)
+
+        if cfg.unshipped_last_alert_date and cfg.unshipped_last_alert_date == today:
+            return 0
+
+        if not self._monta_try_advisory_xact_lock("monta_unshipped_daily_alert", today.isoformat()):
+            return 0
+
+        # Initialize baseline on very first run so historical open/done deliveries do not flood
+        if not cfg.unshipped_alert_since:
+            cfg.sudo().write({
+                "unshipped_alert_since": now,
+                "unshipped_last_alert_date": today,
+            })
+            return 0
+
+        pickings = self.sudo().search(
+            self._monta_unshipped_2d_domain(now=now, use_alert_baseline=True),
+            order="monta_last_push asc, id asc",
+        )
+        count = len(pickings)
+        if count <= 0:
+            return 0
+
+        from odoo.tools import html_escape
+
+        sample_rows = []
+        for p in pickings[:20]:
+            order_label = p.sale_id.name if p.sale_id else "-"
+            cust_label = p.partner_id.name if p.partner_id else "-"
+            sent_str = fields.Datetime.to_string(p.monta_last_push) if p.monta_last_push else "-"
+            status_label = p.monta_status or "Unknown"
+            sample_rows.append(
+                f"<li>{html_escape(p.name)} ({html_escape(order_label)} — {html_escape(cust_label)}): "
+                f"sent {html_escape(sent_str)}, status: {html_escape(status_label)}</li>"
+            )
+        extra_note = f"<p>… and {count - 20} more.</p>" if count > 20 else ""
+        note_html = (
+            f"<p><strong>{count}</strong> delivery(ies) sent to Monta have not shipped after 2 business days "
+            f"(checked {html_escape(today.isoformat())}).</p>"
+            f"<p>Open <em>Monta → Not Shipped (&gt;2 Days)</em> to review them.</p>"
+            f"<ul>{''.join(sample_rows)}</ul>{extra_note}"
+        )
+
+        internal_users = cfg._monta_internal_alert_users()
+        Activity = self.env["mail.activity"].sudo()
+        for user in internal_users:
+            partner = getattr(user, "partner_id", False)
+            if not partner:
+                continue
+            try:
+                with self.env.cr.savepoint():
+                    existing = Activity.search([
+                        ("res_model", "=", "res.partner"),
+                        ("res_id", "=", partner.id),
+                        ("user_id", "=", user.id),
+                        ("summary", "=", _DAILY_UNSHIPPED_ACTIVITY_SUMMARY),
+                    ], limit=1)
+                    if existing:
+                        existing.write({
+                            "note": note_html,
+                            "date_deadline": today,
+                        })
+                    elif hasattr(partner, "activity_schedule"):
+                        partner.sudo().activity_schedule(
+                            "mail.mail_activity_data_todo",
+                            user_id=user.id,
+                            summary=_DAILY_UNSHIPPED_ACTIVITY_SUMMARY,
+                            date_deadline=today,
+                            note=note_html,
+                        )
+            except Exception:
+                _logger.exception("[Monta] Failed scheduling daily unshipped activity for user %s", user.id)
+
+        cfg.sudo().write({"unshipped_last_alert_date": today})
+        if "monta.sale.log" in self.env:
+            try:
+                self.env["monta.sale.log"].sudo().log_event(
+                    name=f"Daily Unshipped (>2 Business Days) Alert: {count} delivery(ies)",
+                    payload={
+                        "date": today.isoformat(),
+                        "count": count,
+                        "sample_pickings": pickings[:20].mapped("name"),
+                        "notified_internal_users": internal_users.mapped("login") if internal_users else [],
+                    },
+                    level="info",
+                    category="unshipped_2d_alert",
+                )
+            except Exception:
+                pass
+        return count
+
     def _monta_log_not_sent_reason(self, reason):
         """Helper to post plain text chatter logs on picking and Sales Order when skipped/blocked."""
         self.ensure_one()
@@ -283,6 +535,9 @@ class StockPicking(models.Model):
             return False
         if self.state in ('cancel', 'done'):
             _logger.debug("[Monta Eligible] %s: state=%s -- skip.", self.name, self.state)
+            return False
+        if self.monta_cancel_state in ('pending', 'cancelled'):
+            _logger.info("[Monta Eligible] %s: cancel state=%s -- never push.", self.name, self.monta_cancel_state)
             return False
         if not self.sale_id:
             _logger.debug("[Monta Eligible] %s: no sale_id -- skip.", self.name)
@@ -1047,7 +1302,12 @@ class StockPicking(models.Model):
 
         if shortages:
             err = f"Cannot auto-validate shipped picking {self.name} ({ref}) — insufficient stock: " + "; ".join(shortages)
-            self.sudo().write({"monta_confirm_error": err})
+            today_wh = self._monta_today_in_warehouse_tz(cfg=cfg)
+            should_alert_today = (self.monta_last_stock_alert_date != today_wh)
+            shortage_vals = {"monta_confirm_error": err}
+            if should_alert_today:
+                shortage_vals["monta_last_stock_alert_date"] = today_wh
+            self.sudo().write(shortage_vals)
             Log.log_event(
                 name=f"Shipped Picking Validation Blocked [{self.name}]",
                 payload={"picking": self.name, "monta_ref": ref, "shortages": shortages},
@@ -1056,6 +1316,12 @@ class StockPicking(models.Model):
                 picking=self,
                 category="shipment_confirm",
             )
+            if should_alert_today and cfg:
+                cfg.notify_alert(
+                    subject=f"Low Stock Blocking Delivery Close: {self.name}",
+                    body_text=err,
+                    target_record=self,
+                )
             if "monta.confirmation.retry" in self.env:
                 self.env["monta.confirmation.retry"].sudo().record_failure(
                     picking=self,
@@ -1063,6 +1329,7 @@ class StockPicking(models.Model):
                     monta_ref=ref,
                     error_message=err,
                     payload={"meta": meta},
+                    skip_alert=True,
                 )
             return False
 
@@ -1096,6 +1363,7 @@ class StockPicking(models.Model):
                 self.sudo().write({
                     "date_done": shipped_dt,
                     "monta_confirm_error": False,
+                    "monta_last_stock_alert_date": False,
                 })
                 self.move_ids.filtered(lambda m: m.state == "done").sudo().write({"date": shipped_dt})
                 if self.move_line_ids:
@@ -1135,15 +1403,18 @@ class StockPicking(models.Model):
 
     def _monta_acquire_picking_row_lock(self):
         """
-        Acquire FOR UPDATE NOWAIT on this picking row inside a savepoint.
-        Returns (acquired_bool, fresh_state, fresh_pushed, fresh_push_state, fresh_wid).
+        Acquire FOR NO KEY UPDATE NOWAIT on this picking row inside a savepoint.
+        Using FOR NO KEY UPDATE preserves full mutual exclusion against concurrent
+        push/cancel/updates on stock_picking without blocking FK inserts into
+        monta.confirmation.retry or monta.sale.log.
+        Returns (acquired_bool, fresh_state, fresh_pushed, fresh_push_state, fresh_cancel_state, fresh_wid).
         """
         self.ensure_one()
         try:
             with self.env.cr.savepoint():
                 self.env.cr.execute(
-                    "SELECT state, monta_pushed, monta_push_state, monta_webshop_order_id "
-                    "FROM stock_picking WHERE id = %s FOR UPDATE NOWAIT",
+                    "SELECT state, monta_pushed, monta_push_state, monta_cancel_state, monta_webshop_order_id "
+                    "FROM stock_picking WHERE id = %s FOR NO KEY UPDATE NOWAIT",
                     (self.id,),
                 )
                 row = self.env.cr.fetchone()
@@ -1152,11 +1423,89 @@ class StockPicking(models.Model):
                 "[Monta Push Lock] Picking %s (id=%s) is locked by another job: %s",
                 self.name, self.id, exc,
             )
-            return False, None, None, None, None
+            return False, None, None, None, None, None
 
         if not row:
-            return False, None, None, None, None
-        return True, row[0], bool(row[1]), row[2], row[3]
+            return False, None, None, None, None, None
+        if len(row) >= 5:
+            return True, row[0], bool(row[1]), row[2], row[3] or "none", row[4]
+        # Fallback for 4-column legacy mock cursors
+        return True, row[0], bool(row[1]), row[2], (self.monta_cancel_state or "none"), row[3]
+
+    def _monta_acquire_picking_cancel_lock(self, lock_timeout_ms=5000):
+        """
+        Try to acquire FOR NO KEY UPDATE on this picking with a bounded lock_timeout.
+        Handles BOTH lock_timeout (55P03) AND REPEATABLE READ SerializationFailure
+        ('could not serialize access due to concurrent update', 40001).
+        Always resets lock_timeout afterwards because SET LOCAL persists for the
+        entire transaction when a savepoint succeeds.
+        Returns (acquired_bool, db_state, db_pushed, db_push_state, db_cancel_state, db_wid, reason).
+        """
+        self.ensure_one()
+        prev_timeout = None
+        try:
+            with self.env.cr.savepoint():
+                self.env.cr.execute("SHOW lock_timeout")
+                r = self.env.cr.fetchone()
+                if r and r[0] is not None:
+                    prev_timeout = str(r[0])
+        except Exception:
+            prev_timeout = None
+
+        timeout_val = f"{max(1, int(lock_timeout_ms))}ms"
+        acquired = False
+        row = None
+        fail_reason = None
+        try:
+            with self.env.cr.savepoint():
+                self.env.cr.execute("SET LOCAL lock_timeout = %s", (timeout_val,))
+                self.env.cr.execute(
+                    "SELECT state, monta_pushed, monta_push_state, monta_cancel_state, monta_webshop_order_id "
+                    "FROM stock_picking WHERE id = %s FOR NO KEY UPDATE",
+                    (self.id,),
+                )
+                row = self.env.cr.fetchone()
+                acquired = True
+        except Exception as exc:
+            pgcode = getattr(exc, "pgcode", None)
+            msg_low = str(exc).lower()
+            if pgcode == "40001" or "could not serialize access" in msg_low:
+                fail_reason = "concurrent_update"
+            elif pgcode == "55P03" or "lock timeout" in msg_low or "could not obtain lock" in msg_low:
+                fail_reason = "lock_timeout"
+            else:
+                fail_reason = f"lock_error: {exc}"
+            _logger.info(
+                "[Monta Cancel Lock] Picking %s (id=%s) could not lock (%s): %s",
+                self.name, self.id, fail_reason, exc,
+            )
+        finally:
+            try:
+                with self.env.cr.savepoint():
+                    if prev_timeout is not None:
+                        self.env.cr.execute("SET LOCAL lock_timeout = %s", (prev_timeout,))
+                    else:
+                        self.env.cr.execute("SET LOCAL lock_timeout = '0'")
+            except Exception:
+                pass
+
+        if not acquired or not row:
+            return False, None, None, None, None, None, (fail_reason or "not_found")
+        if len(row) >= 5:
+            return True, row[0], bool(row[1]), row[2], row[3] or "none", row[4], None
+        return True, row[0], bool(row[1]), row[2], (self.monta_cancel_state or "none"), row[3], None
+
+    def _monta_has_open_cancel_retry(self):
+        self.ensure_one()
+        if "monta.confirmation.retry" not in self.env:
+            return False
+        return bool(
+            self.env["monta.confirmation.retry"].sudo().search([
+                ("picking_id", "=", self.id),
+                ("operation_type", "=", "outbound_cancel"),
+                ("state", "=", "pending"),
+            ], limit=1)
+        )
 
     def _monta_try_advisory_xact_lock(self, tag, value):
         """Non-blocking transaction-scoped PostgreSQL advisory lock."""
@@ -1395,15 +1744,7 @@ class StockPicking(models.Model):
         if sale_order:
             sale_order.message_post(body=msg_success)
 
-        is_renewal_picking = is_renewal or is_sub or ("Subscription Renewal" in (self.origin or ""))
-        from_monta_loc = bool(
-            cfg and cfg.bun_location_id and self.location_id.id == cfg.bun_location_id.id
-        )
-        defer_validation = bool(
-            (cfg and cfg.validate_only_on_monta_shipped)
-            or is_renewal_picking
-            or from_monta_loc
-        )
+        defer_validation = bool(cfg and cfg.validate_only_on_monta_shipped)
         if defer_validation:
             _logger.info(
                 "[Monta] Deferring validation of %s until Monta confirms Shipped status.",
@@ -1568,8 +1909,11 @@ class StockPicking(models.Model):
     @api.model
     def _cron_monta_process_pending_pushes(self, limit=50):
         """
-        Recovery cron: finishes deliveries stuck in monta_push_state='pending'
-        (server stopped between commit and send, or transient POST/GET failure).
+        Recovery cron (every 5 minutes):
+          1. FIRST processes due outbound_cancel and outbound_cancel_verify retries so
+             waiting cancels run before any pending push can send a parcel out.
+          2. THEN finishes deliveries stuck in monta_push_state='pending'
+             (excluding any delivery with a cancel request).
         Handles at most 50 per run, and finishes pending deliveries even if
         use_fixed_renewal_order_id was turned OFF in the meantime.
         """
@@ -1578,6 +1922,14 @@ class StockPicking(models.Model):
             return 0
 
         cap = min(max(1, int(limit or 50)), 50)
+
+        # 1. Process waiting cancels & post-timeout 404 re-checks FIRST
+        if "monta.confirmation.retry" in self.env:
+            try:
+                self.env["monta.confirmation.retry"].sudo().process_due_cancel_retries(limit=cap)
+            except Exception:
+                _logger.exception("[Monta Pending Cron] Error processing due cancel retries")
+
         now = fields.Datetime.now()
         cutoff = now - timedelta(minutes=2)
         pending = self.sudo().search(
@@ -1586,6 +1938,9 @@ class StockPicking(models.Model):
                 ("monta_bun_import", "=", False),
                 ("monta_pushed", "=", False),
                 ("monta_push_state", "=", "pending"),
+                "|",
+                ("monta_cancel_state", "=", False),
+                ("monta_cancel_state", "=", "none"),
                 ("state", "not in", ("done", "cancel")),
                 "|",
                 "&",
@@ -1628,12 +1983,18 @@ class StockPicking(models.Model):
         )
 
         # Acquire non-blocking row lock on this picking before any HTTP call
-        acquired, db_state, db_pushed, db_push_state, _db_wid = self._monta_acquire_picking_row_lock()
+        acquired, db_state, db_pushed, db_push_state, db_cancel_state, _db_wid = self._monta_acquire_picking_row_lock()
         if not acquired:
             return False
         if db_pushed:
             return True
         if db_state in ("done", "cancel"):
+            return False
+        if db_cancel_state in ("pending", "cancelled") or self._monta_has_open_cancel_retry():
+            _logger.info(
+                "[Monta Push] Aborting push for %s — delivery has an active cancel request (cancel_state=%s).",
+                self.name, db_cancel_state,
+            )
             return False
 
         if db_push_state == "pending":
@@ -1948,21 +2309,733 @@ class StockPicking(models.Model):
                 picking_ctx.action_push_to_monta()
         return res
 
-    def action_cancel(self):
-        res = super(StockPicking, self).action_cancel()
-        for picking in self:
-            if picking.monta_bun_import or (picking.sale_id and picking.sale_id.monta_bun_import):
-                continue
-            if picking.monta_pushed:
-                # Attempt to cancel in Monta if pushed
+    @api.model
+    def _monta_classify_cancel_response(self, status, body):
+        """
+        Classify Monta's response to DELETE /order/{webshop_id}:
+          - 'accepted'         : 2xx, or 400/409 saying already cancelled
+          - 'not_found'        : 404
+          - 'not_yet_verified' : 400/409/422 saying 'Order is not yet verified' or code 42
+          - 'transient'        : timeout/network (status 0, not local Blocked guard), 429, 5xx, 401/403
+          - 'refused'          : any other 4xx (already picked/packed/shipped/handled) or local guard
+        Returns (kind, readable_reason).
+        """
+        if isinstance(status, int) and 200 <= status < 300:
+            return "accepted", f"HTTP {status}"
+        if status == 404:
+            return "not_found", "Order not found in Monta (HTTP 404)."
+
+        messages = []
+        codes = set()
+        if isinstance(body, dict):
+            for k in ("Message", "message", "Error", "error", "Description", "description", "note", "raw"):
+                v = body.get(k)
+                if v:
+                    messages.append(str(v))
+            for ck in ("Code", "code", "ErrorCode", "errorCode"):
+                cv = body.get(ck)
+                if cv is not None:
+                    try:
+                        codes.add(int(cv))
+                    except (TypeError, ValueError):
+                        pass
+            for list_key in ("OrderInvalidReasons", "Errors", "errors"):
+                items = body.get(list_key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            im = item.get("Message") or item.get("message") or item.get("Description")
+                            if im:
+                                messages.append(str(im))
+                            for ck in ("Code", "code", "ErrorCode", "errorCode"):
+                                cv = item.get(ck)
+                                if cv is not None:
+                                    try:
+                                        codes.add(int(cv))
+                                    except (TypeError, ValueError):
+                                        pass
+                        elif item:
+                            messages.append(str(item))
+        elif body:
+            messages.append(str(body))
+
+        combined = "; ".join(messages).strip()
+        low = combined.lower()
+        reason = f"HTTP {status}: {combined}" if combined else f"HTTP {status}"
+
+        if status in (400, 409, 422):
+            if any(m in low for m in _CANCEL_ALREADY_CANCELLED_MARKERS):
+                return "accepted", reason
+            if any(m in low for m in _CANCEL_NOT_VERIFIED_MARKERS) or 42 in codes:
+                return "not_yet_verified", reason
+
+        if status in (401, 403, 429) or (isinstance(status, int) and status >= 500):
+            return "transient", reason
+        if not status:
+            if isinstance(body, dict):
+                note = str(body.get("note") or "")
+                err = str(body.get("error") or "").lower()
+                if note.startswith("Blocked:") or "not configured" in err:
+                    return "refused", reason
+            return "transient", reason or "No response / timeout from Monta"
+
+        return "refused", reason
+
+    def _monta_post_internal_note(self, body, include_so=True):
+        """Post an internal-only Log Note (subtype_xmlid='mail.mt_note') — never emails customers."""
+        self.ensure_one()
+        try:
+            with self.env.cr.savepoint():
+                self.message_post(body=body, subtype_xmlid="mail.mt_note")
+        except Exception:
+            _logger.exception("[Monta] Failed posting internal note on picking %s", self.name)
+        if include_so and self.sale_id:
+            try:
+                with self.env.cr.savepoint():
+                    self.sale_id.message_post(body=body, subtype_xmlid="mail.mt_note")
+            except Exception:
+                _logger.exception("[Monta] Failed posting internal note on SO %s", self.sale_id.name)
+
+    def _monta_had_timeout_push(self, db_pushed=False, db_push_state=None):
+        self.ensure_one()
+        if db_pushed:
+            return False
+        pstate = db_push_state if db_push_state is not None else self.monta_push_state
+        if pstate != "pending":
+            return False
+        kind = (self.monta_push_last_error_kind or "").lower()
+        err = (self.monta_push_error or "").lower()
+        return bool(
+            int(self.monta_push_attempts or 0) > 0
+            or "timeout" in kind
+            or "timeout" in err
+            or "timed out" in err
+        )
+
+    def _monta_queue_cancel_retry_without_picking_write(self, webshop_id, reason):
+        """
+        Called when action_cancel() hits lock_timeout or REPEATABLE READ
+        SerializationFailure ('could not serialize access due to concurrent update').
+        NEVER writes on self (stock_picking); creates an open outbound_cancel retry
+        so the cron cancels in a fresh cursor.
+        """
+        self.ensure_one()
+        now = fields.Datetime.now()
+        wid = webshop_id or self.monta_webshop_order_id or self.name
+        if "monta.confirmation.retry" in self.env:
+            try:
+                with self.env.cr.savepoint():
+                    self.env["monta.confirmation.retry"].sudo().record_failure(
+                        picking=self,
+                        operation_type="outbound_cancel",
+                        monta_ref=wid,
+                        error_message=f"Deferred cancel due to concurrent push ({reason}); will cancel in fresh cursor.",
+                        payload={"webshop_order_id": wid, "reason": reason},
+                        next_retry_at=now,
+                        skip_alert=True,
+                    )
+            except Exception:
+                _logger.exception("[Monta Cancel] Failed queuing outbound_cancel retry for %s", self.name)
+        if "monta.sale.log" in self.env:
+            try:
+                with self.env.cr.savepoint():
+                    self.env["monta.sale.log"].sudo().log_event(
+                        name=f"Cancel Queued (Concurrent Push) [{self.name}]",
+                        payload={"picking": self.name, "webshop_order_id": wid, "reason": reason},
+                        level="info",
+                        sale_order=self.sale_id,
+                        picking=self,
+                        category="outbound_cancel",
+                    )
+            except Exception:
+                pass
+        if self.sale_id and self.sale_id.state == "cancel":
+            try:
+                with self.env.cr.savepoint():
+                    self.sale_id.message_post(
+                        body=f"⏳ Monta Integration: Order is cancelled, but delivery {self.name} waits for cancel in Monta.",
+                        subtype_xmlid="mail.mt_note",
+                    )
+            except Exception:
+                pass
+
+    def _monta_send_cancel_request(self, webshop_id, note="Delivery Cancelled in Odoo"):
+        self.ensure_one()
+        headers = {"Content-Type": "application/json-patch+json", "Accept": "application/json"}
+        path = f"/order/{quote(str(webshop_id), safe='')}"
+        try:
+            if self.sale_id:
+                return self.sale_id._monta_request("DELETE", path, {"Note": note}, headers=headers)
+            from ..services.monta_client import MontaClient
+            client = MontaClient(self.env, company=self.company_id)
+            return client.request(None, "DELETE", path, payload={"Note": note}, headers=headers)
+        except Exception as exc:
+            return 0, {"error": str(exc)}
+
+    def _monta_apply_cancel_outcome(
+        self,
+        webshop_id,
+        status,
+        body,
+        had_timeout_push=False,
+        from_retry=False,
+    ):
+        """
+        Apply the result of DELETE /order/{webshop_id}.
+        Returns True if the cancel reached a final outcome (cancelled in Odoo OR refused),
+        False if still waiting for cancel in Monta ('pending').
+        """
+        self.ensure_one()
+        kind, reason = self._monta_classify_cancel_response(status, body)
+        now = fields.Datetime.now()
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id) or self.env["monta.config"].sudo().get_singleton()
+        Log = self.env["monta.sale.log"].sudo() if "monta.sale.log" in self.env else None
+        Retry = self.env["monta.confirmation.retry"].sudo() if "monta.confirmation.retry" in self.env else None
+
+        if kind in ("accepted", "not_found"):
+            if self.state not in ("done", "cancel"):
+                super(StockPicking, self).action_cancel()
+            write_vals = {
+                "monta_cancel_state": "cancelled",
+                "monta_cancel_error": False,
+                "monta_cancel_requested_at": self.monta_cancel_requested_at or now,
+            }
+            if self.monta_push_state == "pending":
+                write_vals.update({
+                    "monta_push_state": "none",
+                    "monta_push_next_retry_at": False,
+                })
+            self.sudo().write(write_vals)
+
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_push")
+                Retry.mark_resolved(self, "outbound_cancel")
+
+            if kind == "not_found" and had_timeout_push:
+                # Correction 3: 404 after a push timeout is not final — re-check once after 5 minutes
+                if Retry is not None:
+                    Retry.record_failure(
+                        picking=self,
+                        operation_type="outbound_cancel_verify",
+                        monta_ref=webshop_id,
+                        error_message="DELETE returned 404 after push timeout; scheduled 5-minute re-check in Monta.",
+                        payload={"webshop_order_id": webshop_id, "after_timeout_404": True},
+                        next_retry_at=now + timedelta(minutes=5),
+                        skip_alert=True,
+                    )
+                self._monta_post_internal_note(
+                    f"ℹ️ Monta Integration: Delivery {self.name} ({webshop_id}) cancelled in Odoo after Monta returned 404. "
+                    f"Because the earlier send ended in a timeout, Monta will be checked once more in 5 minutes and cancelled if found."
+                )
+            elif kind == "not_found":
+                self._monta_post_internal_note(
+                    f"ℹ️ Monta Integration: Delivery {self.name} ({webshop_id}) not found in Monta (404) — cancelled in Odoo."
+                )
+            else:
+                self._monta_post_internal_note(
+                    f"✅ Monta Integration: Delivery {self.name} ({webshop_id}) cancelled in Monta ({reason}) and in Odoo."
+                )
+
+            if Log is not None:
                 try:
-                    webshop_id = picking.monta_webshop_order_id or picking.name
-                    sale_order = picking.sale_id
-                    if sale_order:
-                        headers = {"Content-Type": "application/json-patch+json", "Accept": "application/json"}
-                        sale_order._monta_request("DELETE", f"/order/{webshop_id}", {"Note": "Delivery Cancelled in Odoo"}, headers=headers)
+                    Log.log_event(
+                        name=f"Outbound Cancel Accepted [{self.name}]",
+                        payload={"picking": self.name, "webshop_order_id": webshop_id, "status": status, "kind": kind, "body": body},
+                        level="info",
+                        sale_order=self.sale_id,
+                        picking=self,
+                        category="outbound_cancel",
+                    )
                 except Exception:
-                    _logger.warning("Failed to cancel delivery %s in Monta", picking.name)
+                    pass
+            return True
+
+        if kind in ("not_yet_verified", "transient"):
+            write_vals = {
+                "monta_cancel_state": "pending",
+                "monta_cancel_requested_at": self.monta_cancel_requested_at or now,
+                "monta_cancel_error": reason,
+            }
+            if self.monta_push_state == "pending":
+                write_vals.update({
+                    "monta_push_state": "none",
+                    "monta_push_next_retry_at": False,
+                })
+            self.sudo().write(write_vals)
+
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_push")
+                Retry.record_failure(
+                    picking=self,
+                    operation_type="outbound_cancel",
+                    monta_ref=webshop_id,
+                    error_message=reason,
+                    payload={"webshop_order_id": webshop_id, "had_timeout_push": bool(had_timeout_push)},
+                )
+
+            if not from_retry:
+                if self.sale_id and self.sale_id.state == "cancel":
+                    note_msg = (
+                        f"⏳ Monta Integration: Order is cancelled, but delivery {self.name} waits for cancel in Monta "
+                        f"({reason}). Odoo will keep retrying automatically."
+                    )
+                else:
+                    note_msg = (
+                        f"⏳ Monta Integration: Delivery {self.name} ({webshop_id}) is waiting for cancel in Monta "
+                        f"({reason}). Odoo will keep retrying automatically."
+                    )
+                self._monta_post_internal_note(note_msg)
+
+            if status in (401, 403) and cfg:
+                cfg.notify_alert(
+                    subject=f"Monta Cancel Auth Error: {self.name}",
+                    body_text=f"Could not cancel {self.name} ({webshop_id}) in Monta: {reason}",
+                    target_record=self,
+                )
+
+            if Log is not None:
+                try:
+                    Log.log_event(
+                        name=f"Outbound Cancel Waiting [{self.name}]",
+                        payload={"picking": self.name, "webshop_order_id": webshop_id, "status": status, "kind": kind, "reason": reason},
+                        level="error",
+                        sale_order=self.sale_id,
+                        picking=self,
+                        category="outbound_cancel",
+                    )
+                except Exception:
+                    pass
+            return False
+
+        # kind == "refused"
+        write_vals = {
+            "monta_cancel_state": "refused",
+            "monta_cancel_requested_at": self.monta_cancel_requested_at or now,
+            "monta_cancel_error": reason,
+        }
+        if self.monta_push_state == "pending":
+            write_vals.update({
+                "monta_push_state": "none",
+                "monta_push_next_retry_at": False,
+            })
+        self.sudo().write(write_vals)
+
+        if Retry is not None:
+            Retry.mark_resolved(self, "outbound_cancel")
+
+        if self.sale_id and self.sale_id.state == "cancel":
+            note_msg = (
+                f"⚠️ Monta Integration: Order is cancelled, but delivery {self.name} still goes out — "
+                f"Monta refused cancel ({reason})."
+            )
+        else:
+            note_msg = (
+                f"❌ Monta Integration: Cancel refused by Monta for delivery {self.name} ({webshop_id}) — "
+                f"delivery was NOT cancelled in Odoo. Reason: {reason}"
+            )
+        self._monta_post_internal_note(note_msg)
+
+        if Log is not None:
+            try:
+                Log.log_event(
+                    name=f"Outbound Cancel Refused [{self.name}]",
+                    payload={"picking": self.name, "webshop_order_id": webshop_id, "status": status, "reason": reason, "body": body},
+                    level="error",
+                    sale_order=self.sale_id,
+                    picking=self,
+                    category="outbound_cancel",
+                )
+            except Exception:
+                pass
+
+        if cfg:
+            cfg.notify_alert(
+                subject=f"Monta Cancel Refused: {self.name}",
+                body_text=note_msg,
+                target_record=self,
+            )
+        return True
+
+    def _monta_execute_pending_cancel_retry(self, webshop_order_id=None, retry_rec=None):
+        """
+        Execute one retry of a waiting outbound_cancel in a clean cursor.
+        Returns True when resolved (cancelled in Monta/Odoo or final refusal/shipped),
+        False when still waiting.
+        """
+        self.ensure_one()
+        from ..services.monta_status_normalizer import MontaStatusNormalizer
+
+        acquired, db_state, db_pushed, db_push_state, _db_cancel_state, db_wid = self._monta_acquire_picking_row_lock()
+        if not acquired:
+            return False
+
+        Retry = self.env["monta.confirmation.retry"].sudo() if "monta.confirmation.retry" in self.env else None
+        if db_state == "cancel":
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_cancel")
+            return True
+
+        wid = (db_wid or webshop_order_id or self.monta_webshop_order_id or (self.sale_id.name if (db_pushed and self.sale_id) else "") or "").strip()
+        if db_state == "done" or (self.monta_status_group in MontaStatusNormalizer.WAREHOUSE_LEFT_GROUPS):
+            self._monta_handle_cancel_refused_already_shipped(wid or self.name)
+            return True
+
+        if not wid:
+            super(StockPicking, self).action_cancel()
+            self.sudo().write({"monta_cancel_state": "cancelled", "monta_push_state": "none"})
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_cancel")
+            return True
+
+        if not self._monta_try_advisory_xact_lock("monta_push_wid", wid.lower()):
+            return False
+
+        had_timeout_push = self._monta_had_timeout_push(db_pushed=db_pushed, db_push_state=db_push_state)
+        if not had_timeout_push and retry_rec and retry_rec.payload_json:
+            try:
+                had_timeout_push = bool(json.loads(retry_rec.payload_json).get("had_timeout_push"))
+            except Exception:
+                pass
+
+        # Ensure monta_cancel_state='pending' and push is halted even if queued via lock contention
+        if self.monta_cancel_state != "pending" or self.monta_push_state == "pending":
+            vals = {"monta_cancel_state": "pending", "monta_cancel_requested_at": self.monta_cancel_requested_at or fields.Datetime.now()}
+            if self.monta_push_state == "pending":
+                vals.update({"monta_push_state": "none", "monta_push_next_retry_at": False})
+            self.sudo().write(vals)
+
+        status, body = self._monta_send_cancel_request(wid, note="Delivery Cancelled in Odoo (Retry)")
+        return self._monta_apply_cancel_outcome(
+            webshop_id=wid,
+            status=status,
+            body=body,
+            had_timeout_push=had_timeout_push,
+            from_retry=True,
+        )
+
+    def _monta_execute_cancel_verify_after_timeout(self, webshop_order_id=None, retry_rec=None):
+        """
+        Correction 3: 5 minutes after a 404 on cancelling a timed-out push, check Monta
+        once more via GET /order/{wid}. If found and active, DELETE it and write a log note.
+        """
+        self.ensure_one()
+        from ..services.monta_status_normalizer import MontaStatusNormalizer
+        from ..services.monta_status_resolver import MontaStatusResolver
+
+        Retry = self.env["monta.confirmation.retry"].sudo() if "monta.confirmation.retry" in self.env else None
+        Log = self.env["monta.sale.log"].sudo() if "monta.sale.log" in self.env else None
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id) or self.env["monta.config"].sudo().get_singleton()
+
+        wid = (webshop_order_id or self.monta_webshop_order_id or "").strip()
+        if not wid:
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_cancel_verify")
+            return True
+
+        path = f"/order/{quote(wid, safe='')}"
+        try:
+            if self.sale_id:
+                get_status, get_body = self.sale_id._monta_request("GET", path)
+            else:
+                from ..services.monta_client import MontaClient
+                get_status, get_body = MontaClient(self.env, company=self.company_id).request(None, "GET", path)
+        except Exception as exc:
+            get_status, get_body = 0, {"error": str(exc)}
+
+        if get_status == 404:
+            self._monta_post_internal_note(
+                f"✅ Monta Integration: 5-minute re-check confirmed order {wid} (delivery {self.name}) does not exist in Monta."
+            )
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_cancel_verify")
+            return True
+
+        if not (isinstance(get_status, int) and 200 <= get_status < 300):
+            if Retry is not None:
+                Retry.record_failure(
+                    picking=self,
+                    operation_type="outbound_cancel_verify",
+                    monta_ref=wid,
+                    error_message=f"5-minute post-timeout GET check failed (HTTP {get_status}): {get_body}",
+                    payload={"webshop_order_id": wid, "after_timeout_404": True},
+                )
+            return False
+
+        order_dict = {}
+        if isinstance(get_body, dict):
+            order_dict = get_body["Order"] if isinstance(get_body.get("Order"), dict) else get_body
+        raw_status = (
+            MontaStatusResolver._pick(
+                order_dict,
+                "DeliveryStatusDescription",
+                "deliveryStatusDescription",
+                "Status",
+                "status",
+                "CurrentStatus",
+                "currentStatus",
+            )
+            or ""
+        )
+        raw_low = raw_status.lower()
+        is_already_dead = (
+            any(MontaStatusResolver._truthy_flag(order_dict.get(k)) for k in ("Deleted", "IsDeleted", "deleted", "isDeleted", "Cancelled", "Canceled", "IsCancelled", "IsCanceled", "cancelled", "canceled"))
+            or ("deleted" in raw_low)
+            or ("verwijderd" in raw_low)
+            or (MontaStatusNormalizer.group_from_text(raw_status) == "cancelled")
+        )
+        if is_already_dead:
+            self._monta_post_internal_note(
+                f"✅ Monta Integration: 5-minute re-check confirmed order {wid} (delivery {self.name}) is already cancelled/deleted in Monta."
+            )
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_cancel_verify")
+            return True
+
+        # Found active in Monta after earlier timeout + 404 -> DELETE it now!
+        del_status, del_body = self._monta_send_cancel_request(wid, note="Late cancel after push timeout in Odoo")
+        kind, reason = self._monta_classify_cancel_response(del_status, del_body)
+
+        if kind in ("accepted", "not_found"):
+            self.sudo().write({"monta_cancel_state": "cancelled", "monta_cancel_error": False})
+            self._monta_post_internal_note(
+                f"✅ Monta Integration: Late order {wid} (delivery {self.name}) appeared in Monta after earlier push timeout — cancelled in Monta automatically ({reason})."
+            )
+            if Log is not None:
+                try:
+                    Log.log_event(
+                        name=f"Post-Timeout Late Order Cancelled [{self.name}]",
+                        payload={"picking": self.name, "webshop_order_id": wid, "status": del_status, "body": del_body},
+                        level="info",
+                        sale_order=self.sale_id,
+                        picking=self,
+                        category="outbound_cancel",
+                    )
+                except Exception:
+                    pass
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_cancel_verify")
+            return True
+
+        if kind in ("not_yet_verified", "transient"):
+            self.sudo().write({"monta_cancel_error": reason})
+            self._monta_post_internal_note(
+                f"⏳ Monta Integration: Late order {wid} (delivery {self.name}) found in Monta after push timeout; DELETE deferred ({reason}) — will retry automatically."
+            )
+            if Retry is not None:
+                Retry.record_failure(
+                    picking=self,
+                    operation_type="outbound_cancel_verify",
+                    monta_ref=wid,
+                    error_message=reason,
+                    payload={"webshop_order_id": wid, "after_timeout_404": True},
+                )
+            return False
+
+        # Refused — parcel already being handled even though Odoo cancelled!
+        self.sudo().write({"monta_cancel_state": "refused", "monta_cancel_error": reason})
+        msg = (
+            f"❌ Monta Integration: Late order {wid} (delivery {self.name}) appeared in Monta after push timeout, "
+            f"and Monta refused cancellation ({reason})."
+        )
+        self._monta_post_internal_note(msg)
+        if cfg:
+            cfg.notify_alert(
+                subject=f"Monta Late Cancel Refused: {self.name}",
+                body_text=msg,
+                target_record=self,
+            )
+        if Retry is not None:
+            Retry.mark_resolved(self, "outbound_cancel_verify")
+        return True
+
+    def _monta_handle_status_cancelled_in_monta(self, ref):
+        """Called by status sync when Monta reports an open delivery as Cancelled."""
+        self.ensure_one()
+        Retry = self.env["monta.confirmation.retry"].sudo() if "monta.confirmation.retry" in self.env else None
+        if self.monta_cancel_state == "pending" or self._monta_has_open_cancel_retry():
+            self.with_context(monta_skip_cancel_api=True).action_cancel()
+            write_vals = {"monta_cancel_state": "cancelled", "monta_cancel_error": False}
+            if self.monta_push_state == "pending":
+                write_vals.update({"monta_push_state": "none", "monta_push_next_retry_at": False})
+            self.sudo().write(write_vals)
+            if Retry is not None:
+                Retry.mark_resolved(self, "outbound_cancel")
+                Retry.mark_resolved(self, "outbound_push")
+            self._monta_post_internal_note(
+                f"✅ Monta Integration: Monta status sync confirmed order {ref} is cancelled — delivery {self.name} cancelled in Odoo."
+            )
+            return True
+
+        # Open delivery cancelled in Monta without pending cancel in Odoo (e.g. outer rollback or Monta Portal cancel)
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id) or self.env["monta.config"].sudo().get_singleton()
+        today_wh = self._monta_today_in_warehouse_tz(cfg=cfg)
+        if self.monta_last_stock_alert_date != today_wh:
+            self.sudo().write({"monta_last_stock_alert_date": today_wh})
+            msg = (
+                f"⚠️ Monta Integration: Order {ref} is Cancelled in Monta, but delivery {self.name} is still open in Odoo. "
+                f"Please cancel delivery {self.name} in Odoo."
+            )
+            self._monta_post_internal_note(msg)
+            if cfg:
+                cfg.notify_alert(
+                    subject=f"Cancelled in Monta, Still Open in Odoo: {self.name}",
+                    body_text=msg,
+                    target_record=self,
+                )
+        return False
+
+    def _monta_handle_cancel_refused_already_shipped(self, ref):
+        """Called when Monta already shipped a delivery that was waiting for cancel."""
+        self.ensure_one()
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id) or self.env["monta.config"].sudo().get_singleton()
+        Retry = self.env["monta.confirmation.retry"].sudo() if "monta.confirmation.retry" in self.env else None
+        reason = f"Parcel {ref} already shipped in Monta before cancellation completed."
+        self.sudo().write({
+            "monta_cancel_state": "refused",
+            "monta_cancel_error": reason,
+        })
+        if Retry is not None:
+            Retry.mark_resolved(self, "outbound_cancel")
+        if self.sale_id and self.sale_id.state == "cancel":
+            msg = f"⚠️ Monta Integration: Order is cancelled, but delivery {self.name} still goes out ({reason})"
+        else:
+            msg = f"❌ Monta Integration: Waiting cancel for {self.name} ({ref}) failed — {reason}"
+        self._monta_post_internal_note(msg)
+        if cfg:
+            cfg.notify_alert(
+                subject=f"Monta Cancel Too Late (Shipped): {self.name}",
+                body_text=msg,
+                target_record=self,
+            )
+        return True
+
+    def action_cancel(self):
+        """
+        Ask Monta BEFORE cancelling in Odoo for any outgoing non-BUN delivery that was
+        pushed (monta_pushed=True), is pending push (monta_push_state='pending'), or is
+        already waiting for cancel (monta_cancel_state='pending').
+        Never raises on Monta refusals/errors so scheduled jobs, invoices, and multi-picking
+        cancels are never interrupted.
+        """
+        if self.env.context.get("monta_skip_cancel_api"):
+            return super(StockPicking, self).action_cancel()
+
+        postcommit_ids = None
+        try:
+            postcommit_ids = self.env.cr.postcommit.data.get("monta_postcommit_picking_ids")
+        except Exception:
+            postcommit_ids = None
+
+        direct_cancel = self.browse()
+        monta_pickings = self.browse()
+
+        for picking in self:
+            if (
+                picking.picking_type_code != "outgoing"
+                or picking.monta_bun_import
+                or (picking.sale_id and picking.sale_id.monta_bun_import)
+                or picking.state in ("done", "cancel")
+            ):
+                direct_cancel |= picking
+                continue
+
+            needs_monta = bool(
+                picking.monta_pushed
+                or picking.monta_push_state == "pending"
+                or picking.monta_cancel_state == "pending"
+            )
+            if not needs_monta:
+                direct_cancel |= picking
+                continue
+
+            # Pre-commit cancel (same transaction, e.g. route filter right after action_confirm):
+            # no HTTP POST has ever been sent -> dequeue from postcommit and cancel locally with 0 HTTP calls.
+            if (
+                not picking.monta_pushed
+                and picking.monta_push_state == "pending"
+                and int(picking.monta_push_attempts or 0) == 0
+                and isinstance(postcommit_ids, list)
+                and picking.id in postcommit_ids
+            ):
+                while picking.id in postcommit_ids:
+                    postcommit_ids.remove(picking.id)
+                picking.sudo().write({
+                    "monta_push_state": "none",
+                    "monta_push_queued_at": False,
+                    "monta_push_next_retry_at": False,
+                    "monta_cancel_state": "cancelled",
+                })
+                direct_cancel |= picking
+                continue
+
+            monta_pickings |= picking
+
+        res = True
+        if direct_cancel:
+            res = super(StockPicking, direct_cancel).action_cancel()
+
+        for picking in monta_pickings:
+            try:
+                acquired, db_state, db_pushed, db_push_state, db_cancel_state, db_wid, lock_reason = (
+                    picking._monta_acquire_picking_cancel_lock(lock_timeout_ms=5000)
+                )
+                if not acquired:
+                    # Correction 1: Lock timeout OR REPEATABLE READ concurrent update ->
+                    # do NOT write on picking, queue open outbound_cancel for fresh-cursor cron.
+                    picking._monta_queue_cancel_retry_without_picking_write(
+                        picking.monta_webshop_order_id, lock_reason or "lock_contention"
+                    )
+                    continue
+
+                if db_state in ("done", "cancel"):
+                    continue
+
+                still_needs_monta = bool(
+                    db_pushed
+                    or db_push_state == "pending"
+                    or db_cancel_state == "pending"
+                )
+                if not still_needs_monta:
+                    super(StockPicking, picking).action_cancel()
+                    continue
+
+                webshop_id = (
+                    db_wid
+                    or picking.monta_webshop_order_id
+                    or (picking.sale_id.name if (db_pushed and picking.sale_id) else "")
+                    or ""
+                ).strip()
+                if not webshop_id:
+                    picking.sudo().write({"monta_push_state": "none", "monta_cancel_state": "cancelled"})
+                    super(StockPicking, picking).action_cancel()
+                    continue
+
+                if not picking._monta_try_advisory_xact_lock("monta_push_wid", webshop_id.lower()):
+                    picking._monta_queue_cancel_retry_without_picking_write(webshop_id, "advisory_lock_busy")
+                    continue
+
+                had_timeout_push = picking._monta_had_timeout_push(
+                    db_pushed=db_pushed, db_push_state=db_push_state
+                )
+                status, body = picking._monta_send_cancel_request(
+                    webshop_id, note="Delivery Cancelled in Odoo"
+                )
+                picking._monta_apply_cancel_outcome(
+                    webshop_id=webshop_id,
+                    status=status,
+                    body=body,
+                    had_timeout_push=had_timeout_push,
+                    from_retry=False,
+                )
+            except Exception as exc:
+                _logger.exception("[Monta Cancel] Unexpected error cancelling delivery %s: %s", picking.name, exc)
+                try:
+                    picking._monta_queue_cancel_retry_without_picking_write(
+                        picking.monta_webshop_order_id, f"exception: {exc}"
+                    )
+                except Exception:
+                    pass
+
         return res
 
     def action_send_renewal_to_monta(self, sale_order=None):

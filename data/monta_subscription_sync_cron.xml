@@ -41,5 +41,23 @@
       <field name="user_id" ref="base.user_root"/>
     </record>
 
+    <!--
+        Monta Daily Internal Alert: Sent to Monta, Not Shipped After 2 Business Days
+        =============================================================================
+        Creates or updates one Odoo To-Do activity per internal alert user (no emails
+        added). Uses the baseline timestamp on monta.config so historical deliveries
+        do not flood the first alert, and runs at most once per warehouse day.
+    -->
+    <record id="ir_cron_monta_alert_unshipped_2d" model="ir.cron">
+      <field name="name">Monta: Daily Alert — Sent Not Shipped (&gt;2 Business Days)</field>
+      <field name="model_id" ref="stock.model_stock_picking"/>
+      <field name="state">code</field>
+      <field name="code">model._cron_monta_alert_unshipped_2d()</field>
+      <field name="interval_number">1</field>
+      <field name="interval_type">days</field>
+      <field name="active">True</field>
+      <field name="user_id" ref="base.user_root"/>
+    </record>
+
   </data>
 </odoo>

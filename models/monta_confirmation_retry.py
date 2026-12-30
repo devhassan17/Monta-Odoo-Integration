@@ -8,6 +8,7 @@ from odoo import api, fields, models, _
 _logger = logging.getLogger(__name__)
 
 _BASE_BACKOFF_MINUTES = 15
+_CANCEL_BACKOFF_SCHEDULE_MINUTES = (2, 5, 10, 15, 30, 60)
 
 
 class MontaConfirmationRetry(models.Model):
@@ -32,6 +33,8 @@ class MontaConfirmationRetry(models.Model):
     operation_type = fields.Selection(
         selection=[
             ("outbound_push", "Outbound Order Push"),
+            ("outbound_cancel", "Outbound Order Cancellation"),
+            ("outbound_cancel_verify", "Post-Timeout Cancel Re-Check"),
             ("shipment_confirm", "Outbound Shipment Validation"),
             ("receipt_confirm", "Inbound Receipt Validation"),
         ],
@@ -71,16 +74,33 @@ class MontaConfirmationRetry(models.Model):
     payload_json = fields.Text(string="Retry Context (JSON)")
 
     @api.model
-    def _compute_backoff_next_dt(self, attempts):
+    def _compute_backoff_next_dt(self, attempts, operation_type=None):
+        if operation_type == "outbound_cancel":
+            idx = max(0, min(int(attempts or 1) - 1, len(_CANCEL_BACKOFF_SCHEDULE_MINUTES) - 1))
+            return fields.Datetime.now() + timedelta(minutes=_CANCEL_BACKOFF_SCHEDULE_MINUTES[idx])
+        if operation_type == "outbound_cancel_verify":
+            return fields.Datetime.now() + timedelta(minutes=5)
         exponent = max(0, min(int(attempts or 1) - 1, 7))
         delay_mins = _BASE_BACKOFF_MINUTES * (2 ** exponent)
         return fields.Datetime.now() + timedelta(minutes=delay_mins)
 
     @api.model
-    def record_failure(self, picking, operation_type, monta_ref, error_message, payload=None):
+    def record_failure(
+        self,
+        picking,
+        operation_type,
+        monta_ref,
+        error_message,
+        payload=None,
+        next_retry_at=None,
+        skip_alert=False,
+    ):
         """
-        Log or increment a failed shipment/receipt confirmation with exponential back-off.
+        Log or increment a failed confirmation/cancellation with exponential back-off.
         Safe to call from inside another failure handler.
+        For 'outbound_cancel' (and 'outbound_cancel_verify'): NEVER gives up (never becomes
+        'failed_permanent'). After max_attempts (6), alerts ONCE and keeps retrying every 60 min
+        until Monta accepts, refuses, or ships the parcel.
         """
         if not picking:
             return self.browse()
@@ -93,31 +113,62 @@ class MontaConfirmationRetry(models.Model):
         ], limit=1)
 
         serialized = json.dumps(payload or {}, default=str, ensure_ascii=False)
+        never_give_up = operation_type in ("outbound_cancel", "outbound_cancel_verify")
 
         if existing:
             new_attempts = existing.attempt_count + 1
-            is_perm = new_attempts >= existing.max_attempts
+            hit_threshold = new_attempts >= existing.max_attempts
+            is_perm = False if never_give_up else hit_threshold
+            computed_next = (
+                next_retry_at
+                if next_retry_at is not None
+                else (False if is_perm else self._compute_backoff_next_dt(new_attempts, operation_type=operation_type))
+            )
             vals = {
                 "attempt_count": new_attempts,
                 "last_attempt_at": now,
                 "last_error": error_message,
                 "monta_ref": monta_ref or existing.monta_ref,
                 "state": "failed_permanent" if is_perm else "pending",
-                "next_retry_at": False if is_perm else self._compute_backoff_next_dt(new_attempts),
+                "next_retry_at": computed_next,
             }
             if payload:
                 vals["payload_json"] = serialized
             existing.write(vals)
-            if is_perm:
+
+            should_alert = False
+            if not skip_alert:
+                if never_give_up:
+                    # Alert ONCE right when hitting max_attempts (attempt 6), then keep retrying silently every 60 min
+                    should_alert = (new_attempts == existing.max_attempts)
+                else:
+                    should_alert = is_perm
+
+            if should_alert:
                 cfg = self.env["monta.config"].sudo().get_singleton()
                 if cfg:
-                    cfg.notify_alert(
-                        subject=f"Monta Retry Exhausted: {picking.name} ({operation_type})",
-                        body_text=f"Picking {picking.name} ({monta_ref}) failed {new_attempts} times:\n{error_message}",
-                        target_record=picking,
-                    )
+                    if never_give_up:
+                        cfg.notify_alert(
+                            subject=f"Monta Cancel Still Waiting After {new_attempts} Tries: {picking.name}",
+                            body_text=(
+                                f"Delivery {picking.name} ({monta_ref}) is still waiting for cancel in Monta "
+                                f"after {new_attempts} attempts. Odoo will continue retrying every 60 minutes:\n{error_message}"
+                            ),
+                            target_record=picking,
+                        )
+                    else:
+                        cfg.notify_alert(
+                            subject=f"Monta Retry Exhausted: {picking.name} ({operation_type})",
+                            body_text=f"Picking {picking.name} ({monta_ref}) failed {new_attempts} times:\n{error_message}",
+                            target_record=picking,
+                        )
             return existing
 
+        initial_next = (
+            next_retry_at
+            if next_retry_at is not None
+            else self._compute_backoff_next_dt(1, operation_type=operation_type)
+        )
         return self.sudo().create({
             "picking_id": picking.id,
             "operation_type": operation_type,
@@ -126,7 +177,7 @@ class MontaConfirmationRetry(models.Model):
             "attempt_count": 1,
             "first_failed_at": now,
             "last_attempt_at": now,
-            "next_retry_at": self._compute_backoff_next_dt(1),
+            "next_retry_at": initial_next,
             "last_error": error_message,
             "payload_json": serialized,
         })
@@ -156,7 +207,37 @@ class MontaConfirmationRetry(models.Model):
     def _execute_single_retry(self):
         self.ensure_one()
         picking = self.picking_id
-        if not picking or picking.state in ("done", "cancel"):
+        if not picking:
+            self.sudo().write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+            })
+            return True
+
+        # Post-timeout 404 re-check runs specifically on an ALREADY-CANCELLED picking!
+        if self.operation_type == "outbound_cancel_verify":
+            try:
+                payload = json.loads(self.payload_json or "{}")
+            except Exception:
+                payload = {}
+            try:
+                with self.env.cr.savepoint():
+                    return bool(picking._monta_execute_cancel_verify_after_timeout(
+                        webshop_order_id=self.monta_ref or payload.get("webshop_order_id"),
+                        retry_rec=self,
+                    ))
+            except Exception as exc:
+                self.record_failure(
+                    picking=picking,
+                    operation_type="outbound_cancel_verify",
+                    monta_ref=self.monta_ref,
+                    error_message=str(exc),
+                    payload=payload,
+                )
+                return False
+
+        if picking.state in ("done", "cancel"):
             self.sudo().write({
                 "state": "resolved",
                 "resolved_at": fields.Datetime.now(),
@@ -171,6 +252,12 @@ class MontaConfirmationRetry(models.Model):
 
         try:
             with self.env.cr.savepoint():
+                if self.operation_type == "outbound_cancel":
+                    return bool(picking._monta_execute_pending_cancel_retry(
+                        webshop_order_id=self.monta_ref or payload.get("webshop_order_id"),
+                        retry_rec=self,
+                    ))
+
                 if self.operation_type == "outbound_push":
                     ok = picking.with_context(
                         monta_create_delivery=True,
@@ -234,6 +321,26 @@ class MontaConfirmationRetry(models.Model):
             )
             return False
         return False
+
+    @api.model
+    def process_due_cancel_retries(self, limit=50):
+        """Process due outbound_cancel and outbound_cancel_verify retries (run every 5 min, BEFORE pending pushes)."""
+        now = fields.Datetime.now()
+        due = self.sudo().search([
+            ("operation_type", "in", ("outbound_cancel", "outbound_cancel_verify")),
+            ("state", "=", "pending"),
+            "|",
+            ("next_retry_at", "=", False),
+            ("next_retry_at", "<=", now),
+        ], limit=limit, order="next_retry_at asc, id asc")
+
+        resolved = 0
+        for rec in due:
+            if rec._execute_single_retry():
+                resolved += 1
+        if due:
+            _logger.info("[Monta Cancel Retry] Processed %d due cancel retries (%d resolved).", len(due), resolved)
+        return len(due)
 
     @api.model
     def process_due_retries(self, limit=50):
