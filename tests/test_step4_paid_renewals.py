@@ -1431,7 +1431,7 @@ if HAS_ODOO:
                     "_monta_check_mollie_mandate_detail",
                     return_value=(True, None),
                 ),
-                patch.object(so_cls, "_create_recurring_invoice", side_effect=fake_base_create_recurring, create=True),
+                patch.object(so_cls, "_create_recurring_invoice", autospec=True, side_effect=fake_base_create_recurring),
             ])
 
             for p in extra_patches:
