@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
     <data noupdate="1">
+        <record id="ir_config_param_monta_rate_limit_until" model="ir.config_parameter">
+            <field name="key">monta.rate_limit_until</field>
+            <field name="value"></field>
+        </record>
+
         <!--
             Separate background jobs so a slow or failing job can never block
             status sync or affect another job's result.

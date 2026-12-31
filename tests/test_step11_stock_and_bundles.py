@@ -78,11 +78,21 @@ class _Step11StaticMixin:
 
         with open(os.path.join(ROOT_DIR, "data/monta_jobs_cron.xml"), "r", encoding="utf-8") as fh:
             cron_xml = fh.read()
+        self.assertIn("ir_config_param_monta_rate_limit_until", cron_xml)
+        self.assertIn("<field name=\"key\">monta.rate_limit_until</field>", cron_xml)
         self.assertIn("ir_cron_monta_confirmation_retries", cron_xml)
         self.assertIn("ir_cron_monta_outbound_import", cron_xml)
         self.assertIn("ir_cron_monta_inbound_receipt_sync", cron_xml)
         self.assertIn("<field name=\"interval_number\">15</field>", cron_xml)
         self.assertIn("<field name=\"interval_number\">60</field>", cron_xml)
+
+        with open(os.path.join(ROOT_DIR, "models/monta_config.py"), "r", encoding="utf-8") as fh:
+            cfg_py = fh.read()
+        rl_idx = cfg_py.find("rate_limit_until = fields.Datetime")
+        self.assertGreater(rl_idx, 0)
+        self.assertIn("store=False", cfg_py[rl_idx:rl_idx + 220])
+        self.assertIn("SET LOCAL lock_timeout = '2s'", cfg_py)
+        self.assertIn("def _monta_write_config_safe", cfg_py)
 
         with open(os.path.join(ROOT_DIR, "views/monta_outbound_import_views.xml"), "r", encoding="utf-8") as fh:
             out_xml = fh.read()
@@ -370,6 +380,38 @@ if not HAS_ODOO:
             self.assertIn('"deliveryaddress"', src)
             self.assertIn('"emailaddress"', src)
             self.assertIn('"phonenumber"', src)
+            self.assertIn("class MontaColliFetchError", src)
+            self.assertIn("Could not read the quantities", src)
+
+        def test_local_safe_config_write_serialization_retry(self):
+            class _FakeSerErr(Exception):
+                pgcode = "40001"
+
+            state = {"commits": 0, "rollbacks": 0, "writes": 0, "saved": None}
+
+            def safe_write(vals, fail_times=2, max_retries=3):
+                state["commits"] += 1  # commit before write
+                for attempt in range(1, max_retries + 1):
+                    try:
+                        state["writes"] += 1
+                        if state["writes"] <= fail_times:
+                            raise _FakeSerErr("could not serialize access due to concurrent update")
+                        state["saved"] = dict(vals)
+                        state["commits"] += 1
+                        return True
+                    except Exception as exc:
+                        state["rollbacks"] += 1
+                        if getattr(exc, "pgcode", None) == "40001" and attempt < max_retries:
+                            continue
+                        raise
+                return False
+
+            ok = safe_write({"bun_round_next_page": 19}, fail_times=2, max_retries=3)
+            self.assertTrue(ok)
+            self.assertEqual(state["writes"], 3)
+            self.assertEqual(state["rollbacks"], 2)
+            self.assertEqual(state["commits"], 2)
+            self.assertEqual(state["saved"], {"bun_round_next_page": 19})
 
 
 # ==============================================================================
@@ -995,6 +1037,8 @@ if HAS_ODOO:
                 self.assertEqual(so1.picking_ids[:1].state, "done")
 
                 # Cancel SO while delivery is DONE -> "Import again" must be BLOCKED
+                if getattr(so1, "locked", False):
+                    so1.action_unlock()
                 so1.with_context(skip_monta_write_hook=True).write({"state": "cancel"})
                 with self.assertRaises(UserError):
                     so1.action_monta_bun_import_again()
@@ -1024,6 +1068,8 @@ if HAS_ODOO:
                 self.assertEqual(r3["created"], 1)
                 so2 = self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-C1-002")], limit=1)
                 so2.picking_ids.with_context(monta_skip_cancel_api=True).action_cancel()
+                if getattr(so2, "locked", False):
+                    so2.action_unlock()
                 so2.with_context(skip_monta_write_hook=True).action_cancel()
                 self.assertEqual(so2.state, "cancel")
                 self.assertTrue(all(p.state == "cancel" for p in so2.picking_ids))
@@ -1378,6 +1424,8 @@ if HAS_ODOO:
                 Retry.process_due_cancel_retries()
 
                 # 5. Price change & address change on BUN SO
+                if getattr(so, "locked", False):
+                    so.action_unlock()
                 so.order_line[:1].write({"price_unit": 99.0})
                 so.write({"partner_shipping_id": self.other_partner.id})
                 self.assertFalse(so.monta_needs_sync, "Price/address change must not mark BUN SO as monta_needs_sync")
@@ -1540,4 +1588,332 @@ if HAS_ODOO:
                 ok_locked = r_lock._execute_single_retry()
             self.assertFalse(ok_locked)
             self.assertEqual(r_lock.attempt_count, 1, "Locked delivery must be skipped without incrementing attempts")
+
+        # ------------------------------------------------------------------
+        # Staging Fix 1 & 2: 429 uses ir.config_parameter ONLY (never writes monta.config)
+        #                    and safe cursor write retries SerializationFailure
+        # ------------------------------------------------------------------
+        def test_15_fix1_fix2_rate_limit_icp_only_and_safe_config_retry(self):
+            # rate_limit_until must be a non-stored computed field
+            rl_field = self.cfg._fields["rate_limit_until"]
+            self.assertFalse(rl_field.store, "rate_limit_until must not be stored on monta.config")
+
+            # Setting rate_limit_until must NEVER call monta.config.write()
+            with patch.object(type(self.cfg), "write", side_effect=AssertionError("Must not write monta.config on 429")):
+                self.cfg.set_rate_limit_until(seconds=45)
+                self.assertTrue(self.cfg.is_rate_limited())
+                self.cfg.clear_rate_limit_until()
+                self.assertFalse(self.cfg.is_rate_limited())
+
+            # Outside test mode: when the second cursor raises lock_timeout, it must log and return False
+            # WITHOUT falling back to writing in the main transaction
+            class _FailingCursorCtx:
+                def __enter__(self):
+                    raise RuntimeError("canceling statement due to lock timeout")
+                def __exit__(self, *args):
+                    return False
+
+            icp_before = self.env["ir.config_parameter"].sudo().get_param("monta.rate_limit_until")
+            with patch.object(type(self.cfg), "_monta_in_test_mode", return_value=False), \
+                 patch.object(self.env.registry, "cursor", return_value=_FailingCursorCtx()):
+                res_rl = self.cfg.set_rate_limit_until(seconds=30)
+            self.assertFalse(res_rl)
+            self.assertEqual(
+                self.env["ir.config_parameter"].sudo().get_param("monta.rate_limit_until"),
+                icp_before,
+                "Must never fall back to writing ir.config_parameter in the main transaction",
+            )
+
+            # Fix 2: _monta_write_config_safe retries SerializationFailure up to 3 times
+            class _FakeSerErr(Exception):
+                pgcode = "40001"
+
+            orig_write = type(self.cfg).write
+            write_calls = {"n": 0}
+            commits = {"n": 0}
+            rollbacks = {"n": 0}
+
+            def flaky_write(rec_self, vals):
+                write_calls["n"] += 1
+                if write_calls["n"] <= 2:
+                    raise _FakeSerErr("could not serialize access due to concurrent update")
+                return orig_write(rec_self, vals)
+
+            with patch.object(type(self.cfg), "_monta_in_test_mode", return_value=False), \
+                 patch.object(type(self.cfg), "write", flaky_write), \
+                 patch.object(self.env.cr, "commit", side_effect=lambda: commits.__setitem__("n", commits["n"] + 1)), \
+                 patch.object(self.env.cr, "rollback", side_effect=lambda: rollbacks.__setitem__("n", rollbacks["n"] + 1)):
+                ok = self.cfg._monta_write_config_safe({"bun_round_next_page": 7}, allow_commit=True, max_retries=3)
+            self.assertTrue(ok)
+            self.assertEqual(write_calls["n"], 3)
+            self.assertEqual(rollbacks["n"], 2)
+            self.assertEqual(commits["n"], 2)
+            self.assertEqual(self.cfg.bun_round_next_page, 7)
+
+        # ------------------------------------------------------------------
+        # Staging Fix 3: /colli failures never fall back to ordered quantities
+        # ------------------------------------------------------------------
+        def test_16_fix3_colli_failures_in_import_step3_and_dry_run(self):
+            from ..services.monta_outbound_import import MontaColliFetchError
+            svc = self.env["monta.outbound.import.service"].sudo()
+            Failure = self.env["monta.outbound.import.failure"].sudo()
+
+            # 3a. Direct extract_shipped_sku_quantities:
+            #     200 empty & 404 -> fall back to Order.Lines
+            #     429, 500, 401, 403, 0 (timeout) -> raise MontaColliFetchError
+            ord_sample = self._make_bun_order("BUN-COLLI-CHK", qty=5)["Order"]
+            client = MontaClient(self.env, company=self.company)
+
+            for ok_status, ok_body in ((200, {"ShippedBoxesNotOnPallets": []}), (404, {})):
+                with patch.object(MontaClient, "request", autospec=True, return_value=(ok_status, ok_body)):
+                    qty_map = svc.extract_shipped_sku_quantities(client, ord_sample, cfg=self.cfg)
+                    self.assertEqual(qty_map, {"TEST-BUN-1KG": 5.0})
+
+            for err_status in (429, 500, 401, 403, 0):
+                with patch.object(MontaClient, "request", autospec=True, return_value=(err_status, {"error": "fail"})):
+                    with self.assertRaises(MontaColliFetchError) as cm:
+                        svc.extract_shipped_sku_quantities(client, ord_sample, cfg=self.cfg, wait_on_rate_limit=False)
+                    self.assertEqual(cm.exception.status_code, err_status)
+                    self.assertEqual(cm.exception.rate_limited, err_status == 429)
+            self.cfg.clear_rate_limit_until()
+
+            # 3b. Import with 429 on /colli -> stops cleanly, stays on page 0, does NOT create failure row
+            old_sync = datetime(2026, 12, 2, 0, 0, 0)
+            self.cfg.write({"bun_last_sync": old_sync, "bun_round_started_at": False, "bun_round_next_page": 0})
+            page0 = [self._make_bun_order("BUN-COLLI-429", qty=3)]
+
+            def fake_429_colli(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": []}
+                if "page=0&" in path:
+                    return 200, page0
+                if path == "order/BUN-COLLI-429/colli":
+                    return 429, {"error": "Too Many Requests"}
+                return 404, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_429_colli):
+                res_429 = svc.run_outbound_import(wait_on_rate_limit=False)
+            self.assertFalse(res_429["round_complete"])
+            self.assertEqual(res_429["created"], 0)
+            self.assertEqual(res_429["errors"], 0, "429 on /colli must not count as a failed order")
+            self.assertEqual(self.cfg.bun_round_next_page, 0)
+            self.assertEqual(self.cfg.bun_last_sync, old_sync)
+            self.assertFalse(Failure.search([("webshop_order_id", "=", "BUN-COLLI-429")]))
+            self.assertFalse(self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-COLLI-429")]))
+            self.cfg.clear_rate_limit_until()
+
+            # 3c. Import with 500 on /colli -> goes to failed list kind='not_created', NO order created
+            self.cfg.write({"bun_round_started_at": False, "bun_round_next_page": 0})
+            page0_500 = [self._make_bun_order("BUN-COLLI-500", qty=3)]
+
+            def fake_500_colli(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": []}
+                if "page=0&" in path:
+                    return 200, page0_500
+                if path == "order/BUN-COLLI-500/colli":
+                    return 500, {"error": "Internal Server Error"}
+                return 404, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_500_colli):
+                res_500 = svc.run_outbound_import(wait_on_rate_limit=False)
+            self.assertEqual(res_500["created"], 0)
+            self.assertFalse(self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-COLLI-500")]))
+            f_500 = Failure.search([("webshop_order_id", "=", "BUN-COLLI-500")], limit=1)
+            self.assertTrue(f_500)
+            self.assertEqual(f_500.failure_kind, "not_created")
+            self.assertEqual(f_500.state, "pending")
+
+            # 3d. Dry run with 500 on /colli -> shows "Could not read the quantities"
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_500_colli):
+                dry = svc.run_outbound_import_dry_run()
+            dry_line = next(l for l in dry["lines"] if l["webshop_order_id"] == "BUN-COLLI-500")
+            self.assertEqual(dry_line["products_summary"], "Could not read the quantities")
+            self.assertEqual(dry_line["total_qty"], 0.0)
+            self.assertEqual(dry_line["estimated_total"], 0.0)
+
+            # 3e. Step 3 (_monta_validate_on_shipped_confirmation) with 500 on /colli ->
+            #     leaves delivery open and records normal shipment_confirm retry
+            so_s3 = self.env["sale.order"].sudo().create({
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 3.0,
+                })],
+            })
+            so_s3.with_context(monta_skip_push=True).action_confirm()
+            p_s3 = so_s3.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            p_s3.sudo().write({
+                "location_id": self.monta_loc.id,
+                "monta_pushed": True,
+                "monta_webshop_order_id": so_s3.name,
+            })
+            p_s3.move_ids.sudo().write({"location_id": self.monta_loc.id})
+
+            with patch.object(MontaClient, "request", autospec=True, return_value=(500, {"error": "Server error"})):
+                ok_s3 = p_s3._monta_validate_on_shipped_confirmation(webshop_order_id=so_s3.name, meta={})
+            self.assertFalse(ok_s3)
+            self.assertNotEqual(p_s3.state, "done", "Delivery must stay open when /colli fails")
+            self.assertTrue(p_s3.monta_confirm_error)
+            retry_s3 = self.env["monta.confirmation.retry"].sudo().search([
+                ("picking_id", "=", p_s3.id),
+                ("operation_type", "=", "shipment_confirm"),
+                ("state", "=", "pending"),
+            ], limit=1)
+            self.assertTrue(retry_s3, "Step 3 must queue normal shipment_confirm retry when /colli fails")
+
+        # ------------------------------------------------------------------
+        # Staging Fix 4: Locked receipt queues +5m receipt_confirm retry
+        #                (no alert, attempt_count=0) and retry later books it
+        # ------------------------------------------------------------------
+        def test_17_fix4_locked_receipt_queues_retry_5m_no_alert_no_attempt(self):
+            self.cfg.write({
+                "inbound_receipt_sync_enable": True,
+                "inbound_picking_type_id": self.warehouse.in_type_id.id,
+                "inbound_last_id": 0,
+            })
+            po = self.env["purchase.order"].sudo().create({
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "picking_type_id": self.warehouse.in_type_id.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "name": self.coffee.name,
+                    "product_qty": 10.0,
+                    "product_uom": self.coffee.uom_id.id,
+                    "price_unit": 8.0,
+                })],
+            })
+            po.button_confirm()
+            in_pick = po.picking_ids[:1]
+            in_pick.sudo().with_context(monta_automated_inbound=True).write({
+                "location_dest_id": self.monta_loc.id,
+            })
+
+            inbounds_payload = [{
+                "Id": 88001,
+                "Sku": "TEST-BUN-1KG",
+                "Quantity": 10,
+                "Created": "2026-12-10T10:00:00+01:00",
+                "Type": "Inbound",
+                "Quarantaine": False,
+                "InboundForecastReference": po.name,
+            }]
+
+            def fake_inb(self_client, order, method, path, payload=None, headers=None):
+                if path == "inbounds?sinceid=0":
+                    return 200, inbounds_payload
+                return 200, []
+
+            mail_before = self.env["mail.mail"].sudo().search_count([])
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_inb), \
+                 patch.object(type(in_pick), "_monta_try_lock_picking_skip_locked", return_value=False):
+                self.env["monta.inbound.receipt.service"].sudo().run_inbound_receipt_sync()
+
+            # Receipt still open, NO alert email, retry created with attempt_count=0 and next_retry_at ~ +5m
+            self.assertNotEqual(in_pick.state, "done")
+            self.assertEqual(self.env["mail.mail"].sudo().search_count([]), mail_before)
+            retry = self.env["monta.confirmation.retry"].sudo().search([
+                ("picking_id", "=", in_pick.id),
+                ("operation_type", "=", "receipt_confirm"),
+                ("state", "=", "pending"),
+            ], limit=1)
+            self.assertTrue(retry)
+            self.assertEqual(retry.attempt_count, 0)
+            self.assertTrue(retry.next_retry_at)
+            delta_s = (retry.next_retry_at - fields.Datetime.now()).total_seconds()
+            self.assertGreater(delta_s, 180)
+            self.assertLess(delta_s, 420)
+
+            # Once unlocked, executing the retry validates the receipt and resolves the event!
+            ok_retry = retry._execute_single_retry()
+            self.assertTrue(ok_retry)
+            self.assertEqual(in_pick.state, "done")
+            self.assertEqual(retry.state, "resolved")
+
+        # ------------------------------------------------------------------
+        # Staging Fix 5: Page scan skips open failure rows (never tried early
+        #                or twice in one run); round still completes; >14d Retry Now works
+        # ------------------------------------------------------------------
+        def test_18_fix5_failed_orders_skipped_by_page_scan_and_retry_once(self):
+            Failure = self.env["monta.outbound.import.failure"].sudo()
+            svc = self.env["monta.outbound.import.service"].sudo()
+
+            ord_fail = self._make_bun_order("BUN-SKIPFAIL-01", qty=2)
+            colli_calls = {"n": 0}
+
+            def fake_fail_req(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": []}
+                if "page=0&" in path:
+                    return 200, [ord_fail]
+                if path == "order/BUN-SKIPFAIL-01":
+                    return 200, ord_fail
+                if path == "order/BUN-SKIPFAIL-01/colli":
+                    colli_calls["n"] += 1
+                    return 500, {"error": "Temp error"}
+                return 404, {}
+
+            # Run 1: order fails -> recorded with attempt_count=1, next_retry_at in future; round completes
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_fail_req):
+                r1 = svc.run_outbound_import()
+            self.assertTrue(r1["round_complete"])
+            f_rec = Failure.search([("webshop_order_id", "=", "BUN-SKIPFAIL-01")], limit=1)
+            self.assertEqual(f_rec.attempt_count, 1)
+            self.assertEqual(colli_calls["n"], 1)
+
+            # Run 2 (next_retry_at STILL in the future): page scan MUST skip it -> 0 extra attempts!
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_fail_req):
+                r2 = svc.run_outbound_import()
+            self.assertTrue(r2["round_complete"])
+            self.assertEqual(f_rec.attempt_count, 1, "Future next_retry_at must NOT be retried by page scan")
+            self.assertEqual(colli_calls["n"], 1)
+
+            # Run 3 (make next_retry_at DUE now): tried ONCE by retry_failed_order, NOT twice!
+            f_rec.write({"next_retry_at": fields.Datetime.now() - timedelta(minutes=1)})
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_fail_req):
+                r3 = svc.run_outbound_import()
+            self.assertTrue(r3["round_complete"])
+            self.assertEqual(f_rec.attempt_count, 2, "Due failure must be tried ONCE per run, not twice")
+            self.assertEqual(colli_calls["n"], 2)
+
+            # Age >14 days -> needs_attention; automatic run skips it, but manual "Retry Now" still works!
+            f_rec.write({"first_failed_at": fields.Datetime.now() - timedelta(days=15), "state": "needs_attention"})
+
+            def fake_fixed_req(self_client, order, method, path, payload=None, headers=None):
+                if path == "order/BUN-SKIPFAIL-01":
+                    return 200, ord_fail
+                if path == "order/BUN-SKIPFAIL-01/colli":
+                    return 200, self._colli(qty=2)
+                return 404, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_fixed_req):
+                f_rec.action_retry_now()
+            self.assertEqual(f_rec.state, "resolved")
+            self.assertEqual(
+                self.env["sale.order"].sudo().search_count([("client_order_ref", "=", "BUN-SKIPFAIL-01")]), 1
+            )
+
+        # ------------------------------------------------------------------
+        # Staging Fix 6: 3-tuple return signatures preserved for existing callers
+        # ------------------------------------------------------------------
+        def test_19_fix6_three_tuple_signatures_preserved(self):
+            svc = self.env["monta.outbound.import.service"].sudo()
+            ord_so = self._make_bun_order("BUN-SIG-SO", qty=1)["Order"]
+            so, ok_so, err_so = svc._import_bun_as_sale_order(
+                self.cfg, ord_so, {"TEST-BUN-1KG": 1.0}, datetime(2026, 12, 5, 11, 0, 0)
+            )
+            self.assertTrue(so)
+            self.assertTrue(ok_so)
+            self.assertIsNone(err_so)
+
+            ord_pk = self._make_bun_order("BUN-SIG-PK", qty=1)["Order"]
+            pk, ok_pk, err_pk = svc._import_as_standalone_picking(
+                self.cfg, ord_pk, {"TEST-BUN-1KG": 1.0}, datetime(2026, 12, 5, 11, 0, 0), is_bun=True
+            )
+            self.assertTrue(pk)
+            self.assertTrue(ok_pk)
+            self.assertIsNone(err_pk)
 

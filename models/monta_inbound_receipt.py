@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 import json
 import logging
+import threading
 from collections import defaultdict
 from datetime import timedelta
 
-from odoo import Command, api, fields, models, _
+from odoo import Command, api, fields, models, tools, _
 from odoo.exceptions import UserError
 
 from ..services.monta_client import MontaClient
@@ -515,7 +516,70 @@ class MontaInboundReceiptService(models.AbstractModel):
         return True
 
     @api.model
-    def run_inbound_receipt_sync(self):
+    def _monta_in_test_mode(self):
+        return (
+            bool(getattr(threading.current_thread(), "testing", False))
+            or bool(self.env.registry.in_test_mode())
+            or bool(tools.config.get("test_enable"))
+            or bool(self.env.context.get("monta_no_commit"))
+        )
+
+    @api.model
+    def _monta_commit_cursor(self):
+        self.env.cr.commit()
+
+    @api.model
+    def _queue_locked_receipt_retry(self, open_picking, po, combined_items):
+        """
+        Queue a receipt_confirm retry 5 minutes later when a receipt was locked by
+        another job, without alerting and without incrementing attempt_count.
+        """
+        if "monta.confirmation.retry" not in self.env or not open_picking:
+            return False
+        Retry = self.env["monta.confirmation.retry"].sudo()
+        next_dt = fields.Datetime.now() + timedelta(minutes=5)
+        payload = {
+            "items": [
+                {
+                    "event_id": it["event"].id if it.get("event") and getattr(it["event"], "id", False) else 0,
+                    "product_id": it["product"].id,
+                    "qty": float(it["qty"] or 0.0),
+                    "received_dt": fields.Datetime.to_string(it["received_dt"]),
+                }
+                for it in combined_items
+            ]
+        }
+        serialized = json.dumps(payload, default=str, ensure_ascii=False)
+        existing = Retry.search([
+            ("picking_id", "=", open_picking.id),
+            ("operation_type", "=", "receipt_confirm"),
+            ("state", "in", ("pending", "failed_permanent")),
+        ], limit=1)
+        if existing:
+            new_next = min(existing.next_retry_at, next_dt) if existing.next_retry_at else next_dt
+            existing.sudo().write({
+                "state": "pending",
+                "next_retry_at": new_next,
+                "payload_json": serialized,
+                "last_error": "Deferred: receipt was locked by another Monta job.",
+            })
+            return existing
+        return Retry.create({
+            "picking_id": open_picking.id,
+            "operation_type": "receipt_confirm",
+            "monta_ref": po.name if po else open_picking.origin or open_picking.name,
+            "state": "pending",
+            "attempt_count": 0,
+            "first_failed_at": fields.Datetime.now(),
+            "last_attempt_at": fields.Datetime.now(),
+            "next_retry_at": next_dt,
+            "last_error": "Deferred: receipt was locked by another Monta job.",
+            "payload_json": serialized,
+            "waiting_for_lot": False,
+        })
+
+    @api.model
+    def run_inbound_receipt_sync(self, allow_commit=False):
         """
         Pull received inbounds from Monta GET /inbounds?sinceid=<last_id> and
         validate matching open Monta/IN receipts (or create draft receipts if unforecasted).
@@ -529,6 +593,8 @@ class MontaInboundReceiptService(models.AbstractModel):
         summary = {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 0}
         if not cfg or not cfg.enabled or not cfg.inbound_receipt_sync_enable:
             return summary
+
+        can_commit = bool(allow_commit) and not self._monta_in_test_mode()
 
         company = self._resolve_target_company(cfg)
         dest_loc = self._resolve_monta_dest_location(cfg, company)
@@ -707,6 +773,8 @@ class MontaInboundReceiptService(models.AbstractModel):
                             "raw_json": json.dumps(row, ensure_ascii=False),
                         })
                         summary["draft_unforecasted"] += 1
+                    if can_commit:
+                        self._monta_commit_cursor()
                 except Exception as exc:
                     summary["errors"] += 1
                     Log.log_event(
@@ -720,17 +788,6 @@ class MontaInboundReceiptService(models.AbstractModel):
         # 5. Apply grouped receipts per open Monta/IN picking (savepoint per picking)
         for pick_id, items in grouped_for_picking.items():
             open_picking, po = picking_po_map[pick_id]
-            # Row lock (FOR UPDATE SKIP LOCKED): if another job is working on this receipt,
-            # leave events as needs_review so the next run picks them up cleanly.
-            if callable(getattr(open_picking, "_monta_try_lock_picking_skip_locked", None)) and not open_picking._monta_try_lock_picking_skip_locked():
-                _logger.info("[Monta Inbound] Receipt %s skipped: locked by another job.", open_picking.name)
-                for it in items:
-                    if it.get("event") and it["event"].exists():
-                        it["event"].sudo().write({
-                            "state": "needs_review",
-                            "note": "Deferred: receipt was locked by another Monta job; will retry next run.",
-                        })
-                continue
             # Adjustment 6: Merge any prior unbooked (needs_review) inbound events on this same
             # waiting receipt so a second batch adds to the first without ever double-counting.
             new_ev_ids = {it["event"].id for it in items if it.get("event")}
@@ -750,6 +807,24 @@ class MontaInboundReceiptService(models.AbstractModel):
                 }
                 for pev in prior_events
             ] + list(items)
+
+            # Row lock (FOR UPDATE SKIP LOCKED): if another job is working on this receipt,
+            # mark events needs_review AND queue a receipt_confirm retry (+5 min, no alert, no attempt bump)
+            # so the receipt is still booked even if no new inbound event ever arrives.
+            if callable(getattr(open_picking, "_monta_try_lock_picking_skip_locked", None)) and not open_picking._monta_try_lock_picking_skip_locked():
+                _logger.info("[Monta Inbound] Receipt %s skipped: locked by another job (queued +5m retry).", open_picking.name)
+                with self.env.cr.savepoint():
+                    for it in items:
+                        if it.get("event") and it["event"].exists():
+                            it["event"].sudo().write({
+                                "state": "needs_review",
+                                "note": "Deferred: receipt was locked by another Monta job; queued retry in 5 minutes.",
+                            })
+                    self._queue_locked_receipt_retry(open_picking, po, combined_items)
+                if can_commit:
+                    self._monta_commit_cursor()
+                continue
+
             try:
                 with self.env.cr.savepoint():
                     booked_ok = self._apply_grouped_picking_receipt(
@@ -757,6 +832,8 @@ class MontaInboundReceiptService(models.AbstractModel):
                     )
                     if booked_ok:
                         summary["booked"] += len(items)
+                if can_commit:
+                    self._monta_commit_cursor()
             except Exception as exc:
                 summary["errors"] += 1
                 err_txt = f"Failed validating Monta/IN receipt {open_picking.name}: {exc}"
@@ -791,9 +868,11 @@ class MontaInboundReceiptService(models.AbstractModel):
                             ]
                         },
                     )
+                if can_commit:
+                    self._monta_commit_cursor()
 
         if highest_seen_id > cfg.inbound_last_id:
-            cfg.sudo().write({"inbound_last_id": highest_seen_id})
+            cfg._monta_write_config_safe({"inbound_last_id": highest_seen_id}, allow_commit=can_commit)
 
         if summary["fetched"] or summary["errors"]:
             Log.log_event(
@@ -806,6 +885,8 @@ class MontaInboundReceiptService(models.AbstractModel):
                 level="error" if summary["errors"] > 0 else "info",
                 category="inbound_receipt",
             )
+            if can_commit:
+                self._monta_commit_cursor()
         return summary
 
     @api.model
@@ -817,7 +898,7 @@ class MontaInboundReceiptService(models.AbstractModel):
             _logger.info("[Monta Inbound Cron] Skipping run: shared HTTP 429 cooldown is active.")
             return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 0}
         try:
-            return self.run_inbound_receipt_sync()
+            return self.run_inbound_receipt_sync(allow_commit=True)
         except Exception:
             _logger.exception("[Monta Inbound Cron] Inbound receipt sync failed")
             return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 1}

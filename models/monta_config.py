@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 from datetime import timedelta
+import logging
 import threading
 
 from odoo import SUPERUSER_ID, api, fields, models, tools, _
 from odoo.exceptions import ValidationError
 
 from ..utils.html_markup import Markup
+
+_logger = logging.getLogger(__name__)
 
 
 class MontaConfig(models.Model):
@@ -409,9 +412,10 @@ class MontaConfig(models.Model):
     )
     rate_limit_until = fields.Datetime(
         string="Monta HTTP 429 Wait Until (UTC)",
+        compute="_compute_rate_limit_until",
+        store=False,
         readonly=True,
-        copy=False,
-        help="Shared cooldown set when any Monta background job receives HTTP 429. Other background jobs wait until this timestamp; manual user sends are never blocked.",
+        help="Shared cooldown stored in ir.config_parameter ('monta.rate_limit_until') when any Monta background job receives HTTP 429. Other background jobs wait until this timestamp; manual user sends are never blocked.",
     )
     bun_first_raw_logged = fields.Boolean(
         string="First Raw BUN Response Logged",
@@ -825,14 +829,61 @@ class MontaConfig(models.Model):
             or bool(self.env.context.get("monta_no_commit"))
         )
 
+    def _compute_rate_limit_until(self):
+        until_dt = self.get_rate_limit_until()
+        for rec in self:
+            rec.rate_limit_until = until_dt
+
+    @api.model
+    def _monta_is_serialization_failure(self, exc):
+        pgcode = getattr(exc, "pgcode", None)
+        if pgcode == "40001":
+            return True
+        return "could not serialize access" in str(exc or "").lower()
+
+    @api.model
+    def _monta_write_config_safe(self, vals, allow_commit=True, max_retries=3):
+        """
+        Safely write cursor/state fields onto monta.config from a background job:
+          - In test mode or when allow_commit=False: writes normally in current transaction.
+          - In production (allow_commit=True): commits prior work first, writes vals,
+            and commits immediately. On PostgreSQL SerializationFailure (40001), rolls back
+            and retries up to max_retries (3) times.
+        """
+        if not vals:
+            return True
+        if not allow_commit or self._monta_in_test_mode():
+            cfg = self.sudo().get_singleton()
+            cfg.sudo().write(vals)
+            return True
+
+        self.env.cr.commit()
+        retries = max(1, int(max_retries or 3))
+        for attempt in range(1, retries + 1):
+            try:
+                cfg = self.sudo().get_singleton()
+                cfg.sudo().write(vals)
+                self.env.cr.commit()
+                return True
+            except Exception as exc:
+                self.env.cr.rollback()
+                if self._monta_is_serialization_failure(exc) and attempt < retries:
+                    _logger.warning(
+                        "[Monta Config] SerializationFailure writing %s (attempt %d/%d); retrying.",
+                        sorted(vals.keys()), attempt, retries,
+                    )
+                    continue
+                raise
+        return False
+
     @api.model
     def set_rate_limit_until(self, seconds=None, until_dt=None):
         """
-        Save a shared HTTP 429 'wait until' timestamp so all background Monta jobs
-        respect it and stop cleanly until the next run.
-        Never blocks manual user pushes.
-        In production (outside tests), writes via a short dedicated cursor so
-        concurrent jobs see the cooldown immediately.
+        Save a shared HTTP 429 'wait until' timestamp ONLY in ir.config_parameter
+        'monta.rate_limit_until' (never writes monta.config).
+        In production (outside tests): uses a short second cursor with
+        SET LOCAL lock_timeout = '2s' and NEVER falls back to writing in the main
+        transaction (if the second cursor fails, logs a warning and continues).
         """
         now = fields.Datetime.now()
         if until_dt is not None:
@@ -848,10 +899,8 @@ class MontaConfig(models.Model):
         if not target or target <= now:
             return False
 
-        target_str = fields.Datetime.to_string(target)
-
-        def _apply(env):
-            ICP = env["ir.config_parameter"].sudo()
+        if self._monta_in_test_mode():
+            ICP = self.env["ir.config_parameter"].sudo()
             existing_raw = ICP.get_param(self._RATE_LIMIT_PARAM_KEY)
             existing_dt = False
             if existing_raw:
@@ -860,32 +909,49 @@ class MontaConfig(models.Model):
                 except Exception:
                     existing_dt = False
             final_dt = max(target, existing_dt) if existing_dt else target
-            final_str = fields.Datetime.to_string(final_dt)
-            ICP.set_param(self._RATE_LIMIT_PARAM_KEY, final_str)
-            cfg = env["monta.config"].sudo().search([], limit=1)
-            if cfg and (not cfg.rate_limit_until or cfg.rate_limit_until < final_dt):
-                cfg.sudo().write({"rate_limit_until": final_dt})
+            ICP.set_param(self._RATE_LIMIT_PARAM_KEY, fields.Datetime.to_string(final_dt))
             return final_dt
-
-        if self._monta_in_test_mode():
-            return _apply(self.env)
 
         try:
             with self.env.registry.cursor() as rl_cr:
-                rl_env = api.Environment(rl_cr, SUPERUSER_ID, {})
-                res = _apply(rl_env)
+                rl_cr.execute("SET LOCAL lock_timeout = '2s'")
+                rl_cr.execute(
+                    "SELECT value FROM ir_config_parameter WHERE key = %s FOR UPDATE",
+                    (self._RATE_LIMIT_PARAM_KEY,),
+                )
+                row = rl_cr.fetchone()
+                existing_dt = False
+                if row and row[0]:
+                    try:
+                        existing_dt = fields.Datetime.from_string(row[0])
+                    except Exception:
+                        existing_dt = False
+                final_dt = max(target, existing_dt) if existing_dt else target
+                final_str = fields.Datetime.to_string(final_dt)
+                if row is not None:
+                    rl_cr.execute(
+                        "UPDATE ir_config_parameter SET value = %s, write_date = NOW() WHERE key = %s",
+                        (final_str, self._RATE_LIMIT_PARAM_KEY),
+                    )
+                else:
+                    rl_cr.execute(
+                        "INSERT INTO ir_config_parameter (key, value, create_uid, write_uid, create_date, write_date) "
+                        "VALUES (%s, %s, %s, %s, NOW(), NOW()) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, write_date = NOW()",
+                        (self._RATE_LIMIT_PARAM_KEY, final_str, SUPERUSER_ID, SUPERUSER_ID),
+                    )
                 rl_cr.commit()
-                return res
-        except Exception:
-            try:
-                with self.env.cr.savepoint():
-                    return _apply(self.env)
-            except Exception:
-                return target
+                return final_dt
+        except Exception as exc:
+            _logger.warning(
+                "[Monta Rate Limit] Could not update shared %s via second cursor (continuing without main-tx write): %s",
+                self._RATE_LIMIT_PARAM_KEY, exc,
+            )
+            return False
 
     @api.model
     def get_rate_limit_until(self, now=None):
-        """Return the shared HTTP 429 wait-until UTC datetime if still in the future, else False."""
+        """Return the shared HTTP 429 wait-until UTC datetime from ir.config_parameter if still in the future, else False."""
         now = now or fields.Datetime.now()
         if isinstance(now, str):
             now = fields.Datetime.from_string(now)
@@ -894,6 +960,7 @@ class MontaConfig(models.Model):
         if not self._monta_in_test_mode():
             try:
                 with self.env.registry.cursor() as rl_cr:
+                    rl_cr.execute("SET LOCAL lock_timeout = '2s'")
                     rl_cr.execute(
                         "SELECT value FROM ir_config_parameter WHERE key = %s LIMIT 1",
                         (self._RATE_LIMIT_PARAM_KEY,),
@@ -913,11 +980,6 @@ class MontaConfig(models.Model):
             except Exception:
                 dt = False
 
-        if not dt:
-            cfg = self.sudo().search([], limit=1)
-            if cfg and cfg.rate_limit_until:
-                dt = cfg.rate_limit_until
-
         if dt and dt > now:
             return dt
         return False
@@ -929,10 +991,19 @@ class MontaConfig(models.Model):
 
     @api.model
     def clear_rate_limit_until(self):
-        self.env["ir.config_parameter"].sudo().set_param(self._RATE_LIMIT_PARAM_KEY, "")
-        cfg = self.sudo().search([], limit=1)
-        if cfg and cfg.rate_limit_until:
-            cfg.sudo().write({"rate_limit_until": False})
+        if self._monta_in_test_mode():
+            self.env["ir.config_parameter"].sudo().set_param(self._RATE_LIMIT_PARAM_KEY, "")
+            return True
+        try:
+            with self.env.registry.cursor() as rl_cr:
+                rl_cr.execute("SET LOCAL lock_timeout = '2s'")
+                rl_cr.execute(
+                    "UPDATE ir_config_parameter SET value = '', write_date = NOW() WHERE key = %s",
+                    (self._RATE_LIMIT_PARAM_KEY,),
+                )
+                rl_cr.commit()
+        except Exception as exc:
+            _logger.warning("[Monta Rate Limit] Could not clear %s: %s", self._RATE_LIMIT_PARAM_KEY, exc)
         return True
 
     def action_dry_run_bun_import(self):

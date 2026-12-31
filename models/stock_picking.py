@@ -5127,7 +5127,27 @@ class StockPicking(models.Model):
             try:
                 shipped_by_sku = OutboundSvc.extract_shipped_sku_quantities(client, order_payload)
             except Exception as exc:
-                _logger.warning("[Monta] Could not fetch colli/lines for %s (%s), falling back to move demand: %s", self.name, ref, exc)
+                err = f"Could not read shipped quantities from Monta /colli for {self.name} ({ref}): {exc}"
+                _logger.warning("[Monta] %s", err)
+                self.sudo().write({"monta_confirm_error": err})
+                Log.log_event(
+                    name=f"Shipped Quantities Fetch Failed [{self.name}]",
+                    payload={"picking": self.name, "monta_ref": ref, "error": str(exc)},
+                    level="error",
+                    sale_order=self.sale_id,
+                    picking=self,
+                    category="shipment_confirm",
+                )
+                if "monta.confirmation.retry" in self.env:
+                    self.env["monta.confirmation.retry"].sudo().record_failure(
+                        picking=self,
+                        operation_type="shipment_confirm",
+                        monta_ref=ref,
+                        error_message=err,
+                        payload={"meta": meta},
+                        skip_alert=True,
+                    )
+                return False
 
             # Step 10: Compare sent lines (monta_sent_lines_json) vs shipped_by_sku (or order lines if no /colli)
             change_res = self._monta_check_and_record_order_change(
