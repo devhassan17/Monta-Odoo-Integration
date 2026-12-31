@@ -3163,8 +3163,24 @@ class StockPicking(models.Model):
                 self.env.registry, pending.ids, stop_on_settings_error=True
             )
 
-        # 3. Check shared pending-too-long ticket (Correction 4, non-blocking)
-        self._monta_check_pending_too_long_ticket()
+        # 3. Check shared pending-too-long ticket (Correction 4, non-blocking).
+        # Run in a fresh cursor so PostgreSQL REPEATABLE READ does not still see
+        # deliveries that were just pushed and committed in step 2's new cursors.
+        try:
+            with self.env.registry.cursor() as check_cr:
+                try:
+                    check_env = api.Environment(check_cr, SUPERUSER_ID, {})
+                    check_env["stock.picking"]._monta_check_pending_too_long_ticket()
+                    check_cr.commit()
+                except Exception:
+                    check_cr.rollback()
+                    _logger.exception(
+                        "[Monta Pending Cron] Unexpected error checking pending-too-long ticket"
+                    )
+        except Exception:
+            _logger.exception(
+                "[Monta Pending Cron] Failed opening cursor for pending-too-long ticket check"
+            )
         return len(pending)
 
     def _monta_check_existing_before_retry_post(self, sale_order, webshop_order_id):

@@ -775,6 +775,42 @@ if not HAS_ODOO:
             self.assertIn("sent to Monta", t._raw().get("_messages", [])[-1])
             self.assertFalse(t.stage_id.fold, "Shared ticket must NOT be auto-closed")
 
+        def test_04b_cron_pending_check_runs_in_fresh_cursor_no_false_ticket_after_send(self):
+            # REPEATABLE READ regression test: a delivery waiting >4h that succeeds
+            # inside _cron_monta_process_pending_pushes (new cursor) MUST NOT trigger
+            # a false "1 delivery waits for Monta" ticket from the cron's stale snapshot.
+            five_hours_ago = sys.modules["odoo.fields"].Datetime.now() - timedelta(hours=5)
+            due_past = sys.modules["odoo.fields"].Datetime.now() - timedelta(minutes=5)
+            _so, p = self._make_order_and_picking("SO-RR-SENT")
+            p.write({
+                "monta_push_state": "pending",
+                "monta_push_queued_at": five_hours_ago,
+                "monta_push_first_failed_at": five_hours_ago,
+                "monta_push_next_retry_at": due_past,
+                "monta_push_attempts": 5,
+                "monta_push_last_error_kind": "post_5xx",
+                "monta_push_error": "HTTP 503",
+            })
+            self.cr.commit()
+            self.cr._state = self.db.snapshot()
+
+            # Monta is back up: the pending push succeeds in step 2's new cursor
+            self.reg.http_handler = lambda m, path, pl: (200, {"OrderId": 7777, "WebshopOrderId": "SO-RR-SENT"})
+            processed = self.env["stock.picking"]._cron_monta_process_pending_pushes()
+            self.assertEqual(processed, 1)
+
+            # Inspect committed DB via a fresh cursor: picking is sent, 0 false tickets!
+            with self.reg.cursor() as verify_cr:
+                verify_env = _Step5Env(self.db, self.reg, cursor=verify_cr)
+                p_fresh = verify_env["stock.picking"].browse(p.id)
+                self.assertTrue(p_fresh.monta_pushed)
+                self.assertEqual(p_fresh.monta_push_state, "sent")
+                self.assertEqual(
+                    len(verify_env["helpdesk.ticket"].search([])),
+                    0,
+                    "Must NOT create a pending-too-long ticket for a delivery that was just sent",
+                )
+
         # ------------------------------------------------------------------
         # 5. Correction 5: Own settings (401, 403, Code 2, URL guard, not configured)
         # ------------------------------------------------------------------
@@ -1298,6 +1334,10 @@ if HAS_ODOO:
                 wvals["is_subscription"] = True
             so.sudo().with_context(monta_skip_push=True).write(wvals)
 
+            group = self.env["procurement.group"].sudo().create({
+                "name": name,
+                "sale_id": so.id,
+            })
             p = self.env["stock.picking"].sudo().with_context(monta_skip_push=True).create({
                 "picking_type_id": self.warehouse.out_type_id.id,
                 "location_id": self.stock_loc.id,
@@ -1305,6 +1345,7 @@ if HAS_ODOO:
                 "partner_id": self.partner.id,
                 "company_id": self.company.id,
                 "sale_id": so.id,
+                "group_id": group.id,
                 "origin": f"{so.name} (Subscription Renewal - INV/TEST)",
                 "monta_webshop_order_id": wid or f"{name}-20270115",
                 "move_ids": [Command.create({
@@ -1314,10 +1355,11 @@ if HAS_ODOO:
                     "product_uom": prod.uom_id.id,
                     "location_id": self.stock_loc.id,
                     "location_dest_id": self.customer_loc.id,
+                    "group_id": group.id,
                 })],
             })
             p.sudo().with_context(monta_skip_push=True).action_confirm()
-            return so, p
+            return so, p.with_context(monta_skip_push=False)
 
         def test_real_01_codes_aspnet_dict_settings_and_timeout_get_first(self):
             # Correction 1: Codes + whole word state vs status
