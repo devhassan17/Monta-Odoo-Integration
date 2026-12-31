@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_monta_change_home_delivery_wizard_form" model="ir.ui.view">
+        <field name="name">monta.change.home.delivery.wizard.form</field>
+        <field name="model">monta.change.home.delivery.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Change to Home Delivery">
+                <sheet>
+                    <group>
+                        <field name="sale_order_id"/>
+                        <field name="customer_id"/>
+                        <field name="commercial_partner_id" invisible="1"/>
+                        <field name="current_shipping_id"/>
+                        <field name="current_shipper_code"/>
+                        <field name="partner_shipping_id"
+                               options="{'no_create': True, 'no_create_edit': True, 'no_open': True}"/>
+                    </group>
+                    <div class="alert alert-danger" role="alert" invisible="not incomplete_address_warning">
+                        <field name="incomplete_address_warning" readonly="1" nolabel="1"/>
+                    </div>
+                    <div class="alert alert-warning" role="alert" invisible="not pickup_address_warning">
+                        <field name="pickup_address_warning" readonly="1" nolabel="1"/>
+                    </div>
+                    <p class="text-muted">
+                        This updates the delivery address on the order and any unsent open deliveries,
+                        clears the Monta pickup shipper code and options, and writes one internal log note.
+                        Already-sent deliveries are not changed. No email is sent and nothing is pushed to Monta.
+                    </p>
+                </sheet>
+                <footer>
+                    <button name="action_confirm"
+                            type="object"
+                            string="Change to Home Delivery"
+                            class="btn-primary"/>
+                    <button string="Cancel" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+</odoo>
+

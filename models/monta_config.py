@@ -201,6 +201,14 @@ class MontaConfig(models.Model):
              "or country is missing. When OFF: sends the exact legacy payload.",
     )
     # Delivery Options Visibility
+    home_delivery_only = fields.Boolean(
+        string="Home & Business Delivery Only",
+        default=False,
+        help="When ON: shows the home/business delivery notice at checkout, warns when the delivery "
+             "address looks like a pickup point (never blocking), cleans pickup shipper codes and "
+             "pickup contacts on open draft/sent website carts at checkout, and enables the "
+             "'Change to home delivery' button and shipper-code warnings on sales orders.",
+    )
     enable_next_day_delivery = fields.Boolean(
         string="Enable Next Day Delivery",
         default=True,

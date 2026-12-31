@@ -22,3 +22,4 @@ from . import monta_subscription_sync
 from . import monta_inbound_receipt
 from . import monta_confirmation_retry
 from . import monta_stock_diff
+from . import monta_change_home_delivery_wizard

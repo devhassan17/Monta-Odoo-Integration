@@ -21,39 +21,6 @@
     border-color: #E5007D;
 }
 
-
-/* ── Custom checkbox (pink filled checkmark) ── */
-.monta-checkbox {
-    appearance: none;
-    -webkit-appearance: none;
-    width: 20px;
-    height: 20px;
-    border: 2px solid #adb5bd;
-    border-radius: 4px;
-    background: #fff;
-    cursor: pointer;
-    position: relative;
-    transition: border-color 0.15s, background-color 0.15s;
-    flex-shrink: 0;
-}
-
-.monta-checkbox:checked {
-    border-color: #E5007D;
-    background-color: #E5007D;
-}
-
-.monta-checkbox:checked::after {
-    content: '';
-    position: absolute;
-    left: 5px;
-    top: 1px;
-    width: 6px;
-    height: 11px;
-    border: solid white;
-    border-width: 0 2px 2px 0;
-    transform: rotate(45deg);
-}
-
 .monta-radio:checked::after {
     content: '';
     position: absolute;
@@ -89,60 +56,3 @@
     cursor: default;
     vertical-align: middle;
 }
-
-/* ── Pickup point box ── */
-.monta-pickup-box {
-    display: none;
-    background-color: #fcfcfc;
-}
-
-.monta-pickup-box.show {
-    display: block;
-}
-
-/* ── Pickup result cards ── */
-.monta-pickup-card {
-    border: 1px solid #dee2e6;
-    border-radius: 6px;
-    padding: 12px 14px;
-    background: #fff;
-    cursor: pointer;
-    transition: border-color 0.15s, box-shadow 0.15s;
-}
-
-.monta-pickup-card:hover {
-    border-color: #E5007D;
-    box-shadow: 0 2px 8px rgba(229, 0, 125, 0.08);
-}
-
-.monta-pickup-card.active {
-    border: 2px solid #E5007D;
-    background: #fff8fb;
-}
-
-.monta-pickup-card-title { font-size: 0.9rem; font-weight: 700; color: #212529; }
-.monta-pickup-card-address { font-size: 0.82rem; color: #6c757d; margin: 4px 0 6px; line-height: 1.4; }
-.monta-pickup-card-footer {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 0.78rem;
-    border-top: 1px solid #f1f3f5;
-    padding-top: 6px;
-}
-.monta-pickup-card-distance { color: #495057; font-weight: 500; }
-.monta-pickup-card-carrier {
-    background: #e9ecef;
-    color: #495057;
-    padding: 2px 7px;
-    border-radius: 10px;
-    font-size: 0.72rem;
-    font-weight: 600;
-}
-.monta-pickup-card-price { font-size: 0.88rem; font-weight: 700; color: #E5007D; }
-
-/* ── Scrollbar ── */
-.monta-pickup-list::-webkit-scrollbar { width: 5px; }
-.monta-pickup-list::-webkit-scrollbar-track { background: #f1f1f1; border-radius: 4px; }
-.monta-pickup-list::-webkit-scrollbar-thumb { background: #ced4da; border-radius: 4px; }
-.monta-pickup-list::-webkit-scrollbar-thumb:hover { background: #adb5bd; }

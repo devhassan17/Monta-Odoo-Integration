@@ -5,12 +5,14 @@ import re
 from collections import defaultdict
 from datetime import date, datetime
 
+from html import escape as html_escape
 from odoo import api, fields, models, _
-from odoo.exceptions import AccessError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 
 from ..services.monta_client import MontaClient
 from ..utils.address import split_street, split_street_legacy, split_street_safe
 from ..utils.pack import expand_to_leaf_components
+from ..utils.pickup_detection import partner_matches_pickup_keywords
 from ..utils.sku import resolve_sku
 
 _logger = logging.getLogger(__name__)
@@ -216,6 +218,498 @@ class SaleOrder(models.Model):
             "views": [(view.id if view else False, "list"), (False, "form")],
             "domain": [("id", "in", invalid_orders.ids)],
             "context": {"search_default_not_marked": 1},
+            "target": "current",
+        }
+        if search_view:
+            action["search_view_id"] = [search_view.id, "search"]
+        return action
+
+    # ---------------------------------------------------------
+    # Step 8: Home Delivery Only (cart cleanup, wizard & list)
+    # ---------------------------------------------------------
+    def _monta_user_can_change_to_home_delivery(self):
+        """Return True iff the current user is a Sales Manager or Monta Admin."""
+        return self._monta_user_can_edit_ship_without_mollie()
+
+    def _monta_is_public_partner(self, partner):
+        """Return True if partner is empty or belongs to the website/public user."""
+        if not partner:
+            return True
+        website = getattr(self, "website_id", False) if self else False
+        if website:
+            pub_user = getattr(website, "user_id", False)
+            if pub_user and getattr(pub_user, "partner_id", False) and pub_user.partner_id.id == partner.id:
+                return True
+        try:
+            pub_partner = self.env.ref("base.public_partner", raise_if_not_found=False)
+            if pub_partner and pub_partner.id == partner.id:
+                return True
+            pub_user_ref = self.env.ref("base.public_user", raise_if_not_found=False)
+            if pub_user_ref and getattr(pub_user_ref, "partner_id", False) and pub_user_ref.partner_id.id == partner.id:
+                return True
+        except Exception:
+            pass
+        user_ids = getattr(partner, "user_ids", False)
+        if user_ids:
+            try:
+                if any(u._is_public() for u in user_ids if hasattr(u, "_is_public")):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @api.model
+    def _monta_partner_missing_address_fields(self, partner):
+        """Return list of missing required delivery address fields (street, postcode, city, country)."""
+        if not partner:
+            return ["street", "postcode", "city", "country"]
+        missing = []
+        if not (getattr(partner, "street", "") or "").strip():
+            missing.append("street")
+        if not (getattr(partner, "zip", "") or "").strip():
+            missing.append("postcode")
+        if not (getattr(partner, "city", "") or "").strip():
+            missing.append("city")
+        if not getattr(partner, "country_id", False):
+            missing.append("country")
+        return missing
+
+    def _monta_partner_is_complete_home_address(self, partner):
+        """Return True if partner has complete street/postcode/city/country and no pickup keywords."""
+        if not partner or self._monta_is_public_partner(partner):
+            return False
+        if self._monta_partner_missing_address_fields(partner):
+            return False
+        if partner_matches_pickup_keywords(
+            name=getattr(partner, "name", "") or "",
+            company_name=getattr(partner, "company_name", "") or "",
+            street=getattr(partner, "street", "") or "",
+            street2=getattr(partner, "street2", "") or "",
+        ):
+            return False
+        return True
+
+    def _monta_partner_looks_like_pickup(self, partner):
+        """
+        Return True if partner looks like a pickup point (by keyword, reused confirmed
+        pickup contact, or cart-level cleared pickup marker). Never counts the customer's
+        own main address for the reused-contact rule.
+        """
+        self.ensure_one()
+        if not partner:
+            return False
+        if partner_matches_pickup_keywords(
+            name=getattr(partner, "name", "") or "",
+            company_name=getattr(partner, "company_name", "") or "",
+            street=getattr(partner, "street", "") or "",
+            street2=getattr(partner, "street2", "") or "",
+        ):
+            return True
+        main_partner = self.partner_id
+        if main_partner and partner.id == main_partner.id:
+            return False
+        if (
+            main_partner
+            and getattr(main_partner, "commercial_partner_id", False)
+            and partner.id == main_partner.commercial_partner_id.id
+        ):
+            return False
+        if self._monta_is_public_partner(partner):
+            return False
+        cleared_p = getattr(self, "monta_cleared_pickup_partner_id", False)
+        if cleared_p and cleared_p.id == partner.id:
+            return True
+        domain = [
+            ("state", "=", "sale"),
+            ("partner_shipping_id", "=", partner.id),
+            ("monta_shipper_code", "!=", False),
+            ("monta_shipper_code", "!=", ""),
+        ]
+        if self.id:
+            domain.append(("id", "!=", self.id))
+        return bool(self.env["sale.order"].sudo().search(domain, limit=1))
+
+    def _monta_has_active_payment_transaction(self):
+        """Return True if this order has a payment transaction in pending, authorized, or done state."""
+        self.ensure_one()
+        txs = getattr(self, "transaction_ids", False)
+        if txs:
+            if any(getattr(tx, "state", False) in ("pending", "authorized", "done") for tx in txs):
+                return True
+        if "payment.transaction" in self.env and self.id:
+            Tx = self.env["payment.transaction"].sudo()
+            if "sale_order_ids" in Tx._fields:
+                if Tx.search([
+                    ("sale_order_ids", "in", [self.id]),
+                    ("state", "in", ("pending", "authorized", "done")),
+                ], limit=1):
+                    return True
+        return False
+
+    def _monta_clean_draft_pickup_cart(self):
+        """
+        Step 8 (Point 6): On open draft/sent website carts when home_delivery_only is ON,
+        clear monta_shipper_code and monta_shipper_options. If partner_shipping_id is a
+        pickup contact (not main address) and the customer's own address is complete (and
+        not the website's public user), switch partner_shipping_id to partner_id. Otherwise
+        keep partner_shipping_id and mark monta_cleared_pickup_partner_id so the checkout
+        warning displays.
+        Never touches confirmed orders, carts with pending/authorized/done payments,
+        res.partner records, prices, delivery lines, or carriers.
+        """
+        self.ensure_one()
+        cfg = self._monta_config()
+        if not cfg or not getattr(cfg, "home_delivery_only", False):
+            return False
+        if self.state not in ("draft", "sent"):
+            return False
+        if not getattr(self, "website_id", False):
+            return False
+
+        has_code = bool((self.monta_shipper_code or "").strip())
+        has_opts = bool((self.monta_shipper_options or "").strip())
+        if not has_code and not has_opts:
+            return False
+
+        if self._monta_has_active_payment_transaction():
+            return False
+
+        vals = {
+            "monta_shipper_code": False,
+            "monta_shipper_options": False,
+        }
+
+        main_partner = self.partner_id
+        shipping_partner = self.partner_shipping_id
+
+        # Guest carts: never use the public user's address as the customer's own address
+        if main_partner and not self._monta_is_public_partner(main_partner):
+            main_commercial_id = (
+                main_partner.commercial_partner_id.id
+                if getattr(main_partner, "commercial_partner_id", False)
+                else main_partner.id
+            )
+            is_separate_shipping_contact = bool(
+                shipping_partner
+                and shipping_partner.id != main_partner.id
+                and shipping_partner.id != main_commercial_id
+            )
+            if is_separate_shipping_contact:
+                if self._monta_partner_is_complete_home_address(main_partner):
+                    vals["partner_shipping_id"] = main_partner.id
+                    vals["monta_cleared_pickup_partner_id"] = False
+                else:
+                    vals["monta_cleared_pickup_partner_id"] = shipping_partner.id
+
+        self.with_context(
+            skip_monta_write_hook=True,
+            monta_skip_push=True,
+            monta_cleaning_pickup_cart=True,
+        ).write(vals)
+        return True
+
+    def action_open_change_to_home_delivery_wizard(self):
+        """Open the 'Change to home delivery' wizard (Sales Managers & Monta Admins only)."""
+        self.ensure_one()
+        if not self._monta_user_can_change_to_home_delivery():
+            raise AccessError(
+                _("Only Sales Managers and Monta Admins can change an order to home delivery.")
+            )
+        cfg = self._monta_config()
+        if not cfg or not getattr(cfg, "home_delivery_only", False):
+            raise UserError(
+                _("Home & Business Delivery Only is turned off in Monta Configuration.")
+            )
+        if self.state == "cancel":
+            raise UserError(_("Cannot change a cancelled order to home delivery."))
+
+        default_shipping = False
+        if self.partner_id and self._monta_partner_is_complete_home_address(self.partner_id):
+            old_country = (
+                (self.partner_shipping_id.country_id if self.partner_shipping_id else False)
+                or (self.partner_id.country_id if self.partner_id else False)
+            )
+            if not old_country or not self.partner_id.country_id or old_country.id == self.partner_id.country_id.id:
+                default_shipping = self.partner_id.id
+
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Change to home delivery"),
+            "res_model": "monta.change.home.delivery.wizard",
+            "view_mode": "form",
+            "target": "new",
+            "context": {
+                "default_sale_order_id": self.id,
+                "default_partner_shipping_id": default_shipping,
+            },
+        }
+
+    def _monta_format_partner_address_summary(self, partner):
+        if not partner:
+            return "-"
+        parts = [
+            (getattr(partner, "name", "") or "").strip(),
+            (getattr(partner, "company_name", "") or "").strip(),
+            (getattr(partner, "street", "") or "").strip(),
+            (getattr(partner, "street2", "") or "").strip(),
+            " ".join(
+                p for p in [
+                    (getattr(partner, "zip", "") or "").strip(),
+                    (getattr(partner, "city", "") or "").strip(),
+                ] if p
+            ),
+            (partner.country_id.code if getattr(partner, "country_id", False) else ""),
+        ]
+        return ", ".join(p for p in parts if p) or f"Partner #{partner.id}"
+
+    def _monta_change_to_home_delivery(self, new_shipping_partner):
+        """
+        Switch a pickup-point order/subscription to a customer home/business delivery address.
+        - Sales Managers and Monta Admins only, when home_delivery_only is ON.
+        - Requires street, postcode, city, and country on the new address.
+        - Stops if the new address is in another country (VAT check).
+        - Stops if any open delivery is pending push or has an open send/cancel retry.
+        - Preserves price, taxes, fiscal position, pricelist, carrier, and next invoice date.
+        - Updates ONLY unsent open outgoing deliveries; leaves sent/done/cancelled deliveries untouched.
+        - Never edits res.partner, sends no email, and does not push to Monta.
+        - Writes ONE internal log note on the sales order.
+        """
+        self.ensure_one()
+        if not self._monta_user_can_change_to_home_delivery():
+            raise AccessError(
+                _("Only Sales Managers and Monta Admins can change an order to home delivery.")
+            )
+        cfg = self._monta_config()
+        if not cfg or not getattr(cfg, "home_delivery_only", False):
+            raise UserError(
+                _("Home & Business Delivery Only is turned off in Monta Configuration.")
+            )
+        if self.state == "cancel":
+            raise UserError(_("Cannot change a cancelled order to home delivery."))
+        if not new_shipping_partner:
+            raise UserError(_("Please choose a delivery address."))
+        if self._monta_is_public_partner(new_shipping_partner):
+            raise UserError(_("Cannot use the public website contact as a delivery address."))
+
+        # Must belong to the same customer/company
+        order_comm = (
+            self.partner_id.commercial_partner_id
+            if getattr(self.partner_id, "commercial_partner_id", False)
+            else self.partner_id
+        )
+        new_comm = (
+            new_shipping_partner.commercial_partner_id
+            if getattr(new_shipping_partner, "commercial_partner_id", False)
+            else new_shipping_partner
+        )
+        if order_comm and new_comm and order_comm.id != new_comm.id:
+            raise UserError(_("The selected delivery address does not belong to this customer."))
+
+        # Adjustment 6: require complete street, postcode, city, and country
+        missing = self._monta_partner_missing_address_fields(new_shipping_partner)
+        if missing:
+            raise UserError(
+                _("The selected delivery address is incomplete. Missing: %s.")
+                % ", ".join(missing)
+            )
+
+        # Adjustment 4: stop on cross-country change (VAT)
+        old_country = (
+            (self.partner_shipping_id.country_id if self.partner_shipping_id else False)
+            or (self.partner_id.country_id if self.partner_id else False)
+        )
+        new_country = new_shipping_partner.country_id
+        if old_country and new_country and old_country.id != new_country.id:
+            raise UserError(
+                _("The new address is in another country. Please ask finance to check the VAT first.")
+            )
+
+        # Adjustment 5: stop if an open delivery is currently being sent or cancelled in Monta
+        open_outgoing = self.picking_ids.filtered(
+            lambda p: p.picking_type_code == "outgoing"
+            and p.state not in ("done", "cancel")
+            and not getattr(p, "monta_bun_import", False)
+        )
+        has_pending_push = any(
+            getattr(p, "monta_push_state", False) == "pending"
+            for p in open_outgoing
+        )
+        has_open_retry = False
+        if not has_pending_push and open_outgoing and "monta.confirmation.retry" in self.env:
+            has_open_retry = bool(
+                self.env["monta.confirmation.retry"].sudo().search([
+                    ("picking_id", "in", open_outgoing.ids),
+                    ("operation_type", "in", ("outbound_push", "outbound_cancel", "outbound_cancel_verify")),
+                    ("state", "=", "pending"),
+                ], limit=1)
+            )
+        if has_pending_push or has_open_retry:
+            raise UserError(
+                _("A delivery of this order is being sent to Monta. Try again in a few minutes.")
+            )
+
+        # Snapshot order financials so price, taxes, fiscal position, pricelist, carrier,
+        # and next invoice date stay 100% unchanged after partner_shipping_id changes.
+        old_shipping = self.partner_shipping_id
+        old_code = (self.monta_shipper_code or "").strip()
+        orig_fiscal_pos_id = self.fiscal_position_id.id if ("fiscal_position_id" in self._fields and self.fiscal_position_id) else False
+        orig_pricelist_id = self.pricelist_id.id if ("pricelist_id" in self._fields and self.pricelist_id) else False
+        orig_carrier_id = self.carrier_id.id if ("carrier_id" in self._fields and self.carrier_id) else False
+        orig_next_inv_date = self.next_invoice_date if "next_invoice_date" in self._fields else False
+        orig_lines = [
+            (
+                line,
+                line.price_unit,
+                list(line.tax_id.ids) if "tax_id" in line._fields else None,
+            )
+            for line in self.order_line
+        ]
+
+        # Classify pickings BEFORE writing partner_shipping_id so we can protect sent pickings
+        # from Odoo's sale_stock write() propagation.
+        unsent_pickings = open_outgoing.filtered(
+            lambda p: not p.monta_pushed
+            and getattr(p, "monta_push_state", False) not in ("sent", "pending")
+        )
+        protected_partner_map = {
+            p: (p.partner_id.id if p.partner_id else False)
+            for p in self.picking_ids
+            if p not in unsent_pickings
+        }
+
+        safe_ctx = {
+            "skip_monta_write_hook": True,
+            "monta_skip_push": True,
+            "monta_changing_to_home_delivery": True,
+            "tracking_disable": True,
+        }
+        self.with_context(**safe_ctx).write({
+            "partner_shipping_id": new_shipping_partner.id,
+            "monta_shipper_code": False,
+            "monta_shipper_options": False,
+            "monta_cleared_pickup_partner_id": False,
+        })
+
+        # Restore any financial/subscription field if Odoo recomputed it on partner_shipping_id write
+        restore_order_vals = {}
+        if "fiscal_position_id" in self._fields:
+            cur_fp = self.fiscal_position_id.id if self.fiscal_position_id else False
+            if cur_fp != orig_fiscal_pos_id:
+                restore_order_vals["fiscal_position_id"] = orig_fiscal_pos_id
+        if "pricelist_id" in self._fields:
+            cur_pl = self.pricelist_id.id if self.pricelist_id else False
+            if cur_pl != orig_pricelist_id:
+                restore_order_vals["pricelist_id"] = orig_pricelist_id
+        if "carrier_id" in self._fields:
+            cur_car = self.carrier_id.id if self.carrier_id else False
+            if cur_car != orig_carrier_id:
+                restore_order_vals["carrier_id"] = orig_carrier_id
+        if "next_invoice_date" in self._fields:
+            if self.next_invoice_date != orig_next_inv_date:
+                restore_order_vals["next_invoice_date"] = orig_next_inv_date
+        if restore_order_vals:
+            self.with_context(**safe_ctx).write(restore_order_vals)
+
+        for line, orig_price, orig_tax_ids in orig_lines:
+            line_restore = {}
+            if line.price_unit != orig_price:
+                line_restore["price_unit"] = orig_price
+            if orig_tax_ids is not None and list(line.tax_id.ids) != orig_tax_ids:
+                line_restore["tax_id"] = [(6, 0, orig_tax_ids)]
+            if line_restore:
+                line.with_context(**safe_ctx).write(line_restore)
+
+        # Restore any sent/done/cancelled picking if sale_stock modified it, and update unsent pickings
+        for p, orig_pid in protected_partner_map.items():
+            cur_pid = p.partner_id.id if p.partner_id else False
+            if cur_pid != orig_pid:
+                p.sudo().with_context(monta_skip_push=True, tracking_disable=True).write({"partner_id": orig_pid})
+
+        updated_unsent_names = []
+        for p in unsent_pickings:
+            if (p.partner_id.id if p.partner_id else False) != new_shipping_partner.id:
+                p.sudo().with_context(monta_skip_push=True, tracking_disable=True).write({
+                    "partner_id": new_shipping_partner.id,
+                })
+            updated_unsent_names.append(p.name)
+
+        old_summary = self._monta_format_partner_address_summary(old_shipping)
+        new_summary = self._monta_format_partner_address_summary(new_shipping_partner)
+        unsent_txt = (
+            f"Updated unsent delivery(ies): {', '.join(updated_unsent_names)}."
+            if updated_unsent_names
+            else "No unsent open deliveries were updated."
+        )
+        self.message_post(
+            body=(
+                f"Monta Integration: Changed to home delivery.<br/>"
+                f"Previous delivery address: {html_escape(old_summary)}<br/>"
+                f"New delivery address: {html_escape(new_summary)}<br/>"
+                f"Cleared shipper code: {html_escape(old_code or '-')}<br/>"
+                f"{html_escape(unsent_txt)} Already-sent deliveries were left untouched."
+            ),
+            subtype_xmlid="mail.mt_note",
+            partner_ids=[],
+        )
+        return True
+
+    @api.model
+    def _monta_get_pickup_subscriptions(self):
+        """
+        Return running (3_progress) and paused (4_paused) confirmed subscriptions
+        in Monta-configured companies that still have a monta_shipper_code.
+        Always viewable read-only even when home_delivery_only is OFF.
+        """
+        configs = self.env["monta.config"].sudo().search([])
+        company_ids = set()
+        for cfg in configs:
+            if cfg.allowed_company_ids:
+                company_ids.update(cfg.allowed_company_ids.ids)
+            else:
+                company_ids.update(self.env["res.company"].sudo().search([]).ids)
+        if not company_ids:
+            company_ids.update(self.env["res.company"].sudo().search([]).ids)
+
+        domain = [
+            ("state", "in", ["sale", "done"]),
+            ("company_id", "in", list(company_ids)),
+            ("monta_shipper_code", "!=", False),
+            ("monta_shipper_code", "!=", ""),
+        ]
+        f = self._fields
+        if "subscription_state" in f:
+            domain.append(("subscription_state", "in", ["3_progress", "4_paused"]))
+        elif "is_subscription" in f:
+            domain.append(("is_subscription", "=", True))
+        elif "plan_id" in f:
+            domain.append(("plan_id", "!=", False))
+        else:
+            return self.browse()
+
+        return self.sudo().search(domain).filtered(
+            lambda o: not (o.name and o.name.startswith("BC"))
+            and not getattr(o, "monta_bun_import", False)
+        )
+
+    @api.model
+    def action_open_pickup_subscriptions(self):
+        """Open read-only list of running and paused subscriptions with a pickup shipper code."""
+        orders = self._monta_get_pickup_subscriptions()
+        view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_pickup_subscriptions_list",
+            raise_if_not_found=False,
+        )
+        search_view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_pickup_subscriptions_search",
+            raise_if_not_found=False,
+        )
+        action = {
+            "type": "ir.actions.act_window",
+            "name": _("Pickup Subscriptions"),
+            "res_model": "sale.order",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": [("id", "in", orders.ids)],
             "target": "current",
         }
         if search_view:
@@ -925,14 +1419,58 @@ class SaleOrder(models.Model):
                     _("Only Sales Managers and Monta Admins can edit 'Ship Without Mollie'.")
                 )
 
+        # Step 8: Detect manual partner_shipping_id change while monta_shipper_code stays set
+        manual_ship_warn_orders = []
+        if (
+            "partner_shipping_id" in vals
+            and not self.env.context.get("monta_changing_to_home_delivery")
+            and not self.env.context.get("monta_cleaning_pickup_cart")
+            and not ("monta_shipper_code" in vals and not vals.get("monta_shipper_code"))
+        ):
+            new_ship_id = vals.get("partner_shipping_id") or False
+            for order in self:
+                if order.state == "cancel":
+                    continue
+                shipper_code = (order.monta_shipper_code or "").strip()
+                if not shipper_code:
+                    continue
+                cur_ship_id = order.partner_shipping_id.id if order.partner_shipping_id else False
+                if new_ship_id == cur_ship_id:
+                    continue
+                cfg = order._monta_config()
+                if cfg and getattr(cfg, "home_delivery_only", False):
+                    manual_ship_warn_orders.append((order, shipper_code))
+
         # ✅ prevent recursion: internal monta writes should not re-trigger
         if self.env.context.get("skip_monta_write_hook"):
-            return super().write(vals)
+            res = super().write(vals)
+            for order, shipper_code in manual_ship_warn_orders:
+                order.message_post(
+                    body=(
+                        f"⚠️ Monta Integration: Delivery address was changed by hand, but Monta Shipper Code "
+                        f"({html_escape(shipper_code)}) is still set. Parcels will still be sent to the "
+                        f"pickup point until 'Change to home delivery' is used."
+                    ),
+                    subtype_xmlid="mail.mt_note",
+                    partner_ids=[],
+                )
+            return res
 
         tracked_fields = {"partner_id", "order_line", "client_order_ref", "validity_date", "commitment_date"}
         needs_sync = any(f in vals for f in tracked_fields)
 
         res = super().write(vals)
+
+        for order, shipper_code in manual_ship_warn_orders:
+            order.message_post(
+                body=(
+                    f"⚠️ Monta Integration: Delivery address was changed by hand, but Monta Shipper Code "
+                    f"({html_escape(shipper_code)}) is still set. Parcels will still be sent to the "
+                    f"pickup point until 'Change to home delivery' is used."
+                ),
+                subtype_xmlid="mail.mt_note",
+                partner_ids=[],
+            )
 
         if needs_sync:
             for order in self:

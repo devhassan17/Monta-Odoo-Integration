@@ -99,10 +99,11 @@
                         </group>
 
                         <group string="Website Delivery Settings">
+                            <field name="home_delivery_only" widget="boolean_toggle"/>
                             <field name="enable_next_day_delivery" widget="boolean_toggle"/>
                             <field name="next_day_allowed_partner_ids" widget="many2many_tags" invisible="enable_next_day_delivery == False" placeholder="Leave empty for all customers..."/>
-                            <field name="enable_pickup_points" widget="boolean_toggle"/>
-                            <field name="pickup_allowed_partner_ids" widget="many2many_tags" invisible="enable_pickup_points == False" placeholder="Leave empty for all customers..."/>
+                            <field name="enable_pickup_points" widget="boolean_toggle" invisible="1"/>
+                            <field name="pickup_allowed_partner_ids" widget="many2many_tags" invisible="1"/>
                         </group>
                         
                         <group string="Inbound Settings">
