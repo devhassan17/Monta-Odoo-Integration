@@ -32,6 +32,8 @@ class SaleOrderLine(models.Model):
         orders.write({"monta_needs_sync": True})
 
     def create(self, vals_list):
+        if self.env.context.get("monta_no_extra_so_line"):
+            return self.browse()
         recs = super().create(vals_list)
         try:
             recs._touch_parent_for_monta()

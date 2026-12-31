@@ -184,11 +184,14 @@ class MontaUseMontaProductsWizard(models.TransientModel):
                 })
             )
 
-        # 4. Add lines for products currently on the picking that were NOT shipped by Monta
+        # 4. Add lines for storable products currently on the picking that were NOT shipped by Monta
+        #    (DISC and other non-storable products keep their ordered quantity and are not shown here)
         for pid, qty_odoo in odoo_qty_by_pid.items():
             if pid in covered_pids:
                 continue
             prod = odoo_prod_by_pid[pid]
+            if not picking._monta_is_storable_product(prod):
+                continue
             sku = odoo_sku_by_pid.get(pid, "")
             line_cmds.append(
                 Command.create({

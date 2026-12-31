@@ -460,6 +460,7 @@ if not HAS_ODOO:
         _monta_classify_line_diff = RealStockPicking._monta_classify_line_diff
         _monta_check_and_record_order_change = RealStockPicking._monta_check_and_record_order_change
         _monta_user_can_use_monta_products = RealStockPicking._monta_user_can_use_monta_products
+        _monta_is_storable_product = RealStockPicking._monta_is_storable_product
         action_open_changed_in_monta_pickings = RealStockPicking.action_open_changed_in_monta_pickings
         _monta_close_applied_monta_products_waiting_for_lot = RealStockPicking._monta_close_applied_monta_products_waiting_for_lot
         _monta_validate_without_backorder_preserving_so = RealStockPicking._monta_validate_without_backorder_preserving_so
@@ -473,9 +474,17 @@ if not HAS_ODOO:
             self.tickets = []
             self.logs = []
 
+    class _Step10PickingType(_Step10CtxMixin, _s9._SimRecordSet):
+        _name = "stock.picking.type"
+        _fields = {"name": True, "display_name": True, "code": True, "create_backorder": True}
+
+        def _defaults(self):
+            return {"code": "outgoing", "create_backorder": "ask"}
+
     class _Step10Env(_s9._Step9Env):
         def __init__(self, db, registry, cursor=None, context=None, user_id=None, is_super=True):
             super().__init__(db, registry, cursor=cursor, context=context, user_id=user_id, is_super=is_super)
+            self._models["stock.picking.type"] = _Step10PickingType(self)
             self._models["product.product"] = _Step10Product(self)
             self._models["monta.config"] = _Step10Config(self)
             self._models["sale.order"] = _Step10SaleOrder(self)
@@ -819,6 +828,66 @@ if not HAS_ODOO:
             self.assertEqual(pk.date_done, datetime(2026, 12, 10, 13, 0, 0))
             self.assertEqual(self.db.backorder_created, [])
             self.assertTrue(any("Inv Manager" in m["body"] and "Use Monta's products" in m["body"] for m in self.db.posted_messages))
+
+        def test_06_disc_non_storable_moves_and_create_backorder_always(self):
+            disc = self.env["product.product"].create({
+                "name": "Discount",
+                "display_name": "[DISC] Discount",
+                "default_code": "DISC",
+                "type": "consu",
+                "is_storable": False,
+                "weight": 0.0,
+                "uom_id": self.uom_unit,
+            })
+            self.db.on_hand_by_prod[disc.id] = 0.0  # Non-storable has 0 quant!
+
+            # 1. Normal order with DISC line, Monta reports only coffee -> closes with NO backorder
+            so_d, pk_d = self._make_so_and_pk("S10-DISC-OK", [(self.tr1000, 2.0), (disc, 1.0)])
+            pk_d.action_push_to_monta()
+            self.db.shipped_by_sku_override = {"TR1000W-KC": 2.0}
+            self.db.backorder_created.clear()
+            self.assertTrue(pk_d._monta_validate_on_shipped_confirmation(webshop_order_id=so_d.name, meta={}))
+            self.assertEqual(pk_d.state, "done")
+            self.assertEqual(self.db.backorder_created, [])
+
+            # 2. Old delivery without monta_sent_lines_json, ML250W + DISC, Monta ships ML1000W -> stays open!
+            so_old, pk_old = self._make_so_and_pk("S10-DISC-OLD", [(self.ml250, 1.0), (disc, 1.0)])
+            pk_old.write({"monta_pushed": True, "monta_push_state": "sent", "monta_sent_lines_json": False})
+            self.db.shipped_by_sku_override = {"ML1000W": 1.0}
+            self.assertFalse(pk_old._monta_validate_on_shipped_confirmation(webshop_order_id=so_old.name, meta={}))
+            self.assertNotEqual(pk_old.state, "done")
+            self.assertFalse(pk_old.monta_order_changed)
+
+            # 3. Replaced product with DISC line -> Use Monta's products keeps DISC qty & closes without backorder
+            so_r, pk_r = self._make_so_and_pk("S10-DISC-REPL", [(self.ml250, 1.0), (disc, 1.0)])
+            pk_r.action_push_to_monta()
+            self.db.shipped_by_sku_override = {"ML1000W": 1.0}
+            self.assertFalse(pk_r._monta_validate_on_shipped_confirmation(webshop_order_id=so_r.name, meta={}))
+            self.assertTrue(pk_r.monta_order_changed)
+            inv_mgr = self.env["res.users"].create({"name": "Inv Manager 2", "login": "invmgr2_s10", "groups": ["stock.group_stock_manager"]})
+            res_r = self.env.with_user(inv_mgr, is_super=False)["stock.picking"].browse(pk_r.id)._monta_apply_monta_products_and_close(
+                [{"sku": "ML1000W", "product": self.ml1000, "qty_monta": 1.0}]
+            )
+            self.assertTrue(res_r["closed"])
+            self.assertEqual(pk_r.state, "done")
+            disc_mv = pk_r.move_ids.filtered(lambda m: m.product_id.id == disc.id)[0]
+            self.assertEqual(disc_mv.quantity, 1.0)
+
+            # 4. Operation type with create_backorder == 'always' stops with UserError
+            always_pt = self.env["stock.picking.type"].create({
+                "name": "Always BO",
+                "display_name": "Always BO",
+                "code": "outgoing",
+                "create_backorder": "always",
+            })
+            so_alw, pk_alw = self._make_so_and_pk("S10-ALW", [(self.ml250, 1.0)])
+            pk_alw.write({"picking_type_id": always_pt.id})
+            with self.assertRaises(_SimUserError):
+                pk_alw._monta_validate_without_backorder_preserving_so(
+                    active_moves=pk_alw.move_ids,
+                    move_target_qty={pk_alw.move_ids[0].id: 1.0},
+                    shipped_dt=datetime(2026, 12, 10, 13, 0, 0),
+                )
 
 
 # ==============================================================================
@@ -1371,7 +1440,8 @@ if HAS_ODOO:
                 order_payload={"Lines": [{"Sku": "QA-S10-ML1000W", "OrderedQuantity": 1}]}
             )
             self.assertTrue(pk_cb.monta_order_changed)
-            self.assertEqual(len(pk_cb.message_ids - msgs_0), 1)
+            chg_msgs_1 = (pk_cb.message_ids - msgs_0).filtered(lambda m: "Monta changed" in (m.body or ""))
+            self.assertEqual(len(chg_msgs_1), 1)
 
             self.mock_http_handler = lambda m, p, pl: (
                 (200, self._colli_body({"QA-S10-ML250W": 2})) if "/colli" in str(p) else (200, {})
@@ -1381,7 +1451,8 @@ if HAS_ODOO:
             self.mock_http_handler = None
             self.assertEqual(pk_cb.state, "done")
             self.assertFalse(pk_cb.monta_order_changed)
-            self.assertEqual(len(pk_cb.message_ids - msgs_0), 2)
+            chg_msgs_2 = (pk_cb.message_ids - msgs_0).filtered(lambda m: "Monta changed" in (m.body or ""))
+            self.assertEqual(len(chg_msgs_2), 2)
 
             # 2. Subscription renewal with replaced product -> next renewal is sent normally!
             prod_sub = self._make_product("QA S10 Sub 250g", "QA-S10-SUB250", weight=0.25, recurring=True)
@@ -1515,3 +1586,168 @@ if HAS_ODOO:
                 so_dk._prepare_monta_lines(),
                 [{"Sku": "QA-S10-ML250W", "OrderedQuantity": 3, "Description": "QA-S10-ML250W"}],
             )
+
+        def test_real_05_disc_non_storable_subscription_renewal_and_normal_so_line(self):
+            # Non-storable DISC product (type='consu', is_storable=False) — creates delivery moves, no quants
+            disc_vals = {
+                "name": "QA S10 Discount",
+                "default_code": "DISC",
+                "monta_sku": "DISC",
+                "type": "consu",
+                "list_price": -5.0,
+                "weight": 0.0,
+                "company_id": self.company.id,
+            }
+            if "is_storable" in self.env["product.product"]._fields:
+                disc_vals["is_storable"] = False
+            prod_disc = self.env["product.product"].sudo().create(disc_vals)
+
+            # 1. Replaced product with a DISC line on the order:
+            #    stays open, "Use Monta's products" works, NO backorder, SO lines stay the same!
+            ml250_before = self._on_hand(self.prod_ml250)
+            ml1000_before = self._on_hand(self.prod_ml1000)
+            so_dr, pk_dr = self._make_order_and_picking(
+                "QA-S10-DISC-REPL", [(self.prod_ml250, 1.0), (prod_disc, 1.0)]
+            )
+            orig_dr_line_ids = list(so_dr.order_line.ids)
+            orig_dr_prods = list(so_dr.order_line.mapped("product_id").ids)
+            pk_dr.action_push_to_monta()
+            self.mock_http_handler = lambda m, p, pl: (
+                (200, self._colli_body({"QA-S10-ML1000W": 1})) if "/colli" in str(p) else (200, {"OrderId": "M-DR"})
+            )
+            self.assertFalse(pk_dr._monta_validate_on_shipped_confirmation(webshop_order_id=so_dr.name, meta={}))
+            self.mock_http_handler = None
+            self.assertNotEqual(pk_dr.state, "done")
+            self.assertTrue(pk_dr.monta_order_changed)
+
+            wiz_act = pk_dr.with_user(self.inv_manager).action_open_use_monta_products_wizard()
+            wiz = self.env["monta.use.monta.products.wizard"].with_user(self.inv_manager).browse(wiz_act["res_id"])
+            self.assertFalse(
+                wiz.line_ids.filtered(lambda l: l.product_id.id == prod_disc.id),
+                "DISC must NOT be shown as 'Not shipped by Monta' in the wizard",
+            )
+            wiz.action_confirm()
+            self.assertEqual(pk_dr.state, "done")
+            self.assertFalse(so_dr.picking_ids.filtered(lambda p: p.backorder_id.id == pk_dr.id), "No backorder created!")
+            self.assertEqual(list(so_dr.order_line.ids), orig_dr_line_ids, "Sales order lines stay the same!")
+            self.assertEqual(list(so_dr.order_line.mapped("product_id").ids), orig_dr_prods)
+            self.assertEqual(self._on_hand(self.prod_ml250), ml250_before)
+            self.assertEqual(self._on_hand(self.prod_ml1000), ml1000_before - 1.0)
+
+            # 2. Normal order with a DISC line, Monta reports only the coffee -> closes, NO backorder
+            so_dn, pk_dn = self._make_order_and_picking(
+                "QA-S10-DISC-NORM", [(self.prod_tr1000, 2.0), (prod_disc, 1.0)]
+            )
+            pk_dn.action_push_to_monta()
+            self.mock_http_handler = lambda m, p, pl: (
+                (200, self._colli_body({"QA-S10-TR1000W": 2})) if "/colli" in str(p) else (200, {"OrderId": "M-DN"})
+            )
+            self.assertTrue(pk_dn._monta_validate_on_shipped_confirmation(webshop_order_id=so_dn.name, meta={}))
+            self.mock_http_handler = None
+            self.assertEqual(pk_dn.state, "done")
+            self.assertFalse(so_dn.picking_ids.filtered(lambda p: p.backorder_id.id == pk_dn.id), "No backorder for DISC!")
+
+            # 3. Real short shipment with a DISC line -> ONE backorder with ONLY the missing coffee (no DISC!)
+            so_ds, pk_ds = self._make_order_and_picking(
+                "QA-S10-DISC-SHORT", [(self.prod_tr1000, 5.0), (prod_disc, 1.0)]
+            )
+            pk_ds.action_push_to_monta()
+            self.mock_http_handler = lambda m, p, pl: (
+                (200, self._colli_body({"QA-S10-TR1000W": 3})) if "/colli" in str(p) else (200, {"OrderId": "M-DS"})
+            )
+            self.assertTrue(pk_ds._monta_validate_on_shipped_confirmation(webshop_order_id=so_ds.name, meta={}))
+            self.mock_http_handler = None
+            self.assertEqual(pk_ds.state, "done")
+            ds_bos = so_ds.picking_ids.filtered(lambda p: p.backorder_id.id == pk_ds.id)
+            self.assertEqual(len(ds_bos), 1)
+            self.assertEqual(ds_bos.move_ids.mapped("product_id"), self.prod_tr1000)
+            self.assertEqual(ds_bos.move_ids[0].product_uom_qty, 2.0)
+            self.assertTrue(ds_bos.monta_block_auto_push_backorder)
+
+            # 4. Old delivery without monta_sent_lines_json, with ML250W + DISC, Monta ships only ML1000W ->
+            #    stays open, no changed flag, ML250W stock stays the same
+            ml250_before_old = self._on_hand(self.prod_ml250)
+            so_do, pk_do = self._make_order_and_picking(
+                "QA-S10-DISC-OLD", [(self.prod_ml250, 1.0), (prod_disc, 1.0)]
+            )
+            pk_do.sudo().write({"monta_pushed": True, "monta_push_state": "sent", "monta_sent_lines_json": False})
+            self.mock_http_handler = lambda m, p, pl: (
+                (200, self._colli_body({"QA-S10-ML1000W": 1})) if "/colli" in str(p) else (200, {})
+            )
+            self.assertFalse(pk_do._monta_validate_on_shipped_confirmation(webshop_order_id=so_do.name, meta={}))
+            self.mock_http_handler = None
+            self.assertNotEqual(pk_do.state, "done")
+            self.assertFalse(pk_do.monta_order_changed)
+            self.assertEqual(self._on_hand(self.prod_ml250), ml250_before_old)
+
+            # 5. After "Use Monta's products" on a subscription: next renewal invoice & delivery have normal lines
+            prod_sub_u = self._make_product("QA S10 Sub UMP 250g", "QA-S10-SUBUMP", weight=0.25, recurring=True)
+            prod_sub_u.sudo().write({"invoice_policy": "order"})
+            self.env["stock.quant"].sudo()._update_available_quantity(prod_sub_u, self.stock_loc, 50.0)
+            so_su, pk_su1 = self._make_order_and_picking(
+                "QA-S10-SUB-UMP", [(prod_sub_u, 1.0)], is_sub=True, is_renewal=True, inv_name="INV/SU1"
+            )
+            orig_su_line_ids = list(so_su.order_line.ids)
+            self.assertTrue(pk_su1.with_context(monta_create_delivery=True).action_push_to_monta())
+            self.mock_http_handler = lambda m, p, pl: (
+                (200, self._colli_body({"QA-S10-ML1000W": 1})) if "/colli" in str(p) else (200, {"OrderId": "M-SU"})
+            )
+            self.assertFalse(pk_su1._monta_validate_on_shipped_confirmation(webshop_order_id=pk_su1.monta_webshop_order_id, meta={}))
+            self.mock_http_handler = None
+            self.assertTrue(pk_su1.monta_order_changed)
+
+            wiz_su = self.env["monta.use.monta.products.wizard"].with_user(self.inv_manager).browse(
+                pk_su1.with_user(self.inv_manager).action_open_use_monta_products_wizard()["res_id"]
+            )
+            wiz_su.action_confirm()
+            self.assertEqual(pk_su1.state, "done")
+            self.assertEqual(list(so_su.order_line.ids), orig_su_line_ids, "Subscription SO lines must not change")
+            self.assertEqual(so_su.order_line.mapped("product_id"), prod_sub_u)
+
+            # Next renewal invoice (from SO) & next renewal delivery have ONLY the normal subscription line
+            inv2 = so_su.sudo()._create_invoices()
+            inv2.sudo().with_context(monta_skip_push=True).action_post()
+            inv2_prods = inv2.invoice_line_ids.filtered(lambda l: l.product_id).mapped("product_id")
+            self.assertEqual(inv2_prods, prod_sub_u)
+            pk_su2 = so_su.sudo()._monta_create_subscription_delivery(invoice=inv2)
+            self.assertTrue(pk_su2)
+            self.assertEqual(pk_su2.move_ids.mapped("product_id"), prod_sub_u)
+            self.assertTrue(pk_su2.monta_pushed)
+
+            # 6. A normal sales order line can still be created and removed as before
+            so_draft = self.env["sale.order"].sudo().create({
+                "name": "QA-S10-NORMAL-SOL",
+                "partner_id": self.partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+            })
+            sol_new = self.env["sale.order.line"].sudo().create({
+                "order_id": so_draft.id,
+                "product_id": self.prod_ml250.id,
+                "product_uom_qty": 2.0,
+                "price_unit": 15.0,
+            })
+            self.assertTrue(sol_new.exists())
+            self.assertIn(sol_new.id, so_draft.order_line.ids)
+            sol_new.sudo().unlink()
+            self.assertFalse(sol_new.exists())
+            self.assertFalse(so_draft.order_line)
+
+            # 7. Operation type with create_backorder='always' stops before validating with UserError
+            always_type = self.warehouse.out_type_id.sudo().copy({
+                "name": "QA Step10 Always Backorder",
+                "sequence_code": "QAS10ALW",
+                "create_backorder": "always",
+            })
+            so_alw, pk_alw = self._make_order_and_picking("QA-S10-ALWAYS-BO", [(self.prod_ml250, 1.0)])
+            pk_alw.sudo().write({
+                "picking_type_id": always_type.id,
+                "monta_order_changed": True,
+                "monta_actual_lines_json": json.dumps({"QA-S10-ML1000W": 1.0}),
+            })
+            wiz_alw = self.env["monta.use.monta.products.wizard"].with_user(self.inv_manager).browse(
+                pk_alw.with_user(self.inv_manager).action_open_use_monta_products_wizard()["res_id"]
+            )
+            with self.assertRaises(UserError):
+                wiz_alw.action_confirm()
+            self.assertNotEqual(pk_alw.state, "done")

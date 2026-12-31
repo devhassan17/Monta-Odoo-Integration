@@ -4755,6 +4755,23 @@ class StockPicking(models.Model):
             retry_payload={"use_monta_products": True, "waiting_for_lot": True},
         )
 
+    @api.model
+    def _monta_is_storable_product(self, product):
+        """
+        Return True iff product is a storable inventory product (tracked in stock.quant).
+        Non-storable products (e.g. DISC with type='consu' and is_storable=False, or service)
+        return False.
+        """
+        if not product:
+            return False
+        ptype = getattr(product, "type", False)
+        if ptype in ("service", "combo"):
+            return False
+        pfields = getattr(product, "_fields", {}) or {}
+        if "is_storable" in pfields and ptype == "consu":
+            return bool(getattr(product, "is_storable", False))
+        return ptype in ("product", "consu")
+
     def _monta_validate_without_backorder_preserving_so(
         self,
         active_moves,
@@ -4768,8 +4785,17 @@ class StockPicking(models.Model):
         stay completely unchanged.
         """
         self.ensure_one()
+        picking_type = getattr(self, "picking_type_id", False)
+        if picking_type and getattr(picking_type, "create_backorder", False) == "always":
+            raise UserError(
+                _(
+                    "Cannot close delivery '%s' without a backorder because operation type '%s' "
+                    "is set to always create backorders."
+                )
+                % (self.name, getattr(picking_type, "display_name", picking_type.name))
+            )
+
         so = self.sudo().sale_id
-        orig_so_line_ids = set(so.order_line.ids) if so else set()
         ref = self.monta_webshop_order_id or (so and so.name) or self.name
 
         with self.env.cr.savepoint():
@@ -4782,6 +4808,8 @@ class StockPicking(models.Model):
             res = self.sudo().with_context(
                 skip_backorder=True,
                 cancel_backorder=True,
+                picking_ids_not_to_backorder=self.ids,
+                monta_no_extra_so_line=True,
                 picking_label_report=False,
                 monta_skip_push=True,
                 monta_automated_close=True,
@@ -4795,17 +4823,6 @@ class StockPicking(models.Model):
                     monta_ref=ref,
                     retry_payload=retry_payload or {"use_monta_products": True, "waiting_for_lot": True},
                 )
-
-            # Guarantee Odoo sale_stock did not add extra 0-qty lines onto the Sales Order
-            if so:
-                extra_so_lines = so.order_line.filtered(lambda l: l.id not in orig_so_line_ids)
-                if extra_so_lines:
-                    linked_moves = self.move_ids.filtered(
-                        lambda m: getattr(m, "sale_line_id", False) and m.sale_line_id.id in extra_so_lines.ids
-                    )
-                    if linked_moves:
-                        linked_moves.sudo().write({"sale_line_id": False})
-                    extra_so_lines.sudo().with_context(skip_monta_write_hook=True).unlink()
 
             self._monta_backdate_done_picking(shipped_dt)
             self._monta_record_lot_source_on_done()
@@ -4877,7 +4894,10 @@ class StockPicking(models.Model):
         for m in active_moves:
             pid = m.product_id.id
             if pid not in remaining_by_pid:
-                move_target_qty[m.id] = 0.0
+                if not self._monta_is_storable_product(m.product_id):
+                    move_target_qty[m.id] = float(m.product_uom_qty or 0.0)
+                else:
+                    move_target_qty[m.id] = 0.0
             else:
                 avail = remaining_by_pid[pid]
                 siblings = moves_by_pid[pid]
@@ -4924,6 +4944,8 @@ class StockPicking(models.Model):
         shortages = []
         for pid, req_q in target_by_pid.items():
             prod = prod_by_pid[pid]
+            if not self._monta_is_storable_product(prod):
+                continue
             on_hand = OutboundSvc._get_on_hand_at_location(prod, self.location_id)
             if on_hand + 1e-6 < req_q:
                 shortages.append(
@@ -5114,32 +5136,40 @@ class StockPicking(models.Model):
             for move in active_moves:
                 sku, _src = resolve_sku(move.product_id, env=self.env, allow_synthetic=False)
                 sku_up = (sku or "").strip().upper()
+                is_storable = self._monta_is_storable_product(move.product_id)
                 if shipped_clean and sku_up and sku_up in remaining_sku_pool:
                     avail_shipped = remaining_sku_pool[sku_up]
                     alloc = min(move.product_uom_qty, avail_shipped) if len(active_moves.filtered(lambda m: m.product_id == move.product_id)) > 1 else avail_shipped
                     move_target_qty[move.id] = max(0.0, float(alloc))
                     remaining_sku_pool[sku_up] = max(0.0, avail_shipped - alloc)
+                elif shipped_clean and not is_storable:
+                    # Non-storable move (e.g. DISC) not reported by Monta keeps its ordered quantity
+                    move_target_qty[move.id] = move.product_uom_qty
                 elif shipped_clean and sku_up and sku_up not in shipped_keys_up:
-                    # Line was not shipped by Monta
+                    # Storable line was not shipped by Monta
                     move_target_qty[move.id] = 0.0
                 else:
                     # Fallback when no line-level breakdown was returned
                     move_target_qty[move.id] = move.product_uom_qty
 
-            # Adjustment 9: A single-line (or multi-line) order where ALL target quantities are 0
+            # Adjustment 9: A single-line (or multi-line) order where ALL storable target quantities are 0
             # must NEVER be closed with the original quantity (Odoo would auto-fill original demand!).
-            total_target_qty = sum(float(v or 0.0) for v in move_target_qty.values())
-            if total_target_qty <= 1e-6:
-                err = (
-                    f"Monta reported 0 shipped units for all ordered products on delivery {self.name} ({ref}). "
-                    f"Delivery left open so original stock is not deducted."
-                )
-                self.sudo().write({"monta_confirm_error": err})
-                return False
+            storable_moves = active_moves.filtered(lambda m: self._monta_is_storable_product(m.product_id))
+            if storable_moves:
+                total_storable_target_qty = sum(float(move_target_qty.get(m.id, 0.0) or 0.0) for m in storable_moves)
+                if total_storable_target_qty <= 1e-6:
+                    err = (
+                        f"Monta reported 0 shipped units for all ordered storable products on delivery {self.name} ({ref}). "
+                        f"Delivery left open so original stock is not deducted."
+                    )
+                    self.sudo().write({"monta_confirm_error": err})
+                    return False
 
-        # Check available on-hand stock at picking.location_id (e.g. location 224)
+        # Check available on-hand stock at picking.location_id (e.g. location 224) for storable products only
         req_by_prod = defaultdict(float)
         for move in active_moves:
+            if not self._monta_is_storable_product(move.product_id):
+                continue
             q = move_target_qty.get(move.id, 0.0)
             if q > 0:
                 req_by_prod[move.product_id] += q
