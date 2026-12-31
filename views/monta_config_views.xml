@@ -49,6 +49,11 @@
                             confirm="Mark all old unhandled returned parcels (without a return ticket and sent before the start date) as handled?"/>
                 </header>
                 <sheet>
+                    <field name="monta_stock_sync_conflict_warning" invisible="1"/>
+                    <div class="alert alert-danger mb-3" role="alert"
+                         invisible="not monta_stock_sync_conflict_warning">
+                        Stock sync and delivery booking are both ON. Stock can be counted twice.
+                    </div>
                     <group>
                         <group string="API Credentials">
                             <field name="enabled" widget="boolean_toggle"/>
@@ -118,6 +123,7 @@
                         <group string="SKU Matching &amp; Alerts">
                             <field name="match_loose" widget="boolean_toggle"/>
                             <field name="sku_require_explicit_primary" widget="boolean_toggle"/>
+                            <field name="stock_diff_enable" widget="boolean_toggle"/>
                             <field name="alert_user_ids" widget="many2many_tags"/>
                             <field name="alert_emails" placeholder="finance@moyeecoffee.com, supplychain@moyeecoffee.com"/>
                             <field name="stock_diff_pct_threshold"/>

@@ -7,7 +7,7 @@
             <list string="Monta vs Odoo Location 224 Stock Drift (Report-Only)" create="0" edit="0"
                   default_order="date desc, exceeds_threshold desc, sku asc"
                   decoration-danger="exceeds_threshold == True"
-                  decoration-warning="diff_qty != 0 and exceeds_threshold == False">
+                  decoration-warning="unexplained_diff_qty != 0 and exceeds_threshold == False">
                 <header>
                     <button name="action_run_check_from_ui"
                             type="object"
@@ -22,10 +22,15 @@
                 <field name="odoo_qty"/>
                 <field name="monta_qty"/>
                 <field name="diff_qty"/>
-                <field name="diff_pct"/>
+                <field name="explained_qty"/>
+                <field name="unexplained_diff_qty"/>
+                <field name="unexplained_diff_pct"/>
+                <field name="diff_pct" optional="hide"/>
                 <field name="standard_cost" optional="show"/>
                 <field name="currency_id" column_invisible="True"/>
-                <field name="diff_eur"/>
+                <field name="unexplained_diff_eur"/>
+                <field name="diff_eur" optional="hide"/>
+                <field name="explained_detail" optional="hide"/>
                 <field name="monta_breakdown"/>
                 <field name="exceeds_threshold" widget="badge"
                        decoration-danger="exceeds_threshold == True"
@@ -54,9 +59,14 @@
                             <field name="odoo_qty" readonly="1"/>
                             <field name="monta_qty" readonly="1"/>
                             <field name="diff_qty" readonly="1"/>
+                            <field name="explained_qty" readonly="1"/>
+                            <field name="explained_detail" readonly="1" invisible="not explained_detail"/>
+                            <field name="unexplained_diff_qty" readonly="1"/>
+                            <field name="unexplained_diff_pct" readonly="1"/>
                             <field name="diff_pct" readonly="1"/>
                             <field name="standard_cost" readonly="1"/>
                             <field name="currency_id" invisible="1"/>
+                            <field name="unexplained_diff_eur" readonly="1"/>
                             <field name="diff_eur" readonly="1"/>
                             <field name="exceeds_threshold" readonly="1"/>
                         </group>
@@ -89,6 +99,7 @@
                 <field name="sku"/>
                 <field name="product_id"/>
                 <field name="date"/>
+                <filter string="Unexplained Drift" name="unexplained_non_zero" domain="[('unexplained_diff_qty', '!=', 0)]"/>
                 <filter string="Non-Zero Drift" name="non_zero" domain="[('diff_qty', '!=', 0)]"/>
                 <filter string="Exceeds Threshold (&gt;5% or &gt;€250)" name="alerts_only" domain="[('exceeds_threshold', '=', True)]"/>
                 <group expand="0" string="Group By">

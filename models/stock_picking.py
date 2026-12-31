@@ -701,7 +701,7 @@ class StockPicking(models.Model):
     def button_validate(self):
         if not self.env.context.get("monta_automated_inbound") and not self.env.is_superuser():
             cfg = self.env["monta.config"].sudo().get_singleton()
-            if cfg and cfg.inbound_restrict_manual_edit:
+            if cfg and cfg.inbound_receipt_sync_enable and cfg.inbound_restrict_manual_edit:
                 managed_in = self.filtered(lambda p: p.is_monta_managed_receipt)
                 if managed_in:
                     has_override = self.env.user.has_group(
@@ -7566,7 +7566,7 @@ class StockMoveLineMontaLotTrack(models.Model):
         )
         if not is_auto and not self.env.is_superuser():
             cfg = self.env["monta.config"].sudo().get_singleton()
-            if cfg and cfg.inbound_restrict_manual_edit:
+            if cfg and cfg.inbound_receipt_sync_enable and cfg.inbound_restrict_manual_edit:
                 has_override = self.env.user.has_group(
                     "Monta-Odoo-Integration.group_monta_manual_receipt_override"
                 )
@@ -7620,7 +7620,7 @@ class StockMoveLineMontaLotTrack(models.Model):
         )
         if not is_auto and not self.env.is_superuser() and "product_id" in vals:
             cfg = self.env["monta.config"].sudo().get_singleton()
-            if cfg and cfg.inbound_restrict_manual_edit:
+            if cfg and cfg.inbound_receipt_sync_enable and cfg.inbound_restrict_manual_edit:
                 restricted = self.mapped("picking_id").filtered(
                     lambda p: p.is_monta_managed_receipt and p.state not in ("done", "cancel")
                 )

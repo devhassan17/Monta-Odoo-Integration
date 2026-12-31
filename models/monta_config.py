@@ -65,8 +65,8 @@ class MontaConfig(models.Model):
     )
     inbound_restrict_manual_edit = fields.Boolean(
         string="Restrict Manual Monta/IN Edits & Validation",
-        default=True,
-        help="Prevent users without the Monta manual receipt override group from validating or editing Monta/IN receipts by hand.",
+        default=False,
+        help="When Inbound Receipt Pull is ON, prevent users without the Monta manual receipt override group from validating or editing Monta/IN receipts by hand.",
     )
     warehouse_tz = fields.Char(string="Warehouse Timezone", default="Europe/Amsterdam")
     inbound_warehouse_display_name = fields.Char(string="Inbound Warehouse Display Name")
@@ -266,6 +266,16 @@ class MontaConfig(models.Model):
         string="Alert Emails",
         help="Comma-separated email addresses notified on Monta stock drift, unforecasted inbounds, or SKU conflicts.",
     )
+    stock_diff_enable = fields.Boolean(
+        string="Enable Nightly Stock Drift Check (Report Only)",
+        default=False,
+        help="When ON: nightly job compares Monta stock with Odoo Monta/Stock and reports unexplained differences. "
+             "Strictly report-only: never writes stock.quant or creates inventory adjustments.",
+    )
+    monta_stock_sync_conflict_warning = fields.Boolean(
+        string="Stock Sync Conflict Warning",
+        compute="_compute_monta_stock_sync_conflict_warning",
+    )
     stock_diff_pct_threshold = fields.Float(
         string="Stock Drift Alert Threshold (%)",
         default=5.0,
@@ -365,8 +375,8 @@ class MontaConfig(models.Model):
     )
     bun_start_date = fields.Datetime(
         string="BUN Import Start Date",
-        default="2026-12-01 00:00:00",
-        help="Only orders shipped on or after this timestamp are imported (default: 2026-12-01 00:00:00; November is already booked).",
+        default="2026-11-30 23:00:00",
+        help="Only orders shipped on or after this timestamp are imported (default: 2026-12-01 00:00:00 Europe/Amsterdam = 2026-11-30 23:00:00 UTC; November is already booked).",
     )
     bun_last_sync = fields.Datetime(
         string="Last Successful BUN Sync",
@@ -557,6 +567,28 @@ class MontaConfig(models.Model):
                 if same_name:
                     return same_name
         return team
+
+    @api.depends(
+        "validate_only_on_monta_shipped",
+        "bun_import_enable",
+        "portal_import_enable",
+        "inbound_receipt_sync_enable",
+    )
+    def _compute_monta_stock_sync_conflict_warning(self):
+        has_stock_sync_field = "stock_sync_enabled" in self._fields
+        for rec in self:
+            stock_sync_on = (
+                bool(getattr(rec, "stock_sync_enabled", False))
+                if has_stock_sync_field
+                else False
+            )
+            booking_on = bool(
+                rec.validate_only_on_monta_shipped
+                or rec.bun_import_enable
+                or rec.portal_import_enable
+                or rec.inbound_receipt_sync_enable
+            )
+            rec.monta_stock_sync_conflict_warning = stock_sync_on and booking_on
 
     @api.depends("support_ticket_team_ref")
     def _compute_support_ticket_team_warnings(self):
