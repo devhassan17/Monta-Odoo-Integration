@@ -680,9 +680,6 @@ class _SimRecordSet:
     def search_count(self, domain):
         return len(self.search(domain))
 
-    def _monta_ensure_untracked_products(self):
-        return picking_mod.StockPicking._monta_ensure_untracked_products(self)
-
     def button_validate(self):
         self.write({"state": "done"})
         if self.move_ids:
@@ -698,13 +695,14 @@ class _SimRecordSet:
         return True
 
     def __getattr__(self, name):
-        # Bind real methods from sync_mod.SaleOrder or sync_mod.StockPicking
+        # Bind real methods from sync_mod.SaleOrder or sync_mod/picking_mod StockPicking
         if self._name in ("sale.order", "stock.picking"):
-            cls = sync_mod.SaleOrder if self._name == "sale.order" else sync_mod.StockPicking
-            if hasattr(cls, name):
-                attr = getattr(cls, name)
-                if callable(attr):
-                    return types.MethodType(attr, self)
+            classes = (sync_mod.SaleOrder,) if self._name == "sale.order" else (sync_mod.StockPicking, picking_mod.StockPicking)
+            for cls in classes:
+                if hasattr(cls, name):
+                    attr = getattr(cls, name)
+                    if callable(attr):
+                        return types.MethodType(attr, self)
         if len(self._ids) == 1 and name == "picking_ids" and self._name == "sale.order":
             return _SimRecordSet(
                 self.env,
@@ -1441,7 +1439,7 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
         prod = env["product.product"].create({
             "name": "Moyee Blend 1kg",
             "default_code": "MOY-1KG",
-            "tracking": "lot",
+            "tracking": "none",
         })
         so = env["sale.order"].create({"name": "C3001"})
         picking = env["stock.picking"].create({
@@ -1476,7 +1474,7 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
         self.assertEqual(move.state, "assigned", "Move state must roll back to assigned")
         self.assertEqual(move.quantity, 0.0, "Move quantity must roll back to 0.0")
         self.assertEqual(move.date, orig_move_date, "Move date must remain unchanged")
-        self.assertEqual(prod.tracking, "lot", "Product tracking mutation must roll back")
+        self.assertEqual(prod.tracking, "none", "Product tracking must remain unchanged")
         # After rollback, error metadata, log, and retry failure record WERE persisted:
         self.assertIn("Simulated DB error", picking.monta_confirm_error or "")
         err_logs = [l for l in env.tables["monta.sale.log"] if l.get("category") == "shipment_confirm"]

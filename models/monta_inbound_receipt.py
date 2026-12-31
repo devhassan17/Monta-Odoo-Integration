@@ -248,18 +248,35 @@ class MontaInboundReceiptService(models.AbstractModel):
     def _apply_grouped_picking_receipt(self, cfg, company, dest_loc, po, picking, items):
         """
         Validate an open Monta/IN receipt with Monta's received quantities & receipt date.
+        - Deduplicates items by event ID so repeated runs never double-count.
+        - Keeps received quantities and leaves receipt open (no invented lot, no rollback)
+          if any received tracked product lacks a lot/serial number.
         - Short delivery -> creates a backorder for remaining lines/quantities.
         - Over-delivery -> books actual received quantity, flags monta_over_delivery=True,
           and notifies Purchasing.
+        Returns True if validated to 'done', False if kept open waiting for lot/wizard.
         """
         Log = self.env["monta.sale.log"].sudo()
         vendor_loc = picking.location_id or self.env.ref("stock.stock_location_suppliers", raise_if_not_found=False)
         target_dest = dest_loc or picking.location_dest_id
 
+        # Deduplicate by event.id so retries or overlapping runs never double-count
+        dedup_items = []
+        seen_ev_ids = set()
+        for it in items:
+            ev = it.get("event")
+            ev_id = ev.id if ev and getattr(ev, "id", False) else None
+            if ev_id is not None:
+                if ev_id in seen_ev_ids:
+                    continue
+                seen_ev_ids.add(ev_id)
+            dedup_items.append(it)
+        items = dedup_items
+
         qty_by_product = defaultdict(float)
         latest_received_dt = None
         for it in items:
-            qty_by_product[it["product"]] += it["qty"]
+            qty_by_product[it["product"]] += float(it["qty"] or 0.0)
             if not latest_received_dt or (it["received_dt"] and it["received_dt"] > latest_received_dt):
                 latest_received_dt = it["received_dt"]
         receipt_dt = latest_received_dt or fields.Datetime.now()
@@ -289,8 +306,9 @@ class MontaInboundReceiptService(models.AbstractModel):
                     f"{prod.display_name}: received {rec_qty} (0 expected on {picking.name})"
                 )
 
-        # Allocate received quantities across open moves
+        # Allocate received quantities across open moves without wiping user-entered lot lines
         remaining_by_prod = dict(qty_by_product)
+        move_target_qty = {}
         for move in active_moves:
             prod = move.product_id
             prod_moves = active_moves.filtered(lambda m: m.product_id.id == prod.id)
@@ -300,13 +318,13 @@ class MontaInboundReceiptService(models.AbstractModel):
             elif len(prod_moves) == 1:
                 alloc = rec_avail
             else:
-                # If last move for this product, put remainder (including any over-delivery) on it
                 if move.id == prod_moves[-1].id:
                     alloc = rec_avail
                 else:
                     alloc = min(move.product_uom_qty, rec_avail)
 
             remaining_by_prod[prod] = max(0.0, rec_avail - alloc)
+            move_target_qty[move.id] = alloc
             if alloc > move.product_uom_qty + 1e-6 and move.product_uom_qty > 0:
                 over_deliveries.append(
                     f"{prod.display_name}: received {alloc} vs {move.product_uom_qty} expected"
@@ -314,13 +332,98 @@ class MontaInboundReceiptService(models.AbstractModel):
             elif alloc + 1e-6 < move.product_uom_qty:
                 is_short = True
 
-            move.sudo().with_context(monta_automated_inbound=True).write({
-                "location_dest_id": target_dest.id,
-                "quantity": alloc,
-                "date": receipt_dt,
-            })
+            tracking = getattr(prod, "tracking", "none") or "none"
+            if tracking == "none" or alloc <= 1e-6:
+                move.sudo().with_context(monta_automated_inbound=True).write({
+                    "location_dest_id": target_dest.id,
+                    "quantity": alloc,
+                    "date": receipt_dt,
+                })
+            else:
+                move.sudo().with_context(monta_automated_inbound=True).write({
+                    "location_dest_id": target_dest.id,
+                    "date": receipt_dt,
+                })
+                lot_mls = [
+                    ml for ml in move.move_line_ids
+                    if float(getattr(ml, "quantity", 0.0) or 0.0) > 1e-6
+                    and (getattr(ml, "lot_id", False) or (getattr(ml, "lot_name", "") or "").strip())
+                ]
+                if not lot_mls:
+                    # Keep exact Monta received quantity recorded on the move with empty lot (never invent a lot)
+                    move.sudo().with_context(monta_automated_inbound=True).write({
+                        "quantity": alloc,
+                    })
+                else:
+                    # Preserve user-entered lot lines; if a second Monta batch increased alloc, keep remainder un-lotted
+                    lot_total = sum(float(getattr(ml, "quantity", 0.0) or 0.0) for ml in lot_mls)
+                    unlot_mls = [
+                        ml for ml in move.move_line_ids
+                        if not getattr(ml, "lot_id", False) and not (getattr(ml, "lot_name", "") or "").strip()
+                    ]
+                    if alloc > lot_total + 1e-6:
+                        rem = alloc - lot_total
+                        if unlot_mls:
+                            unlot_mls[0].sudo().with_context(monta_automated_inbound=True).write({
+                                "quantity": rem,
+                                "location_dest_id": target_dest.id,
+                            })
+                            for extra_ml in unlot_mls[1:]:
+                                extra_ml.sudo().with_context(monta_automated_inbound=True).unlink()
+                        else:
+                            self.env["stock.move.line"].sudo().with_context(monta_automated_inbound=True).create({
+                                "picking_id": picking.id,
+                                "move_id": move.id,
+                                "product_id": prod.id,
+                                "product_uom_id": move.product_uom.id,
+                                "location_id": move.location_id.id,
+                                "location_dest_id": target_dest.id,
+                                "quantity": rem,
+                                "company_id": company.id,
+                            })
+                    elif abs(lot_total - alloc) <= 1e-6:
+                        # Remove any leftover blank-lot lines now that person covered full qty
+                        for uml in unlot_mls:
+                            uml.sudo().with_context(monta_automated_inbound=True).unlink()
 
-        picking._monta_ensure_untracked_products()
+        expected_qty_map = {str(prod.id): float(q) for prod, q in qty_by_product.items()}
+        retry_items_payload = [
+            {
+                "event_id": it["event"].id if it.get("event") and getattr(it["event"], "id", False) else 0,
+                "product_id": it["product"].id,
+                "qty": float(it["qty"] or 0.0),
+                "received_dt": fields.Datetime.to_string(it["received_dt"]),
+            }
+            for it in items
+        ]
+
+        # Check tracked moves BEFORE validating: mixed receipt waits as a whole, received quantities kept
+        missing_lots = picking._monta_find_missing_lot_moves(
+            active_moves, move_target_qty, allow_lot_name=True
+        )
+        if missing_lots:
+            picking.sudo().with_context(monta_automated_inbound=True).write({
+                "monta_over_delivery": bool(over_deliveries),
+                "monta_inbound_expected_qty_json": json.dumps(expected_qty_map, sort_keys=True),
+                "monta_inbound_receipt_dt": receipt_dt,
+            })
+            msg = picking._monta_mark_waiting_for_lot(
+                missing_lots,
+                prefix="Received by Monta.",
+                operation_type="receipt_confirm",
+                monta_ref=po.name if po else picking.origin or picking.name,
+                retry_payload={"items": retry_items_payload, "waiting_for_lot": True},
+                target_qty_map=move_target_qty,
+            )
+            for it in items:
+                ev = it.get("event")
+                if ev and ev.exists():
+                    ev.sudo().write({"state": "needs_review", "note": msg})
+            return False
+
+        picking._monta_apply_target_quantities_preserving_lots(
+            active_moves, move_target_qty, allow_lot_name=True
+        )
         res = picking.sudo().with_context(
             monta_automated_inbound=True,
             skip_backorder=not is_short,
@@ -339,31 +442,36 @@ class MontaInboundReceiptService(models.AbstractModel):
             )
             wiz.with_context(monta_automated_inbound=True).process()
 
-        # Stamp exact Monta receipt date
+        # Adjustment 8: Never auto-confirm expired lots or unexpected wizards
+        if picking.state != "done":
+            picking.sudo().with_context(monta_automated_inbound=True).write({
+                "monta_inbound_expected_qty_json": json.dumps(expected_qty_map, sort_keys=True),
+                "monta_inbound_receipt_dt": receipt_dt,
+            })
+            picking._monta_handle_validation_not_done(
+                res,
+                operation_type="receipt_confirm",
+                monta_ref=po.name if po else picking.origin or picking.name,
+                retry_payload={"items": retry_items_payload, "waiting_for_lot": True},
+            )
+            for it in items:
+                ev = it.get("event")
+                if ev and ev.exists():
+                    ev.sudo().write({"state": "needs_review", "note": picking.monta_waiting_lot_message})
+            return False
+
+        # Stamp exact Monta receipt date & clear waiting state
+        picking._monta_backdate_done_picking(receipt_dt)
         picking.sudo().with_context(monta_automated_inbound=True).write({
-            "date_done": receipt_dt,
             "monta_over_delivery": bool(over_deliveries),
             "monta_confirm_error": False,
         })
-        picking.move_ids.filtered(lambda m: m.state == "done").sudo().with_context(
-            monta_automated_inbound=True
-        ).write({"date": receipt_dt})
-        if picking.move_line_ids:
-            picking.move_line_ids.filtered(lambda ml: ml.state == "done").sudo().with_context(
-                monta_automated_inbound=True
-            ).write({"date": receipt_dt})
-
-        if "stock.valuation.layer" in self.env and picking.move_ids:
-            done_moves = picking.move_ids.filtered(lambda m: m.state == "done")
-            if done_moves:
-                svls = self.env["stock.valuation.layer"].sudo().search([
-                    ("stock_move_id", "in", done_moves.ids)
-                ])
-                if svls:
-                    self.env.cr.execute(
-                        "UPDATE stock_valuation_layer SET create_date = %s WHERE id IN %s",
-                        (receipt_dt, tuple(svls.ids)),
-                    )
+        picking._monta_record_lot_source_on_done()
+        picking._monta_clear_waiting_for_lot()
+        for it in items:
+            ev = it.get("event")
+            if ev and ev.exists() and ev.state != "booked":
+                ev.sudo().write({"state": "booked", "note": False})
 
         # Flag over-delivery for Purchasing
         if over_deliveries:
@@ -381,9 +489,9 @@ class MontaInboundReceiptService(models.AbstractModel):
                 category="inbound_receipt",
             )
             over_html = Markup("⚠️ <b>Monta Over-Delivery Flagged for Purchasing:</b><br/>{}").format(over_msg)
-            picking.sudo().message_post(body=over_html)
+            picking.sudo().message_post(body=over_html, subtype_xmlid="mail.mt_note")
             if po:
-                po.sudo().message_post(body=over_html)
+                po.sudo().message_post(body=over_html, subtype_xmlid="mail.mt_note")
                 if po.user_id and hasattr(po, "activity_schedule"):
                     try:
                         with self.env.cr.savepoint():
@@ -396,9 +504,6 @@ class MontaInboundReceiptService(models.AbstractModel):
                     except Exception:
                         pass
             cfg.notify_alert(f"Monta Over-Delivery: {picking.name}", over_msg, target_record=po or picking)
-
-        if "monta.confirmation.retry" in self.env:
-            self.env["monta.confirmation.retry"].sudo().mark_resolved(picking, "receipt_confirm")
 
         return True
 
@@ -608,10 +713,32 @@ class MontaInboundReceiptService(models.AbstractModel):
         # 5. Apply grouped receipts per open Monta/IN picking (savepoint per picking)
         for pick_id, items in grouped_for_picking.items():
             open_picking, po = picking_po_map[pick_id]
+            # Adjustment 6: Merge any prior unbooked (needs_review) inbound events on this same
+            # waiting receipt so a second batch adds to the first without ever double-counting.
+            new_ev_ids = {it["event"].id for it in items if it.get("event")}
+            prior_events = Event.search([
+                ("picking_id", "=", open_picking.id),
+                ("state", "=", "needs_review"),
+                ("product_id", "!=", False),
+                ("id", "not in", list(new_ev_ids)),
+            ], order="monta_inbound_id asc")
+            combined_items = [
+                {
+                    "event": pev,
+                    "row": {},
+                    "product": pev.product_id,
+                    "qty": float(pev.quantity or 0.0),
+                    "received_dt": pev.received_at or fields.Datetime.now(),
+                }
+                for pev in prior_events
+            ] + list(items)
             try:
                 with self.env.cr.savepoint():
-                    self._apply_grouped_picking_receipt(cfg, company, dest_loc, po, open_picking, items)
-                    summary["booked"] += len(items)
+                    booked_ok = self._apply_grouped_picking_receipt(
+                        cfg, company, dest_loc, po, open_picking, combined_items
+                    )
+                    if booked_ok:
+                        summary["booked"] += len(items)
             except Exception as exc:
                 summary["errors"] += 1
                 err_txt = f"Failed validating Monta/IN receipt {open_picking.name}: {exc}"
@@ -642,7 +769,7 @@ class MontaInboundReceiptService(models.AbstractModel):
                                     "qty": it["qty"],
                                     "received_dt": fields.Datetime.to_string(it["received_dt"]),
                                 }
-                                for it in items
+                                for it in combined_items
                             ]
                         },
                     )
@@ -679,22 +806,64 @@ class StockMoveMontaInboundGuard(models.Model):
                     lambda p: p.is_monta_managed_receipt and p.state not in ("done", "cancel")
                 )
                 if restricted:
-                    if not self.env.user.has_group(
+                    has_override = self.env.user.has_group(
                         "Monta-Odoo-Integration.group_monta_manual_receipt_override"
-                    ):
-                        raise UserError(
-                            _(
-                                "Monta/IN receipt '%s' is managed automatically from Monta warehouse receipts. "
-                                "Manual edits require the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
-                            )
-                            % ", ".join(restricted.mapped("name"))
-                        )
-                    self.env["monta.sale.log"].sudo().log_event(
-                        name=f"Manual Override Edit on Monta/IN Receipt ({', '.join(restricted.mapped('name'))})",
-                        payload={"user": self.env.user.login, "vals": vals, "pickings": restricted.mapped("name")},
-                        level="info",
-                        picking=restricted[:1],
-                        category="manual_receipt_override",
                     )
+                    if not has_override:
+                        # Adjustment 5: Demand (product_uom_qty) or product_id edits ALWAYS need override.
+                        # Quantity edits are only exempt on waiting-for-lot receipts when the product's
+                        # total received quantity still equals what Monta reported.
+                        if {"product_uom_qty", "product_id"}.intersection(vals):
+                            raise UserError(
+                                _(
+                                    "Monta/IN receipt '%s' is managed automatically from Monta warehouse receipts. "
+                                    "Changing demand or products requires the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                                )
+                                % ", ".join(restricted.mapped("name"))
+                            )
+                        new_qty = float(vals.get("quantity") or 0.0)
+                        for p in restricted:
+                            if not p.monta_waiting_for_lot or not (p.monta_inbound_expected_qty_json or "").strip():
+                                raise UserError(
+                                    _(
+                                        "Monta/IN receipt '%s' is managed automatically from Monta warehouse receipts. "
+                                        "Manual edits require the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                                    )
+                                    % p.name
+                                )
+                            try:
+                                exp_map = {
+                                    int(k): float(v or 0.0)
+                                    for k, v in (json.loads(p.monta_inbound_expected_qty_json) or {}).items()
+                                }
+                            except Exception:
+                                exp_map = {}
+                            p_moves = p.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+                            affected_pids = set(self.filtered(lambda m: m.picking_id.id == p.id).mapped("product_id").ids)
+                            for pid in affected_pids:
+                                proj_total = sum(
+                                    (new_qty if m.id in self.ids else float(m.quantity or 0.0))
+                                    for m in p_moves
+                                    if m.product_id.id == pid
+                                )
+                                exp_total = float(exp_map.get(pid, 0.0))
+                                if abs(proj_total - exp_total) > 1e-6:
+                                    raise UserError(
+                                        _(
+                                            "Cannot change received quantity on Monta/IN receipt '%(name)s': "
+                                            "total must stay %(exp)s as reported by Monta. "
+                                            "Manual quantity changes require the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group.",
+                                            name=p.name,
+                                            exp=p._monta_format_qty(exp_total),
+                                        )
+                                    )
+                    else:
+                        self.env["monta.sale.log"].sudo().log_event(
+                            name=f"Manual Override Edit on Monta/IN Receipt ({', '.join(restricted.mapped('name'))})",
+                            payload={"user": self.env.user.login, "vals": vals, "pickings": restricted.mapped("name")},
+                            level="info",
+                            picking=restricted[:1],
+                            category="manual_receipt_override",
+                        )
         return super().write(vals)
 

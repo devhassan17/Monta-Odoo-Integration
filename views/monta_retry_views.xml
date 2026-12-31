@@ -282,6 +282,66 @@ action = model.action_open_returned_parcels()
         </field>
     </record>
 
+    <!-- Waiting for Lot Number (Step 9 / Issue 11: Deliveries, Bundles/Portal, Receipts) -->
+    <record id="view_monta_waiting_for_lot_search" model="ir.ui.view">
+        <field name="name">stock.picking.monta.waiting.for.lot.search</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <search string="Search Waiting for Lot Number">
+                <field name="name" string="Transfer"/>
+                <field name="sale_id" string="Order"/>
+                <field name="origin" string="Source Document"/>
+                <field name="partner_id" string="Contact"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID"/>
+                <field name="monta_waiting_lot_message" string="Message"/>
+                <filter string="Deliveries" name="filter_deliveries"
+                        domain="[('picking_type_code', '=', 'outgoing'), ('monta_bun_import', '=', False)]"/>
+                <filter string="Bundles / portal" name="filter_bun_portal"
+                        domain="[('picking_type_code', '=', 'outgoing'), ('monta_bun_import', '=', True)]"/>
+                <filter string="Receipts" name="filter_receipts"
+                        domain="[('picking_type_code', '=', 'incoming')]"/>
+                <group expand="0" string="Group By">
+                    <filter string="Operation Type" name="grp_picking_type" context="{'group_by': 'picking_type_id'}"/>
+                    <filter string="Status" name="grp_state" context="{'group_by': 'state'}"/>
+                    <filter string="Contact" name="grp_partner" context="{'group_by': 'partner_id'}"/>
+                    <filter string="Company" name="grp_company" context="{'group_by': 'company_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="view_monta_waiting_for_lot_list" model="ir.ui.view">
+        <field name="name">stock.picking.monta.waiting.for.lot.list</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <list string="Waiting for lot number" create="0" edit="0" delete="0"
+                  default_order="monta_shipped_at asc, id asc">
+                <field name="name" string="Delivery / Receipt"/>
+                <field name="picking_type_id" string="Type" optional="show"/>
+                <field name="sale_id" string="Order" optional="show"/>
+                <field name="origin" string="Source" optional="show"/>
+                <field name="partner_id" string="Contact"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID" optional="show"/>
+                <field name="monta_shipped_at" string="Shipped At" optional="show"/>
+                <field name="monta_waiting_lot_message" string="Message"/>
+                <field name="state" widget="badge"/>
+                <button name="action_monta_open_delivery"
+                        type="object"
+                        string="Open"
+                        class="btn-link"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_server_monta_waiting_for_lot" model="ir.actions.server">
+        <field name="name">Waiting for lot number</field>
+        <field name="model_id" ref="stock.model_stock_picking"/>
+        <field name="state">code</field>
+        <field name="code">
+action = model.action_open_waiting_for_lot_pickings()
+        </field>
+    </record>
+
     <menuitem id="menu_monta_unshipped_2d"
               name="Not Shipped (&gt;2 Days)"
               parent="monta_menu_root"
@@ -289,18 +349,25 @@ action = model.action_open_returned_parcels()
               sequence="24"
               groups="base.group_user"/>
 
+    <menuitem id="menu_monta_waiting_for_lot"
+              name="Waiting for lot number"
+              parent="monta_menu_root"
+              action="action_server_monta_waiting_for_lot"
+              sequence="25"
+              groups="base.group_user"/>
+
     <menuitem id="menu_monta_shipped_open_24h"
               name="Shipped, Open &gt;24h"
               parent="monta_menu_root"
               action="action_server_monta_shipped_open_24h"
-              sequence="25"
+              sequence="26"
               groups="base.group_user"/>
 
     <menuitem id="menu_monta_returned_parcels"
               name="Returned Parcels"
               parent="monta_menu_root"
               action="action_server_monta_returned_parcels"
-              sequence="26"
+              sequence="27"
               groups="base.group_user"/>
 
     <menuitem id="menu_monta_confirmation_retry"

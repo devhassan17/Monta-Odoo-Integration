@@ -411,6 +411,51 @@ class StockPicking(models.Model):
         string="Last Monta Confirmation Error",
         copy=False,
     )
+    monta_waiting_for_lot = fields.Boolean(
+        string="Waiting for Lot Number",
+        default=False,
+        copy=False,
+        index=True,
+    )
+    monta_waiting_lot_message = fields.Text(
+        string="Waiting for Lot Message",
+        copy=False,
+    )
+    monta_lot_note_posted = fields.Boolean(
+        string="Monta Lot Note Posted",
+        default=False,
+        copy=False,
+    )
+    monta_lot_note_last_body = fields.Char(
+        string="Last Monta Lot Note",
+        copy=False,
+    )
+    monta_waiting_target_qty_json = fields.Text(
+        string="Monta Waiting Target Quantities (JSON)",
+        copy=False,
+    )
+    monta_inbound_expected_qty_json = fields.Text(
+        string="Monta Reported Receipt Quantities (JSON)",
+        copy=False,
+    )
+    monta_inbound_receipt_dt = fields.Datetime(
+        string="Monta Inbound Receipt Timestamp",
+        copy=False,
+    )
+    monta_lot_source = fields.Selection(
+        selection=[
+            ("person", "Person"),
+            ("odoo", "Odoo (Auto-Reserved)"),
+        ],
+        string="Lot Number Source",
+        copy=False,
+        index=True,
+    )
+    monta_odoo_lot_note_posted = fields.Boolean(
+        string="Monta Odoo-Lot Note Posted",
+        default=False,
+        copy=False,
+    )
     monta_over_delivery = fields.Boolean(
         string="Monta Over-Delivery Flagged",
         default=False,
@@ -499,31 +544,133 @@ class StockPicking(models.Model):
             else:
                 p.monta_hours_open_since_shipped = 0.0
 
+    def action_assign(self):
+        return super(StockPicking, self.with_context(monta_odoo_auto_assign=True)).action_assign()
+
+    def _monta_check_inbound_manual_quantities_at_validate(self):
+        """
+        Adjustment 5: When inbound_restrict_manual_edit is ON and a regular user
+        validates a waiting-for-lot Monta/IN receipt, allow it ONLY if the total
+        received quantity per product matches what Monta reported (and no product
+        was added/changed).
+        """
+        self.ensure_one()
+        raw_expected = (self.monta_inbound_expected_qty_json or "").strip()
+        if not raw_expected:
+            raise UserError(
+                _(
+                    "Monta/IN receipt '%s' has no recorded Monta quantities. "
+                    "Manual validation requires the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                )
+                % self.name
+            )
+        try:
+            expected_raw_map = json.loads(raw_expected) or {}
+        except Exception:
+            expected_raw_map = {}
+
+        expected_by_pid = {int(k): float(v or 0.0) for k, v in expected_raw_map.items()}
+        actual_by_pid = {}
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+        for move in active_moves:
+            pid = move.product_id.id
+            if move.move_line_ids:
+                qty = sum(float(getattr(ml, "quantity", 0.0) or 0.0) for ml in move.move_line_ids)
+            else:
+                qty = float(getattr(move, "quantity", 0.0) or 0.0)
+            actual_by_pid[pid] = actual_by_pid.get(pid, 0.0) + qty
+
+        all_pids = set(expected_by_pid.keys()) | set(actual_by_pid.keys())
+        mismatches = []
+        Product = self.env["product.product"].sudo()
+        for pid in sorted(all_pids):
+            exp_q = float(expected_by_pid.get(pid, 0.0))
+            act_q = float(actual_by_pid.get(pid, 0.0))
+            if abs(act_q - exp_q) > 1e-6:
+                prod = Product.browse(pid)
+                pname = prod.display_name if prod.exists() else f"Product #{pid}"
+                mismatches.append(f"{pname}: entered {self._monta_format_qty(act_q)}, Monta reported {self._monta_format_qty(exp_q)}")
+
+        if mismatches:
+            raise UserError(
+                _(
+                    "Cannot validate Monta/IN receipt '%(name)s': received quantities must match what Monta reported "
+                    "(%(diff)s). Changing quantities or products requires the "
+                    "'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group.",
+                    name=self.name,
+                    diff="; ".join(mismatches),
+                )
+            )
+
     def button_validate(self):
         if not self.env.context.get("monta_automated_inbound") and not self.env.is_superuser():
             cfg = self.env["monta.config"].sudo().get_singleton()
             if cfg and cfg.inbound_restrict_manual_edit:
                 managed_in = self.filtered(lambda p: p.is_monta_managed_receipt)
                 if managed_in:
-                    from odoo.exceptions import UserError
-                    if not self.env.user.has_group(
+                    has_override = self.env.user.has_group(
                         "Monta-Odoo-Integration.group_monta_manual_receipt_override"
-                    ):
-                        raise UserError(
-                            _(
-                                "Monta/IN receipt '%s' is validated automatically when Monta reports received inbounds. "
-                                "Manual validation requires the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
-                            )
-                            % ", ".join(managed_in.mapped("name"))
-                        )
-                    self.env["monta.sale.log"].sudo().log_event(
-                        name=f"Manual Override Validation on Monta/IN Receipt ({', '.join(managed_in.mapped('name'))})",
-                        payload={"user": self.env.user.login, "pickings": managed_in.mapped("name")},
-                        level="info",
-                        picking=managed_in[:1],
-                        category="manual_receipt_override",
                     )
-        return super(StockPicking, self).button_validate()
+                    if not has_override:
+                        non_lot_waiting = managed_in.filtered(lambda p: not p.monta_waiting_for_lot)
+                        if non_lot_waiting:
+                            raise UserError(
+                                _(
+                                    "Monta/IN receipt '%s' is validated automatically when Monta reports received inbounds. "
+                                    "Manual validation requires the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                                )
+                                % ", ".join(non_lot_waiting.mapped("name"))
+                            )
+                        for p in managed_in:
+                            p._monta_check_inbound_manual_quantities_at_validate()
+                        self.env["monta.sale.log"].sudo().log_event(
+                            name=f"Manual Lot Validation on Monta/IN Receipt ({', '.join(managed_in.mapped('name'))})",
+                            payload={"user": self.env.user.login, "pickings": managed_in.mapped("name")},
+                            level="info",
+                            picking=managed_in[:1],
+                            category="manual_receipt_lot_validate",
+                        )
+                    else:
+                        self.env["monta.sale.log"].sudo().log_event(
+                            name=f"Manual Override Validation on Monta/IN Receipt ({', '.join(managed_in.mapped('name'))})",
+                            payload={"user": self.env.user.login, "pickings": managed_in.mapped("name")},
+                            level="info",
+                            picking=managed_in[:1],
+                            category="manual_receipt_override",
+                        )
+
+        pre_state = {
+            p.id: {
+                "was_waiting": bool(getattr(p, "monta_waiting_for_lot", False)),
+                "shipped_at": getattr(p, "monta_shipped_at", False),
+                "receipt_dt": getattr(p, "monta_inbound_receipt_dt", False),
+            }
+            for p in self
+        }
+        res = super(StockPicking, self).button_validate()
+        for p in self:
+            if p.state != "done":
+                continue
+            info = pre_state.get(p.id) or {}
+            p._monta_record_lot_source_on_done()
+            # Adjustment 4: Manual Validate of outgoing delivery that waited for a lot uses monta_shipped_at
+            if (
+                p.picking_type_code == "outgoing"
+                and info.get("was_waiting")
+                and info.get("shipped_at")
+                and not self.env.context.get("monta_automated_close")
+            ):
+                p._monta_backdate_done_picking(info["shipped_at"])
+            elif (
+                p.picking_type_code == "incoming"
+                and info.get("was_waiting")
+                and info.get("receipt_dt")
+                and not self.env.context.get("monta_automated_inbound")
+            ):
+                p._monta_backdate_done_picking(info["receipt_dt"])
+            if info.get("was_waiting") or getattr(p, "monta_waiting_for_lot", False):
+                p._monta_clear_waiting_for_lot()
+        return res
 
     @api.model
     def action_open_stale_monta_in_receipts(self):
@@ -845,18 +992,24 @@ class StockPicking(models.Model):
                 pass
         return count
 
+    def _monta_delivery_label(self):
+        """Return 'Subscription delivery' only for subscription renewals, 'Delivery' for all other orders."""
+        self.ensure_one()
+        return "Subscription delivery" if self._monta_is_renewal_picking() else "Delivery"
+
     def _monta_log_not_sent_reason(self, reason):
-        """Helper to post plain text chatter logs on picking and Sales Order when skipped/blocked."""
+        """Helper to post internal-only chatter notes on picking and Sales Order when skipped/blocked."""
         self.ensure_one()
         reasons_bucket = self.env.context.get("_monta_ineligible_reasons")
         if isinstance(reasons_bucket, list):
             reasons_bucket.append(reason)
         if self.env.context.get("monta_collect_ineligible_reason"):
             return
-        msg = f"⚠️ Monta Integration: Subscription delivery {self.name} is not sent to Monta due to: {reason}"
-        self.message_post(body=msg)
+        label = self._monta_delivery_label()
+        msg = f"⚠️ Monta Integration: {label} {self.name} is not sent to Monta due to: {reason}"
+        self.message_post(body=msg, subtype_xmlid="mail.mt_note")
         if self.sale_id:
-            self.sale_id.message_post(body=msg)
+            self.sale_id.message_post(body=msg, subtype_xmlid="mail.mt_note")
 
     def _is_monta_push_eligible(self):
         """Check if this picking should be pushed to Monta."""
@@ -1240,7 +1393,8 @@ class StockPicking(models.Model):
             else:
                 Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_err)
 
-        msg = f"❌ Monta Integration: Delivery {self.name} not sent to Monta: {error_msg}"
+        label = self._monta_delivery_label()
+        msg = f"❌ Monta Integration: {label} {self.name} not sent to Monta: {error_msg}"
         self.message_post(body=msg, subtype_xmlid="mail.mt_note")
         if sale_order:
             sale_order.message_post(body=msg, subtype_xmlid="mail.mt_note")
@@ -3157,7 +3311,8 @@ class StockPicking(models.Model):
             self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
 
         if should_post_note:
-            msg = f"⏳ Monta Integration: Delivery {self.name} ({webshop_order_id or 'no ref'}) stays pending and will be retried: {pending_msg}"
+            label = self._monta_delivery_label()
+            msg = f"⏳ Monta Integration: {label} {self.name} ({webshop_order_id or 'no ref'}) stays pending and will be retried: {pending_msg}"
             self.message_post(body=msg, subtype_xmlid="mail.mt_note")
             if sale_order:
                 sale_order.message_post(body=msg, subtype_xmlid="mail.mt_note")
@@ -3184,13 +3339,14 @@ class StockPicking(models.Model):
                 if "monta_push_needs_get_check" in self._fields:
                     upd_vals["monta_push_needs_get_check"] = False
                 self.write(upd_vals)
+                label = self._monta_delivery_label()
                 note = (
-                    f"ℹ️ Monta Integration: Delivery {self.name} marked as extra delivery after error — "
+                    f"ℹ️ Monta Integration: {label} {self.name} marked as extra delivery after error — "
                     f"changed Monta order number from {old_wid} to {new_wid}."
                 )
-                self.message_post(body=note)
+                self.message_post(body=note, subtype_xmlid="mail.mt_note")
                 if so:
-                    so.message_post(body=note)
+                    so.message_post(body=note, subtype_xmlid="mail.mt_note")
                 return new_wid
             return self.monta_webshop_order_id
 
@@ -3460,25 +3616,555 @@ class StockPicking(models.Model):
         payload["Invoice"]["WebshopFactuurID"] = int(self.id) if self.id else 9999
         return payload
 
-    def _monta_ensure_untracked_products(self):
-        """Disables Lot/Serial tracking for all products in this picking to prevent validation blockers."""
+    @api.model
+    def _monta_format_qty(self, qty):
+        val = float(qty or 0.0)
+        if abs(val - round(val)) < 1e-6:
+            return str(int(round(val)))
+        return f"{val:g}"
+
+    @api.model
+    def _monta_move_has_valid_lots(self, move, target_qty, allow_lot_name=False):
+        """
+        Return True if ``move`` does not require a lot/serial number for ``target_qty``
+        OR already has valid lot/serial move lines covering ``target_qty``.
+        Requires EVERY positive-quantity move line on a tracked move to carry a lot
+        (for serial tracking, each line must have quantity == 1 and distinct lots).
+        """
+        tracking = getattr(move.product_id, "tracking", "none") or "none"
+        if tracking == "none" or float(target_qty or 0.0) <= 1e-6:
+            return True
+
+        mls = getattr(move, "move_line_ids", ())
+        positive_mls = [ml for ml in mls if float(getattr(ml, "quantity", 0.0) or 0.0) > 1e-6]
+        if not positive_mls:
+            return False
+
+        seen_keys = set()
+        total_qty = 0.0
+        for ml in positive_mls:
+            lot = getattr(ml, "lot_id", False)
+            lot_name = (getattr(ml, "lot_name", "") or "").strip() if allow_lot_name else ""
+            if not lot and not lot_name:
+                return False
+            q = float(getattr(ml, "quantity", 0.0) or 0.0)
+            if tracking == "serial":
+                if abs(q - 1.0) > 1e-6:
+                    return False
+                key = ("id", lot.id) if lot else ("name", lot_name.lower())
+                if key in seen_keys:
+                    return False
+                seen_keys.add(key)
+            total_qty += q
+
+        return total_qty + 1e-6 >= float(target_qty or 0.0)
+
+    def _monta_find_missing_lot_moves(self, moves, target_qty_by_move_id, allow_lot_name=False):
+        """Return list of (move, target_qty) for tracked moves missing valid lot/serial assignment."""
         self.ensure_one()
-        for move in self.move_ids:
-            if move.product_id.tracking != 'none':
-                _logger.info("[Monta] Disabling tracking for product %s to allow WMS fulfillment", move.product_id.display_name)
-                move.product_id.sudo().write({'tracking': 'none'})
+        missing = []
+        for move in moves:
+            tgt = float(target_qty_by_move_id.get(move.id, getattr(move, "product_uom_qty", 0.0)) or 0.0)
+            if tgt <= 1e-6:
+                continue
+            if not self._monta_move_has_valid_lots(move, tgt, allow_lot_name=allow_lot_name):
+                missing.append((move, tgt))
+        return missing
+
+    def _monta_format_waiting_lot_message(self, missing_items, prefix="Shipped by Monta."):
+        parts = []
+        for move, qty in missing_items:
+            parts.append(f"{move.product_id.display_name} (qty {self._monta_format_qty(qty)})")
+        return f"{prefix} Add the lot number for: {', '.join(parts)}, then click Validate."
+
+    def _monta_post_lot_note_once(self, msg):
+        """Post an internal chatter note on this picking at most once for the same message."""
+        self.ensure_one()
+        if getattr(self, "monta_lot_note_posted", False) and (getattr(self, "monta_lot_note_last_body", "") or "") == msg:
+            return False
+        self._monta_post_internal_note(msg, include_so=False)
+        vals = {"monta_lot_note_posted": True}
+        if "monta_lot_note_last_body" in self._fields:
+            vals["monta_lot_note_last_body"] = msg
+        self.sudo().write(vals)
+        return True
+
+    def _monta_mark_waiting_for_lot(
+        self,
+        missing_items,
+        prefix="Shipped by Monta.",
+        operation_type="shipment_confirm",
+        monta_ref=None,
+        retry_payload=None,
+        target_qty_map=None,
+    ):
+        """
+        Keep picking open waiting for a person to enter lot/serial number(s).
+        Posts ONE internal note per picking (even across many retries), never
+        touches monta_pushed/monta_push_state, and registers a silent waiting-for-lot
+        retry (1h then every 6h, skip_alert=True).
+        """
+        self.ensure_one()
+        msg = self._monta_format_waiting_lot_message(missing_items, prefix=prefix)
+        write_vals = {}
+        if not getattr(self, "monta_waiting_for_lot", False):
+            write_vals["monta_waiting_for_lot"] = True
+        if (getattr(self, "monta_waiting_lot_message", "") or "") != msg:
+            write_vals["monta_waiting_lot_message"] = msg
+        if (getattr(self, "monta_confirm_error", "") or "") != msg:
+            write_vals["monta_confirm_error"] = msg
+        if target_qty_map is not None and "monta_waiting_target_qty_json" in self._fields:
+            serialized_targets = json.dumps(
+                {str(k): float(v or 0.0) for k, v in target_qty_map.items()},
+                sort_keys=True,
+            )
+            if (getattr(self, "monta_waiting_target_qty_json", "") or "") != serialized_targets:
+                write_vals["monta_waiting_target_qty_json"] = serialized_targets
+        if write_vals:
+            self.sudo().with_context(monta_automated_inbound=True).write(write_vals)
+
+        self._monta_post_lot_note_once(msg)
+
+        if "monta.confirmation.retry" in self.env:
+            payload = dict(retry_payload or {})
+            payload["waiting_for_lot"] = True
+            self.env["monta.confirmation.retry"].sudo().record_failure(
+                picking=self,
+                operation_type=operation_type,
+                monta_ref=monta_ref or self.monta_webshop_order_id or self.origin or self.name,
+                error_message=msg,
+                payload=payload,
+                skip_alert=True,
+                waiting_for_lot=True,
+            )
+        return msg
+
+    def _monta_clear_waiting_for_lot(self):
+        """Clear waiting-for-lot state and resolve confirmation retries once picking is done."""
+        for p in self:
+            vals = {}
+            if getattr(p, "monta_waiting_for_lot", False):
+                vals["monta_waiting_for_lot"] = False
+            if getattr(p, "monta_waiting_lot_message", False):
+                vals["monta_waiting_lot_message"] = False
+            if getattr(p, "monta_lot_note_posted", False):
+                vals["monta_lot_note_posted"] = False
+            if "monta_lot_note_last_body" in p._fields and getattr(p, "monta_lot_note_last_body", False):
+                vals["monta_lot_note_last_body"] = False
+            if "monta_waiting_target_qty_json" in p._fields and getattr(p, "monta_waiting_target_qty_json", False):
+                vals["monta_waiting_target_qty_json"] = False
+            if "monta_inbound_expected_qty_json" in p._fields and getattr(p, "monta_inbound_expected_qty_json", False):
+                vals["monta_inbound_expected_qty_json"] = False
+            if "monta_inbound_receipt_dt" in p._fields and getattr(p, "monta_inbound_receipt_dt", False):
+                vals["monta_inbound_receipt_dt"] = False
+            if getattr(p, "monta_confirm_error", False):
+                vals["monta_confirm_error"] = False
+            if getattr(p, "monta_last_stock_alert_date", False):
+                vals["monta_last_stock_alert_date"] = False
+            if vals:
+                p.sudo().with_context(monta_automated_inbound=True).write(vals)
+            if "monta.confirmation.retry" in p.env:
+                op = "receipt_confirm" if p.picking_type_code == "incoming" else "shipment_confirm"
+                p.env["monta.confirmation.retry"].sudo().mark_resolved(p, op)
+            if p.picking_type_code == "incoming" and "monta.inbound.event" in p.env:
+                pending_evs = p.env["monta.inbound.event"].sudo().search([
+                    ("picking_id", "=", p.id),
+                    ("state", "in", ("needs_review", "error")),
+                ])
+                if pending_evs:
+                    pending_evs.write({"state": "booked", "note": "Validated with lot number(s)."})
+
+    def _monta_backdate_done_picking(self, target_dt):
+        """Stamp target_dt on a done picking, its done moves, done move lines, and SVLs."""
+        self.ensure_one()
+        if not target_dt or self.state != "done":
+            return False
+        self.sudo().with_context(monta_automated_inbound=True).write({"date_done": target_dt})
+        done_moves = self.move_ids.filtered(lambda m: m.state == "done")
+        if done_moves:
+            done_moves.sudo().with_context(monta_automated_inbound=True).write({"date": target_dt})
+        if self.move_line_ids:
+            done_mls = self.move_line_ids.filtered(lambda ml: ml.state == "done")
+            if done_mls:
+                done_mls.sudo().with_context(monta_automated_inbound=True).write({"date": target_dt})
+        if "stock.valuation.layer" in self.env and done_moves:
+            svls = self.env["stock.valuation.layer"].sudo().search([
+                ("stock_move_id", "in", done_moves.ids)
+            ])
+            if svls:
+                self.env.cr.execute(
+                    "UPDATE stock_valuation_layer SET create_date = %s WHERE id IN %s",
+                    (target_dt, tuple(svls.ids)),
+                )
+        return True
+
+    def _monta_record_lot_source_on_done(self):
+        """
+        Adjustment 1: Record monta_lot_source on a validated picking:
+          - empty (False) when no done move line is for a tracked product
+          - 'odoo' when Odoo auto-reserved any tracked lot without a person changing it
+            (posts ONE internal note on Monta deliveries:
+             "Lot chosen by Odoo, not confirmed by Monta: [product, lot].")
+          - 'person' when a person added/changed the lot(s)
+        """
+        self.ensure_one()
+        if self.state != "done":
+            return False
+        if "monta_lot_source" not in self._fields:
+            return False
+
+        tracked_mls = [
+            ml for ml in getattr(self, "move_line_ids", ())
+            if getattr(ml, "state", "") == "done"
+            and float(getattr(ml, "quantity", 0.0) or 0.0) > 1e-6
+            and (getattr(ml.product_id, "tracking", "none") or "none") in ("lot", "serial")
+        ]
+        if not tracked_mls:
+            if self.monta_lot_source:
+                self.sudo().with_context(monta_automated_inbound=True).write({"monta_lot_source": False})
+            return False
+
+        odoo_mls = [ml for ml in tracked_mls if not bool(getattr(ml, "monta_lot_edited_by_person", False))]
+        if odoo_mls:
+            self.sudo().with_context(monta_automated_inbound=True).write({"monta_lot_source": "odoo"})
+            is_monta_delivery = bool(
+                self.picking_type_code == "outgoing"
+                and (
+                    getattr(self, "monta_pushed", False)
+                    or getattr(self, "monta_webshop_order_id", False)
+                    or getattr(self, "monta_bun_import", False)
+                )
+            )
+            if is_monta_delivery and not getattr(self, "monta_odoo_lot_note_posted", False):
+                pairs = []
+                seen = set()
+                for ml in odoo_mls:
+                    lot_label = (
+                        (ml.lot_id.name if getattr(ml, "lot_id", False) else "")
+                        or (getattr(ml, "lot_name", "") or "")
+                        or "-"
+                    )
+                    pair = f"{ml.product_id.display_name}, {lot_label}"
+                    if pair not in seen:
+                        seen.add(pair)
+                        pairs.append(pair)
+                note = f"Lot chosen by Odoo, not confirmed by Monta: {'; '.join(pairs)}."
+                self._monta_post_internal_note(note, include_so=False)
+                if "monta_odoo_lot_note_posted" in self._fields:
+                    self.sudo().with_context(monta_automated_inbound=True).write({"monta_odoo_lot_note_posted": True})
+            return "odoo"
+
+        self.sudo().with_context(monta_automated_inbound=True).write({"monta_lot_source": "person"})
+        return "person"
+
+    def _monta_handle_validation_not_done(
+        self,
+        res,
+        operation_type="shipment_confirm",
+        monta_ref=None,
+        retry_payload=None,
+    ):
+        """
+        Adjustment 8: When button_validate() returns a wizard (e.g. expired lot)
+        and leaves the picking not 'done', NEVER auto-confirm it. Keep the picking
+        open and in 'Waiting for lot number' with a clear message.
+        """
+        self.ensure_one()
+        doc_word = "receipt" if self.picking_type_code == "incoming" else "delivery"
+        res_model = res.get("res_model", "") if isinstance(res, dict) else ""
+        is_expiry = "expiry" in str(res_model).lower()
+
+        if is_expiry:
+            now = fields.Datetime.now()
+            expired_names = []
+            all_names = []
+            for ml in getattr(self, "move_line_ids", ()):
+                lot = getattr(ml, "lot_id", False)
+                if not lot:
+                    continue
+                lname = (getattr(lot, "name", "") or "").strip()
+                if not lname:
+                    continue
+                if lname not in all_names:
+                    all_names.append(lname)
+                exp_dt = getattr(lot, "expiration_date", False)
+                is_exp = bool(getattr(lot, "product_expiry_alert", False)) or (bool(exp_dt) and exp_dt <= now)
+                if is_exp and lname not in expired_names:
+                    expired_names.append(lname)
+            names = expired_names or all_names
+            if len(names) == 1:
+                msg = f"The lot {names[0]} is expired. Open the {doc_word} and click Validate to decide."
+            elif names:
+                msg = f"The lots {', '.join(names)} are expired. Open the {doc_word} and click Validate to decide."
+            else:
+                msg = f"A selected lot is expired. Open the {doc_word} and click Validate to decide."
+        else:
+            wizard_hint = f" ({res_model})" if res_model else ""
+            msg = (
+                f"Could not close automatically — manual confirmation needed{wizard_hint}. "
+                f"Open the {doc_word} and click Validate to decide."
+            )
+
+        self.sudo().with_context(monta_automated_inbound=True).write({
+            "monta_waiting_for_lot": True,
+            "monta_waiting_lot_message": msg,
+            "monta_confirm_error": msg,
+        })
+        self._monta_post_lot_note_once(msg)
+
+        if "monta.confirmation.retry" in self.env:
+            payload = dict(retry_payload or {})
+            payload["waiting_for_lot"] = True
+            self.env["monta.confirmation.retry"].sudo().record_failure(
+                picking=self,
+                operation_type=operation_type,
+                monta_ref=monta_ref or self.monta_webshop_order_id or self.origin or self.name,
+                error_message=msg,
+                payload=payload,
+                skip_alert=True,
+                waiting_for_lot=True,
+            )
+        return False
+
+    def _monta_apply_target_quantities_preserving_lots(self, active_moves, move_target_qty, allow_lot_name=False):
+        """
+        Apply target quantities to active moves WITHOUT stripping or altering lot/serial
+        numbers already entered by a person or reserved by Odoo.
+        """
+        self.ensure_one()
+        for move in active_moves:
+            tgt = float(move_target_qty.get(move.id, getattr(move, "product_uom_qty", 0.0)) or 0.0)
+            tracking = getattr(move.product_id, "tracking", "none") or "none"
+            if tracking == "none":
+                move.sudo().quantity = tgt
+                continue
+
+            if tgt <= 1e-6:
+                move.sudo().quantity = 0.0
+                continue
+
+            # Tracked move with valid lot lines already present: preserve them!
+            mls = getattr(move, "move_line_ids", ())
+            lot_mls = [
+                ml for ml in mls
+                if float(getattr(ml, "quantity", 0.0) or 0.0) > 1e-6
+                and (getattr(ml, "lot_id", False) or (allow_lot_name and (getattr(ml, "lot_name", "") or "").strip()))
+            ]
+            # Remove any stray 0-qty lines with no lot so button_validate stays clean
+            zero_unlot_mls = [
+                ml for ml in mls
+                if float(getattr(ml, "quantity", 0.0) or 0.0) <= 1e-6
+                and not getattr(ml, "lot_id", False)
+                and not (allow_lot_name and (getattr(ml, "lot_name", "") or "").strip())
+            ]
+            for zml in zero_unlot_mls:
+                try:
+                    zml.sudo().unlink()
+                except Exception:
+                    pass
+
+            current_total = sum(float(getattr(ml, "quantity", 0.0) or 0.0) for ml in lot_mls)
+            if abs(current_total - tgt) <= 1e-6:
+                # Exact match: do NOT touch move.quantity or move_line_ids at all!
+                continue
+
+            if current_total > tgt + 1e-6:
+                # Short shipment / over-reserved: trim excess without stripping lot_id
+                excess = current_total - tgt
+                for ml in reversed(lot_mls):
+                    if excess <= 1e-6:
+                        break
+                    q = float(getattr(ml, "quantity", 0.0) or 0.0)
+                    if tracking == "serial":
+                        if excess + 1e-6 >= 1.0:
+                            ml.sudo().with_context(monta_system_lot_write=True).write({"quantity": 0.0})
+                            excess -= 1.0
+                    else:
+                        take = min(q, excess)
+                        ml.sudo().with_context(monta_system_lot_write=True).write({"quantity": max(0.0, q - take)})
+                        excess -= take
+
+    @api.model
+    def action_open_waiting_for_lot_pickings(self):
+        """
+        Adjustment 7: Open read-only list of ALL waiting-for-lot records:
+        outgoing deliveries, Bundles / portal deliveries, and incoming receipts.
+        """
+        view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_waiting_for_lot_list",
+            raise_if_not_found=False,
+        )
+        search_view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_waiting_for_lot_search",
+            raise_if_not_found=False,
+        )
+        action = {
+            "type": "ir.actions.act_window",
+            "name": _("Waiting for lot number"),
+            "res_model": "stock.picking",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": [
+                ("state", "not in", ("done", "cancel")),
+                ("monta_waiting_for_lot", "=", True),
+            ],
+            "target": "current",
+        }
+        if search_view:
+            action["search_view_id"] = [search_view.id, "search"]
+        return action
+
+    def action_monta_open_delivery(self):
+        """Open the picking form view directly (row link button from Waiting for lot number)."""
+        self.ensure_one()
+        return {
+            "type": "ir.actions.act_window",
+            "name": self.name,
+            "res_model": "stock.picking",
+            "res_id": self.id,
+            "view_mode": "form",
+            "target": "current",
+        }
 
     def _monta_auto_validate_immediately(self):
-        """Helper to quickly set quantities and validate picking."""
+        """
+        Step 3 switch OFF: close delivery right after sending.
+        If any tracked product lacks a lot (and Odoo cannot auto-reserve one),
+        sent stays sent (never raises / never rolls back monta_pushed) and the
+        delivery waits with a clear message.
+        """
         self.ensure_one()
         if self.state in ("done", "cancel"):
-            return
+            return True
+
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+        if not active_moves:
+            return True
+
+        move_target_qty = {m.id: float(getattr(m, "product_uom_qty", 0.0) or 0.0) for m in active_moves}
+        if getattr(self, "monta_waiting_for_lot", False):
+            still_missing = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+            if still_missing:
+                return False
+
+        missing = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+        if missing:
+            try:
+                self.sudo().action_assign()
+            except Exception:
+                pass
+            missing = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+
+        if missing:
+            self._monta_mark_waiting_for_lot(
+                missing,
+                prefix="Sent to Monta.",
+                operation_type="shipment_confirm",
+                monta_ref=self.monta_webshop_order_id or (self.sale_id and self.sale_id.name) or self.name,
+                retry_payload={"immediate_validate": True, "waiting_for_lot": True},
+                target_qty_map=move_target_qty,
+            )
+            return False
+
         _logger.info("[Monta] Immediately auto-validating picking %s after successful push", self.name)
-        for move in self.move_ids:
-            if move.state not in ("done", "cancel"):
-                # Odoo 18 quantity field assignment
-                move.quantity = move.product_uom_qty
-        return self.with_context(skip_backorder=True, picking_label_report=False).button_validate()
+        try:
+            with self.env.cr.savepoint():
+                self._monta_apply_target_quantities_preserving_lots(active_moves, move_target_qty)
+                res = self.sudo().with_context(
+                    skip_backorder=True,
+                    picking_label_report=False,
+                    monta_skip_push=True,
+                    monta_automated_close=True,
+                ).button_validate()
+                if self.state != "done":
+                    return self._monta_handle_validation_not_done(
+                        res,
+                        operation_type="shipment_confirm",
+                        monta_ref=self.monta_webshop_order_id or self.name,
+                        retry_payload={"immediate_validate": True, "waiting_for_lot": True},
+                    )
+                self._monta_record_lot_source_on_done()
+                self._monta_clear_waiting_for_lot()
+                return True
+        except Exception as exc:
+            err = f"Could not auto-validate delivery {self.name} after sending: {exc}"
+            _logger.warning("[Monta] %s", err)
+            self.sudo().write({"monta_confirm_error": err})
+            if "monta.confirmation.retry" in self.env:
+                self.env["monta.confirmation.retry"].sudo().record_failure(
+                    picking=self,
+                    operation_type="shipment_confirm",
+                    monta_ref=self.monta_webshop_order_id or self.name,
+                    error_message=err,
+                    payload={"immediate_validate": True},
+                    skip_alert=True,
+                )
+            return False
+
+    def _monta_validate_bun_waiting_for_lot(self, shipped_dt=None):
+        """Close a waiting-for-lot BUN/portal picking via retry once lot(s) are added (zero Monta HTTP)."""
+        self.ensure_one()
+        if self.state in ("done", "cancel"):
+            self._monta_clear_waiting_for_lot()
+            return True
+
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+        if not active_moves:
+            return True
+
+        move_target_qty = {m.id: float(getattr(m, "product_uom_qty", 0.0) or 0.0) for m in active_moves}
+        if getattr(self, "monta_waiting_for_lot", False):
+            still_missing = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+            if still_missing:
+                return False
+
+        missing = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+        if missing:
+            # Adjustment 3: still missing lot -> stop silently, no extra note or write
+            return False
+
+        target_dt = shipped_dt or self.monta_shipped_at or fields.Datetime.now()
+        try:
+            with self.env.cr.savepoint():
+                self._monta_apply_target_quantities_preserving_lots(active_moves, move_target_qty)
+                res = self.sudo().with_context(
+                    skip_backorder=True,
+                    picking_label_report=False,
+                    monta_skip_push=True,
+                    monta_automated_close=True,
+                ).button_validate()
+                if self.state != "done":
+                    return self._monta_handle_validation_not_done(
+                        res,
+                        operation_type="shipment_confirm",
+                        monta_ref=self.monta_webshop_order_id or self.name,
+                        retry_payload={"bun_import": True, "shipped_dt": fields.Datetime.to_string(target_dt), "waiting_for_lot": True},
+                    )
+                self._monta_backdate_done_picking(target_dt)
+                self._monta_record_lot_source_on_done()
+                self._monta_clear_waiting_for_lot()
+                return True
+        except Exception as exc:
+            err = f"Validation error on BUN/portal picking {self.name}: {exc}"
+            self.sudo().write({"monta_confirm_error": err})
+            return False
+
+    def _monta_get_cached_waiting_target_qty(self, active_moves):
+        """Return cached move target quantities if stored, else move demand."""
+        self.ensure_one()
+        raw = (getattr(self, "monta_waiting_target_qty_json", "") or "").strip()
+        cached = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    cached = {int(k): float(v or 0.0) for k, v in parsed.items()}
+            except Exception:
+                cached = {}
+        return {
+            m.id: cached.get(m.id, float(getattr(m, "product_uom_qty", 0.0) or 0.0))
+            for m in active_moves
+        }
 
     def _monta_validate_on_shipped_confirmation(self, webshop_order_id=None, meta=None):
         """
@@ -3486,10 +4172,24 @@ class StockPicking(models.Model):
         using Monta's actual shipped quantities and Monta's shipped timestamp.
         Never drives stock negative silently: if stock in source location is short,
         leaves the picking open and records the confirmation error.
+        Never turns off product tracking: if tracked lines lack lots, leaves the
+        whole delivery open with a clear message and waits for a lot number.
         """
         self.ensure_one()
         if self.state in ("done", "cancel"):
             return True
+
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+        if not active_moves:
+            return True
+
+        # Adjustment 3: When already waiting for a lot and a tracked line STILL lacks a lot,
+        # stop immediately BEFORE GET /colli — do not call Monta, do not post, do not re-write.
+        if getattr(self, "monta_waiting_for_lot", False):
+            cached_targets = self._monta_get_cached_waiting_target_qty(active_moves)
+            still_missing = self._monta_find_missing_lot_moves(active_moves, cached_targets)
+            if still_missing:
+                return False
 
         from collections import defaultdict
         from ..services.monta_client import MontaClient
@@ -3518,37 +4218,38 @@ class StockPicking(models.Model):
             or order_payload.get("Shipped")
             or order_payload.get("ShippedDate")
         )
-        shipped_dt = OutboundSvc._parse_monta_dt_to_utc_naive(raw_shipped_dt, tz_name) or fields.Datetime.now()
+        shipped_dt = OutboundSvc._parse_monta_dt_to_utc_naive(raw_shipped_dt, tz_name) or self.monta_shipped_at or fields.Datetime.now()
         if not self.monta_shipped_at:
             self.sudo().write({"monta_shipped_at": shipped_dt})
 
-        client = MontaClient(self.env, company=self.company_id)
-        shipped_by_sku = {}
-        try:
-            shipped_by_sku = OutboundSvc.extract_shipped_sku_quantities(client, order_payload)
-        except Exception as exc:
-            _logger.warning("[Monta] Could not fetch colli/lines for %s (%s), falling back to move demand: %s", self.name, ref, exc)
+        # Reuse cached shipped quantities when closing a waiting-for-lot delivery so we avoid unnecessary GET /colli
+        move_target_qty = None
+        if getattr(self, "monta_waiting_for_lot", False) and (getattr(self, "monta_waiting_target_qty_json", "") or "").strip():
+            move_target_qty = self._monta_get_cached_waiting_target_qty(active_moves)
+        else:
+            client = MontaClient(self.env, company=self.company_id)
+            shipped_by_sku = {}
+            try:
+                shipped_by_sku = OutboundSvc.extract_shipped_sku_quantities(client, order_payload)
+            except Exception as exc:
+                _logger.warning("[Monta] Could not fetch colli/lines for %s (%s), falling back to move demand: %s", self.name, ref, exc)
 
-        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
-        if not active_moves:
-            return True
-
-        # Determine target shipped qty per move
-        remaining_sku_pool = dict(shipped_by_sku)
-        move_target_qty = {}
-        for move in active_moves:
-            sku, _src = resolve_sku(move.product_id, env=self.env, allow_synthetic=False)
-            if shipped_by_sku and sku and sku in remaining_sku_pool:
-                avail_shipped = remaining_sku_pool[sku]
-                alloc = min(move.product_uom_qty, avail_shipped) if len(active_moves.filtered(lambda m: m.product_id == move.product_id)) > 1 else avail_shipped
-                move_target_qty[move.id] = max(0.0, float(alloc))
-                remaining_sku_pool[sku] = max(0.0, avail_shipped - alloc)
-            elif shipped_by_sku and sku and sku not in shipped_by_sku:
-                # Line was not shipped by Monta
-                move_target_qty[move.id] = 0.0
-            else:
-                # Fallback when no line-level breakdown was returned
-                move_target_qty[move.id] = move.product_uom_qty
+            # Determine target shipped qty per move
+            remaining_sku_pool = dict(shipped_by_sku)
+            move_target_qty = {}
+            for move in active_moves:
+                sku, _src = resolve_sku(move.product_id, env=self.env, allow_synthetic=False)
+                if shipped_by_sku and sku and sku in remaining_sku_pool:
+                    avail_shipped = remaining_sku_pool[sku]
+                    alloc = min(move.product_uom_qty, avail_shipped) if len(active_moves.filtered(lambda m: m.product_id == move.product_id)) > 1 else avail_shipped
+                    move_target_qty[move.id] = max(0.0, float(alloc))
+                    remaining_sku_pool[sku] = max(0.0, avail_shipped - alloc)
+                elif shipped_by_sku and sku and sku not in shipped_by_sku:
+                    # Line was not shipped by Monta
+                    move_target_qty[move.id] = 0.0
+                else:
+                    # Fallback when no line-level breakdown was returned
+                    move_target_qty[move.id] = move.product_uom_qty
 
         # Check available on-hand stock at picking.location_id (e.g. location 224)
         req_by_prod = defaultdict(float)
@@ -3598,20 +4299,41 @@ class StockPicking(models.Model):
                 )
             return False
 
+        # Check tracked products: if Odoo can auto-reserve available lots, use them; otherwise wait as a whole.
+        missing_lots = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+        if missing_lots:
+            try:
+                self.sudo().action_assign()
+            except Exception:
+                pass
+            missing_lots = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+
+        if missing_lots:
+            # Keep untracked moves' shipped qty synced if needed, leave ENTIRE delivery open
+            self._monta_mark_waiting_for_lot(
+                missing_lots,
+                prefix="Shipped by Monta.",
+                operation_type="shipment_confirm",
+                monta_ref=ref,
+                retry_payload={"meta": meta, "waiting_for_lot": True},
+                target_qty_map=move_target_qty,
+            )
+            return False
+
         try:
             with self.env.cr.savepoint():
-                self._monta_ensure_untracked_products()
                 is_short_shipment = False
                 for move in active_moves:
                     tgt = move_target_qty.get(move.id, move.product_uom_qty)
                     if tgt + 1e-6 < move.product_uom_qty:
                         is_short_shipment = True
-                    move.sudo().quantity = tgt
+                self._monta_apply_target_quantities_preserving_lots(active_moves, move_target_qty)
 
                 res = self.sudo().with_context(
                     skip_backorder=not is_short_shipment,
                     picking_label_report=False,
                     monta_skip_push=True,
+                    monta_automated_close=True,
                 ).button_validate()
                 # If Odoo returned a backorder confirmation wizard dict on a short shipment, process it automatically
                 if isinstance(res, dict) and res.get("res_model") == "stock.backorder.confirmation":
@@ -3625,17 +4347,18 @@ class StockPicking(models.Model):
                     )
                     wiz.process()
 
-                self.sudo().write({
-                    "date_done": shipped_dt,
-                    "monta_confirm_error": False,
-                    "monta_last_stock_alert_date": False,
-                })
-                self.move_ids.filtered(lambda m: m.state == "done").sudo().write({"date": shipped_dt})
-                if self.move_line_ids:
-                    self.move_line_ids.filtered(lambda ml: ml.state == "done").sudo().write({"date": shipped_dt})
+                # Adjustment 8: Never auto-confirm expired lots or unexpected wizards
+                if self.state != "done":
+                    return self._monta_handle_validation_not_done(
+                        res,
+                        operation_type="shipment_confirm",
+                        monta_ref=ref,
+                        retry_payload={"meta": meta, "waiting_for_lot": True},
+                    )
 
-                if "monta.confirmation.retry" in self.env:
-                    self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "shipment_confirm")
+                self._monta_backdate_done_picking(shipped_dt)
+                self._monta_record_lot_source_on_done()
+                self._monta_clear_waiting_for_lot()
             return True
         except Exception as exc:
             err = f"Validation error on shipped picking {self.name} ({ref}): {exc}"
@@ -3994,26 +4717,27 @@ class StockPicking(models.Model):
             except Exception:
                 pass
 
+        label = self._monta_delivery_label()
         if duplicate_outcome == "sent_blocked":
             msg_success = (
-                f"⚠️ Monta Integration: Delivery {self.name} ({webshop_order_id}) — "
+                f"⚠️ Monta Integration: {label} {self.name} ({webshop_order_id}) — "
                 f"Order is in Monta but blocked. Reason: {blocked_reason or 'Blocked'}."
             )
         elif duplicate_outcome == "sent":
             msg_success = (
-                f"ℹ️ Monta Integration: Delivery {self.name} ({webshop_order_id}) already existed "
+                f"ℹ️ Monta Integration: {label} {self.name} ({webshop_order_id}) already existed "
                 f"in Monta (verified active) — marked as sent without creating a duplicate."
             )
         elif duplicate_outcome == "legacy_duplicate":
             msg_success = (
-                f"ℹ️ Monta Integration: Delivery {self.name} ({webshop_order_id}) already existed "
+                f"ℹ️ Monta Integration: {label} {self.name} ({webshop_order_id}) already existed "
                 f"in Monta — marked as sent without creating a duplicate."
             )
         else:
             speed_dict = dict(sale_order._fields["monta_delivery_type"].selection) if sale_order and "monta_delivery_type" in sale_order._fields else {}
             speed_str = speed_dict.get(sale_order.monta_delivery_type, "Standard") if sale_order and getattr(sale_order, "monta_delivery_type", False) else "Standard"
             msg_success = (
-                f"✅ Monta Integration: Subscription delivery {self.name} is sent to Monta "
+                f"✅ Monta Integration: {label} {self.name} is sent to Monta "
                 f"with {speed_str}."
             )
 
@@ -4530,9 +5254,6 @@ class StockPicking(models.Model):
         if not sale_order:
             sale_order = self.sale_id
 
-        # Clear lot tracking blockers before sending to Monta
-        self._monta_ensure_untracked_products()
-
         webshop_order_id = self._monta_make_webshop_order_id(sale_order)
         if not webshop_order_id:
             return False
@@ -5029,8 +5750,9 @@ class StockPicking(models.Model):
         else:
             Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_err)
 
+        label = self._monta_delivery_label()
         msg_err_post = (
-            f"❌ Monta Integration: Subscription delivery {self.name} is not sent to Monta "
+            f"❌ Monta Integration: {label} {self.name} is not sent to Monta "
             f"due to API error: {sanitized_err}"
         )
         self.message_post(body=msg_err_post, subtype_xmlid="mail.mt_note")
@@ -5850,3 +6572,128 @@ class StockPicking(models.Model):
     def action_send_renewal_to_monta(self, sale_order=None):
         """Deprecated/Legacy method kept for status button compatibility if needed."""
         return self.with_context(monta_create_delivery=True).action_push_to_monta(sale_order=sale_order)
+
+
+class StockMoveMontaLotTrack(models.Model):
+    _inherit = "stock.move"
+
+    def _action_assign(self, force_qty=False):
+        return super(
+            StockMoveMontaLotTrack,
+            self.with_context(monta_odoo_auto_assign=True),
+        )._action_assign(force_qty=force_qty)
+
+
+class StockMoveLineMontaLotTrack(models.Model):
+    _inherit = "stock.move.line"
+
+    monta_lot_edited_by_person = fields.Boolean(
+        string="Lot Edited by Person",
+        default=False,
+        copy=False,
+    )
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        is_auto = bool(
+            self.env.context.get("monta_odoo_auto_assign")
+            or self.env.context.get("monta_system_lot_write")
+            or self.env.context.get("monta_automated_inbound")
+        )
+        if not is_auto and not self.env.is_superuser():
+            cfg = self.env["monta.config"].sudo().get_singleton()
+            if cfg and cfg.inbound_restrict_manual_edit:
+                has_override = self.env.user.has_group(
+                    "Monta-Odoo-Integration.group_monta_manual_receipt_override"
+                )
+                if not has_override:
+                    Move = self.env["stock.move"].sudo()
+                    Picking = self.env["stock.picking"].sudo()
+                    for vals in vals_list:
+                        move = Move.browse(vals.get("move_id")) if vals.get("move_id") else Move.browse()
+                        pick = (
+                            move.picking_id
+                            if move.exists() and move.picking_id
+                            else (Picking.browse(vals.get("picking_id")) if vals.get("picking_id") else Picking.browse())
+                        )
+                        if pick.exists() and pick.is_monta_managed_receipt and pick.state not in ("done", "cancel"):
+                            if not pick.monta_waiting_for_lot:
+                                raise UserError(
+                                    _(
+                                        "Monta/IN receipt '%s' is managed automatically from Monta warehouse receipts. "
+                                        "Manual edits require the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                                    )
+                                    % pick.name
+                                )
+                            if (
+                                move.exists()
+                                and vals.get("product_id")
+                                and int(vals["product_id"]) != move.product_id.id
+                            ):
+                                raise UserError(
+                                    _(
+                                        "Cannot change product on Monta/IN receipt '%s'. "
+                                        "Manual product changes require the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                                    )
+                                    % pick.name
+                                )
+
+        if not is_auto:
+            new_vals_list = []
+            for vals in vals_list:
+                has_lot = bool(vals.get("lot_id") or (vals.get("lot_name") or "").strip())
+                if has_lot and "monta_lot_edited_by_person" not in vals:
+                    vals = dict(vals, monta_lot_edited_by_person=True)
+                new_vals_list.append(vals)
+            vals_list = new_vals_list
+        return super().create(vals_list)
+
+    def write(self, vals):
+        is_auto = bool(
+            self.env.context.get("monta_odoo_auto_assign")
+            or self.env.context.get("monta_system_lot_write")
+            or self.env.context.get("monta_automated_inbound")
+        )
+        if not is_auto and not self.env.is_superuser() and "product_id" in vals:
+            cfg = self.env["monta.config"].sudo().get_singleton()
+            if cfg and cfg.inbound_restrict_manual_edit:
+                restricted = self.mapped("picking_id").filtered(
+                    lambda p: p.is_monta_managed_receipt and p.state not in ("done", "cancel")
+                )
+                if restricted and not self.env.user.has_group(
+                    "Monta-Odoo-Integration.group_monta_manual_receipt_override"
+                ):
+                    raise UserError(
+                        _(
+                            "Cannot change product on Monta/IN receipt '%s'. "
+                            "Manual product changes require the 'Monta: Allow Manual Monta/IN Receipt Edit & Validation' group."
+                        )
+                        % ", ".join(restricted.mapped("name"))
+                    )
+
+        changed_lot_lines = self.browse()
+        if (
+            not is_auto
+            and "monta_lot_edited_by_person" not in vals
+            and ("lot_id" in vals or "lot_name" in vals)
+        ):
+            for ml in self:
+                lot_changed = False
+                if "lot_id" in vals and vals.get("lot_id"):
+                    cur_lot_id = ml.lot_id.id if ml.lot_id else False
+                    if int(vals["lot_id"]) != cur_lot_id:
+                        lot_changed = True
+                if "lot_name" in vals and (vals.get("lot_name") or "").strip():
+                    cur_lot_name = (ml.lot_name or "").strip()
+                    if (vals.get("lot_name") or "").strip() != cur_lot_name:
+                        lot_changed = True
+                if lot_changed:
+                    changed_lot_lines |= ml
+
+        res = super().write(vals)
+        if changed_lot_lines:
+            super(
+                StockMoveLineMontaLotTrack,
+                changed_lot_lines.sudo().with_context(monta_system_lot_write=True),
+            ).write({"monta_lot_edited_by_person": True})
+        return res

@@ -390,6 +390,7 @@ class MontaOutboundImportService(models.AbstractModel):
             "monta_bun_import": True,
             "monta_webshop_order_id": webshop_id,
             "monta_status": "Shipped",
+            "monta_shipped_at": shipped_dt,
             "monta_delivery_date": shipped_dt.date(),
         })
         active_moves = picking.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
@@ -447,33 +448,58 @@ class MontaOutboundImportService(models.AbstractModel):
             cfg.notify_alert(f"Insufficient Stock for {webshop_id}", err_msg, target_record=picking)
             return False, err_msg
 
-        # Clear lot tracking blockers if any, set exact shipped quantities, validate, and backdate
-        picking._monta_ensure_untracked_products()
-        for move in active_moves:
-            move.sudo().quantity = move.product_uom_qty
+        # Never turn off product tracking: check if tracked moves have lots (or Odoo auto-reserves them).
+        move_target_qty = {m.id: float(m.product_uom_qty or 0.0) for m in active_moves}
+        missing_lots = picking._monta_find_missing_lot_moves(active_moves, move_target_qty)
+        if missing_lots:
+            try:
+                picking.sudo().action_assign()
+            except Exception:
+                pass
+            missing_lots = picking._monta_find_missing_lot_moves(active_moves, move_target_qty)
 
-        picking.sudo().with_context(
+        if missing_lots:
+            picking._monta_mark_waiting_for_lot(
+                missing_lots,
+                prefix="Shipped by Monta.",
+                operation_type="shipment_confirm",
+                monta_ref=webshop_id,
+                retry_payload={
+                    "bun_import": True,
+                    "shipped_dt": fields.Datetime.to_string(shipped_dt),
+                    "waiting_for_lot": True,
+                },
+                target_qty_map=move_target_qty,
+            )
+            return False, None
+
+        picking._monta_apply_target_quantities_preserving_lots(active_moves, move_target_qty)
+
+        res = picking.sudo().with_context(
             skip_backorder=True,
             picking_label_report=False,
             monta_skip_push=True,
+            monta_automated_close=True,
         ).button_validate()
 
-        # Odoo 18 _action_done() stamps fields.Datetime.now(); backdate to Monta's shipped_dt
-        picking.sudo().write({"date_done": shipped_dt})
-        picking.move_ids.sudo().write({"date": shipped_dt})
-        if picking.move_line_ids:
-            picking.move_line_ids.sudo().write({"date": shipped_dt})
+        # Adjustment 8: Never auto-confirm expired lots or unexpected wizards
+        if picking.state != "done":
+            picking._monta_handle_validation_not_done(
+                res,
+                operation_type="shipment_confirm",
+                monta_ref=webshop_id,
+                retry_payload={
+                    "bun_import": True,
+                    "shipped_dt": fields.Datetime.to_string(shipped_dt),
+                    "waiting_for_lot": True,
+                },
+            )
+            return False, None
 
-        # Also align stock.valuation.layer create_date if stock_account created layers for these moves
-        if "stock.valuation.layer" in self.env and picking.move_ids:
-            svls = self.env["stock.valuation.layer"].sudo().search([
-                ("stock_move_id", "in", picking.move_ids.ids)
-            ])
-            if svls:
-                self.env.cr.execute(
-                    "UPDATE stock_valuation_layer SET create_date = %s WHERE id IN %s",
-                    (shipped_dt, tuple(svls.ids)),
-                )
+        # Odoo 18 _action_done() stamps fields.Datetime.now(); backdate to Monta's shipped_dt
+        picking._monta_backdate_done_picking(shipped_dt)
+        picking._monta_record_lot_source_on_done()
+        picking._monta_clear_waiting_for_lot()
 
         return True, None
 

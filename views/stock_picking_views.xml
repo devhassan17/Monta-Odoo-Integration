@@ -40,6 +40,12 @@
                 <field name="monta_cancel_state" invisible="1"/>
                 <field name="monta_return_ticket_error" invisible="1"/>
                 <field name="monta_return_reopened_delivered" invisible="1"/>
+                <field name="monta_waiting_for_lot" invisible="1"/>
+                <div class="alert alert-warning mb-0" role="alert"
+                     invisible="not monta_waiting_for_lot or state in ('done', 'cancel')">
+                    <strong>Waiting for lot number:</strong>
+                    <field name="monta_waiting_lot_message" readonly="1" nolabel="1"/>
+                </div>
                 <div class="alert alert-danger mb-0" role="alert"
                      invisible="not monta_return_ticket_error">
                     <strong>Returned Parcel:</strong>
@@ -104,6 +110,7 @@
                         <field name="monta_last_status_check" readonly="1"/>
                         <field name="monta_track_trace" widget="url" readonly="1"/>
                         <field name="monta_delivery_date" readonly="1"/>
+                        <field name="monta_lot_source" readonly="1" invisible="not monta_lot_source"/>
                         <field name="monta_push_error" readonly="1" invisible="not monta_push_error"/>
                         <field name="monta_cancel_error" readonly="1" invisible="not monta_cancel_error"/>
                         <field name="monta_ticket_ref" readonly="1" invisible="not monta_ticket_ref"/>
@@ -117,6 +124,22 @@
                         <field name="monta_return_reopened_delivered" readonly="1" invisible="not monta_return_reopened_delivered"/>
                     </group>
                 </group>
+            </xpath>
+        </field>
+    </record>
+
+    <!-- Adjustment 1: "Lot chosen by Odoo" filter in delivery search view -->
+    <record id="view_picking_internal_search_monta_lot" model="ir.ui.view">
+        <field name="name">stock.picking.internal.search.monta.lot</field>
+        <field name="model">stock.picking</field>
+        <field name="inherit_id" ref="stock.view_picking_internal_search"/>
+        <field name="arch" type="xml">
+            <xpath expr="//search" position="inside">
+                <separator/>
+                <filter string="Lot chosen by Odoo" name="monta_lot_source_odoo"
+                        domain="[('monta_lot_source', '=', 'odoo')]"/>
+                <filter string="Waiting for lot number" name="monta_waiting_for_lot"
+                        domain="[('monta_waiting_for_lot', '=', True), ('state', 'not in', ('done', 'cancel'))]"/>
             </xpath>
         </field>
     </record>

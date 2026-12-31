@@ -73,9 +73,18 @@ class MontaConfirmationRetry(models.Model):
     resolved_at = fields.Datetime(string="Resolved At")
     last_error = fields.Text(string="Last Error")
     payload_json = fields.Text(string="Retry Context (JSON)")
+    waiting_for_lot = fields.Boolean(
+        string="Waiting for Lot",
+        default=False,
+        index=True,
+    )
 
     @api.model
-    def _compute_backoff_next_dt(self, attempts, operation_type=None):
+    def _compute_backoff_next_dt(self, attempts, operation_type=None, waiting_for_lot=False):
+        if waiting_for_lot:
+            # Adjustment 2: waiting-for-lot retries after 1 hour, then every 6 hours
+            hours = 1 if int(attempts or 1) <= 1 else 6
+            return fields.Datetime.now() + timedelta(hours=hours)
         if operation_type == "outbound_cancel":
             idx = max(0, min(int(attempts or 1) - 1, len(_CANCEL_BACKOFF_SCHEDULE_MINUTES) - 1))
             return fields.Datetime.now() + timedelta(minutes=_CANCEL_BACKOFF_SCHEDULE_MINUTES[idx])
@@ -95,6 +104,7 @@ class MontaConfirmationRetry(models.Model):
         payload=None,
         next_retry_at=None,
         skip_alert=False,
+        waiting_for_lot=False,
     ):
         """
         Log or increment a failed confirmation/cancellation with exponential back-off.
@@ -102,6 +112,8 @@ class MontaConfirmationRetry(models.Model):
         For 'outbound_cancel' (and 'outbound_cancel_verify'): NEVER gives up (never becomes
         'failed_permanent'). After max_attempts (6), alerts ONCE and keeps retrying every 60 min
         until Monta accepts, refuses, or ships the parcel.
+        For waiting_for_lot=True: NEVER gives up and NEVER fires hourly alerts; retries after
+        1 hour, then every 6 hours (separate from normal retries in process_due_retries).
         """
         if not picking:
             return self.browse()
@@ -113,8 +125,11 @@ class MontaConfirmationRetry(models.Model):
             ("state", "in", ("pending", "failed_permanent")),
         ], limit=1)
 
+        is_lot_wait = bool(
+            waiting_for_lot or (isinstance(payload, dict) and payload.get("waiting_for_lot"))
+        )
         serialized = json.dumps(payload or {}, default=str, ensure_ascii=False)
-        never_give_up = operation_type in ("outbound_cancel", "outbound_cancel_verify")
+        never_give_up = is_lot_wait or (operation_type in ("outbound_cancel", "outbound_cancel_verify"))
 
         if existing:
             new_attempts = existing.attempt_count + 1
@@ -123,7 +138,13 @@ class MontaConfirmationRetry(models.Model):
             computed_next = (
                 next_retry_at
                 if next_retry_at is not None
-                else (False if is_perm else self._compute_backoff_next_dt(new_attempts, operation_type=operation_type))
+                else (
+                    False
+                    if is_perm
+                    else self._compute_backoff_next_dt(
+                        new_attempts, operation_type=operation_type, waiting_for_lot=is_lot_wait
+                    )
+                )
             )
             vals = {
                 "attempt_count": new_attempts,
@@ -132,13 +153,14 @@ class MontaConfirmationRetry(models.Model):
                 "monta_ref": monta_ref or existing.monta_ref,
                 "state": "failed_permanent" if is_perm else "pending",
                 "next_retry_at": computed_next,
+                "waiting_for_lot": is_lot_wait,
             }
             if payload:
                 vals["payload_json"] = serialized
             existing.write(vals)
 
             should_alert = False
-            if not skip_alert:
+            if not skip_alert and not is_lot_wait:
                 if never_give_up:
                     # Alert ONCE right when hitting max_attempts (attempt 6), then keep retrying silently every 60 min
                     should_alert = (new_attempts == existing.max_attempts)
@@ -179,7 +201,7 @@ class MontaConfirmationRetry(models.Model):
         initial_next = (
             next_retry_at
             if next_retry_at is not None
-            else self._compute_backoff_next_dt(1, operation_type=operation_type)
+            else self._compute_backoff_next_dt(1, operation_type=operation_type, waiting_for_lot=is_lot_wait)
         )
         return self.sudo().create({
             "picking_id": picking.id,
@@ -192,6 +214,7 @@ class MontaConfirmationRetry(models.Model):
             "next_retry_at": initial_next,
             "last_error": error_message,
             "payload_json": serialized,
+            "waiting_for_lot": is_lot_wait,
         })
 
     @api.model
@@ -284,11 +307,38 @@ class MontaConfirmationRetry(models.Model):
                     return False
 
                 if self.operation_type == "shipment_confirm":
-                    ok = picking._monta_validate_on_shipped_confirmation(
-                        webshop_order_id=self.monta_ref,
-                        meta=payload.get("meta") or {},
-                    )
-                    return bool(ok)
+                    prev_attempts = int(self.attempt_count or 0)
+                    if payload.get("immediate_validate"):
+                        ok = bool(picking._monta_auto_validate_immediately())
+                    elif payload.get("bun_import") or getattr(picking, "monta_bun_import", False):
+                        s_dt = (
+                            fields.Datetime.from_string(payload["shipped_dt"])
+                            if payload.get("shipped_dt")
+                            else getattr(picking, "monta_shipped_at", False)
+                        )
+                        ok = bool(picking._monta_validate_bun_waiting_for_lot(shipped_dt=s_dt))
+                    else:
+                        ok = bool(picking._monta_validate_on_shipped_confirmation(
+                            webshop_order_id=self.monta_ref,
+                            meta=payload.get("meta") or {},
+                        ))
+                    if (
+                        not ok
+                        and self.waiting_for_lot
+                        and getattr(picking, "monta_waiting_for_lot", False)
+                        and int(self.attempt_count or 0) == prev_attempts
+                    ):
+                        # Advance retry timer silently (6h) without writing to picking or alerting
+                        now = fields.Datetime.now()
+                        new_attempts = prev_attempts + 1
+                        self.sudo().write({
+                            "attempt_count": new_attempts,
+                            "last_attempt_at": now,
+                            "next_retry_at": self._compute_backoff_next_dt(
+                                new_attempts, operation_type=self.operation_type, waiting_for_lot=True
+                            ),
+                        })
+                    return ok
 
                 if self.operation_type == "receipt_confirm":
                     InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
@@ -299,9 +349,15 @@ class MontaConfirmationRetry(models.Model):
 
                     raw_items = payload.get("items") or []
                     rebuilt = []
+                    seen_ev_ids = set()
                     for it in raw_items:
                         prod = self.env["product.product"].sudo().browse(int(it.get("product_id") or 0))
-                        ev = self.env["monta.inbound.event"].sudo().browse(int(it.get("event_id") or 0))
+                        ev_id = int(it.get("event_id") or 0)
+                        ev = self.env["monta.inbound.event"].sudo().browse(ev_id) if ev_id else self.env["monta.inbound.event"].browse()
+                        if ev_id:
+                            if ev_id in seen_ev_ids:
+                                continue
+                            seen_ev_ids.add(ev_id)
                         rec_dt = (
                             fields.Datetime.from_string(it["received_dt"])
                             if it.get("received_dt")
@@ -314,15 +370,33 @@ class MontaConfirmationRetry(models.Model):
                                 "qty": float(it.get("qty") or 0.0),
                                 "received_dt": rec_dt,
                             })
+                    # Also include any additional needs_review events linked to this picking
+                    if "monta.inbound.event" in self.env:
+                        extra_evs = self.env["monta.inbound.event"].sudo().search([
+                            ("picking_id", "=", picking.id),
+                            ("state", "=", "needs_review"),
+                            ("product_id", "!=", False),
+                            ("id", "not in", list(seen_ev_ids)),
+                        ], order="monta_inbound_id asc")
+                        for ev in extra_evs:
+                            seen_ev_ids.add(ev.id)
+                            rebuilt.append({
+                                "event": ev,
+                                "product": ev.product_id,
+                                "qty": float(ev.quantity or 0.0),
+                                "received_dt": ev.received_at or fields.Datetime.now(),
+                            })
                     if not rebuilt:
                         raise ValueError("No valid receipt line items stored for retry.")
 
-                    InboundSvc._apply_grouped_picking_receipt(cfg, company, dest_loc, po, picking, rebuilt)
-                    for it in rebuilt:
-                        if it["event"].exists():
-                            it["event"].sudo().write({"state": "booked", "note": "Resolved on retry"})
-                    self.mark_resolved(picking, "receipt_confirm")
-                    return True
+                    ok = bool(InboundSvc._apply_grouped_picking_receipt(cfg, company, dest_loc, po, picking, rebuilt))
+                    if ok:
+                        for it in rebuilt:
+                            if it["event"].exists():
+                                it["event"].sudo().write({"state": "booked", "note": "Resolved on retry"})
+                        self.mark_resolved(picking, "receipt_confirm")
+                        return True
+                    return False
         except Exception as exc:
             self.record_failure(
                 picking=picking,
@@ -383,20 +457,42 @@ class MontaConfirmationRetry(models.Model):
         return len(due)
 
     @api.model
-    def process_due_retries(self, limit=50):
+    def process_due_retries(self, limit=50, lot_limit=20):
+        """
+        Adjustment 2: Process normal retries FIRST (up to ``limit``), then at most
+        ``lot_limit`` (20) waiting-for-lot retries in one run so waiting-for-lot
+        deliveries can never push out real retries.
+        """
         now = fields.Datetime.now()
-        due = self.sudo().search([
+        due_normal = self.sudo().search([
             ("state", "=", "pending"),
+            ("waiting_for_lot", "=", False),
             "|",
             ("next_retry_at", "=", False),
             ("next_retry_at", "<=", now),
         ], limit=limit, order="next_retry_at asc, id asc")
 
+        due_lot = self.sudo().search([
+            ("state", "=", "pending"),
+            ("waiting_for_lot", "=", True),
+            "|",
+            ("next_retry_at", "=", False),
+            ("next_retry_at", "<=", now),
+        ], limit=lot_limit, order="next_retry_at asc, id asc")
+
         resolved = 0
-        for rec in due:
+        for rec in due_normal:
             if rec._execute_single_retry():
                 resolved += 1
-        if due:
-            _logger.info("[Monta Retry] Processed %d due confirmation retries (%d resolved).", len(due), resolved)
-        return len(due)
+        for rec in due_lot:
+            if rec._execute_single_retry():
+                resolved += 1
+
+        total = len(due_normal) + len(due_lot)
+        if total:
+            _logger.info(
+                "[Monta Retry] Processed %d due retries (%d normal, %d waiting-for-lot; %d resolved).",
+                total, len(due_normal), len(due_lot), resolved,
+            )
+        return total
 

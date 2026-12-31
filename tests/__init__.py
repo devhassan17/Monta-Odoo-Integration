@@ -15,5 +15,6 @@ from . import test_step5_errors_and_retries
 from . import test_step6_returned_parcels
 from . import test_step7_address_and_house_number
 from . import test_step8_remove_pickup_points
+from . import test_step9_lot_tracking_and_logs
 
 
