@@ -14,8 +14,10 @@ except ImportError:
 from html import escape as _stdlib_html_escape
 from odoo import SUPERUSER_ID, api, fields, models, tools, _
 try:
-    from odoo.exceptions import UserError, ValidationError
+    from odoo.exceptions import AccessError, UserError, ValidationError
 except ImportError:
+    class AccessError(Exception):
+        pass
     class UserError(Exception):
         pass
     class ValidationError(Exception):
@@ -327,6 +329,55 @@ class StockPicking(models.Model):
         string="Monta Ticket Last Reason",
         copy=False,
     )
+    monta_returned_at = fields.Datetime(
+        string="Returned Detected At",
+        copy=False,
+        index=True,
+        readonly=True,
+    )
+    monta_return_ticket_id = fields.Integer(
+        string="Monta Return Ticket ID",
+        copy=False,
+        index=True,
+    )
+    monta_return_ticket_ref = fields.Char(
+        string="Return Ticket",
+        copy=False,
+        readonly=True,
+    )
+    monta_return_ticket_error = fields.Char(
+        string="Return Ticket Status",
+        copy=False,
+        readonly=True,
+    )
+    monta_return_notified = fields.Boolean(
+        string="Monta Return Alert Sent",
+        default=False,
+        copy=False,
+    )
+    monta_return_handled = fields.Boolean(
+        string="Handled",
+        default=False,
+        copy=False,
+        index=True,
+    )
+    monta_return_handled_by = fields.Many2one(
+        comodel_name="res.users",
+        string="Handled By",
+        copy=False,
+        readonly=True,
+    )
+    monta_return_handled_at = fields.Datetime(
+        string="Handled At",
+        copy=False,
+        readonly=True,
+    )
+    monta_return_reopened_delivered = fields.Boolean(
+        string="Later Delivered",
+        default=False,
+        copy=False,
+        index=True,
+    )
     monta_bun_import = fields.Boolean(
         string="Imported from Monta (BUN/Portal)",
         default=False,
@@ -375,6 +426,33 @@ class StockPicking(models.Model):
         compute="_compute_monta_receipt_flags",
         digits=(10, 1),
     )
+
+    def write(self, vals):
+        if "monta_return_handled" in vals:
+            if not self._monta_user_can_handle_returns():
+                raise AccessError(_("Only internal users can mark returned parcels as handled."))
+            vals = dict(vals)
+            if vals.get("monta_return_handled"):
+                if "monta_return_handled_by" not in vals:
+                    vals["monta_return_handled_by"] = self.env.user.id if getattr(self.env, "user", False) else False
+                if "monta_return_handled_at" not in vals:
+                    vals["monta_return_handled_at"] = fields.Datetime.now()
+            else:
+                if "monta_return_handled_by" not in vals:
+                    vals["monta_return_handled_by"] = False
+                if "monta_return_handled_at" not in vals:
+                    vals["monta_return_handled_at"] = False
+        return super(StockPicking, self).write(vals)
+
+    def _monta_user_can_handle_returns(self):
+        if hasattr(self.env, "is_superuser") and self.env.is_superuser():
+            return True
+        user = getattr(self.env, "user", None)
+        if not user or not hasattr(user, "has_group"):
+            return True
+        if bool(getattr(user, "share", False)):
+            return False
+        return bool(user.has_group("base.group_user"))
 
     def _compute_monta_receipt_flags(self):
         cfg = self.env["monta.config"].sudo().get_singleton()
@@ -1668,7 +1746,22 @@ class StockPicking(models.Model):
                 return t
         return None
 
-    def _monta_create_support_ticket(self, kind, reason, action_hint=None, details=None, sku=None):
+    def _monta_create_support_ticket(
+        self,
+        kind,
+        reason,
+        action_hint=None,
+        details=None,
+        sku=None,
+        *,
+        subject=None,
+        body_html=None,
+        ticket_id_field="monta_ticket_id",
+        ticket_ref_field="monta_ticket_ref",
+        update_step5_tracking=True,
+        always_new_if_empty_field=False,
+        skip_fallback_alert=False,
+    ):
         """
         Create or update an internal support ticket for this delivery (reused by Steps 5, 6, 7).
         - Non-blocking: wrapped in try/except + savepoint so a failing ticket NEVER stops
@@ -1679,8 +1772,13 @@ class StockPicking(models.Model):
           and appends an internal note (plus Correction 6 activity) for each additional delivery.
         - Address & other errors: ONE open ticket per delivery. Same reason -> no-op;
           different reason while open -> note + Correction 6 activity; closed -> new ticket.
+        - Step 6 returns: pass ticket_id_field='monta_return_ticket_id',
+          ticket_ref_field='monta_return_ticket_ref', update_step5_tracking=False,
+          always_new_if_empty_field=True so returns always create their own ticket without
+          touching Step 5's monta_ticket_id.
         - Correction 7: uses the delivery's company and team from allowed companies.
-        - When Helpdesk is not installed or no team is configured: falls back to internal alert.
+        - When Helpdesk is not installed or no team is configured: falls back to internal alert
+          (unless skip_fallback_alert=True so the caller sends its own deduplicated alert).
         """
         self.ensure_one()
         try:
@@ -1707,7 +1805,7 @@ class StockPicking(models.Model):
                         f"What to fix: {hint_clean}"
                         + (f"\nDetails: {details_clean}" if details_clean else "")
                     )
-                    if cfg:
+                    if cfg and not skip_fallback_alert:
                         cfg.notify_alert(
                             subject=f"Monta Support Needed ({so_name} / {self.name})",
                             body_text=body_txt,
@@ -1735,7 +1833,7 @@ class StockPicking(models.Model):
                 sku_key = (sku or "").strip() if kind == "push_sku" else ""
 
                 # ── Correction 3: ONE open ticket per unknown SKU ──────────────────────
-                if sku_key:
+                if sku_key and update_step5_tracking:
                     shared_ticket = self._monta_find_open_sku_ticket(sku_key, company=company)
                     if shared_ticket:
                         already_linked = (
@@ -1769,12 +1867,21 @@ class StockPicking(models.Model):
                             )
                         return shared_ticket.id
 
-                # ── Per-delivery deduplication (address errors, unknown 4xx, Steps 6 & 7) ──
-                prev_ticket_id = int(getattr(self, "monta_ticket_id", 0) or 0)
-                prev_ticket_ref = (getattr(self, "monta_ticket_ref", "") or "").strip()
+                # ── Per-delivery deduplication ─────────────────────────────────────────
+                prev_ticket_id = int(getattr(self, ticket_id_field, 0) or 0)
+                prev_ticket_ref = (getattr(self, ticket_ref_field, "") or "").strip()
+
+                if always_new_if_empty_field and prev_ticket_id:
+                    return prev_ticket_id
+
                 prev_ticket = Ticket.browse(prev_ticket_id) if prev_ticket_id else None
 
-                if prev_ticket and self._monta_ticket_is_open(prev_ticket) and not sku_key:
+                if (
+                    not always_new_if_empty_field
+                    and prev_ticket
+                    and self._monta_ticket_is_open(prev_ticket)
+                    and not sku_key
+                ):
                     prev_kind = (getattr(self, "monta_ticket_kind", "") or "").strip()
                     prev_reason = (getattr(self, "monta_ticket_last_reason", "") or "").strip()
                     if prev_kind == (kind or "") and prev_reason == reason_clean:
@@ -1796,53 +1903,63 @@ class StockPicking(models.Model):
                         schedule_activity=True,
                         activity_note=f"New Monta error on {self.name} ({so_name}): {reason_clean}",
                     )
-                    self._monta_write_ticket_fields({
-                        "monta_ticket_kind": kind,
-                        "monta_ticket_sku": False,
-                        "monta_ticket_last_reason": reason_clean,
-                    })
+                    if update_step5_tracking:
+                        self._monta_write_ticket_fields({
+                            "monta_ticket_kind": kind,
+                            "monta_ticket_sku": False,
+                            "monta_ticket_last_reason": reason_clean,
+                        })
                     return prev_ticket.id
 
                 # ── Create ONE new Helpdesk ticket ─────────────────────────────────────
                 prev_closed_line = ""
-                if prev_ticket_id and prev_ticket_ref:
+                if not always_new_if_empty_field and prev_ticket_id and prev_ticket_ref:
                     prev_closed_line = f"<li><strong>Previous ticket (closed):</strong> {html_escape(prev_ticket_ref)}</li>"
 
-                if sku_key:
-                    subject = f"Monta: Unknown SKU {sku_key} (Order {so_name})"
+                if subject is not None:
+                    final_subject = str(subject).strip()
+                elif sku_key:
+                    final_subject = f"Monta: Unknown SKU {sku_key} (Order {so_name})"
                 else:
-                    subject = f"Monta: {so_name} ({self.name}) — {reason_clean}"
+                    final_subject = f"Monta: {so_name} ({self.name}) — {reason_clean}"
 
-                body_html = (
-                    f"<p><strong>Monta delivery could not be sent automatically.</strong></p>"
-                    f"<ul>"
-                    f"<li><strong>Order:</strong> {html_escape(so_name)}</li>"
-                    f"<li><strong>Delivery:</strong> {html_escape(self.name)}</li>"
-                    f"<li><strong>Monta Ref:</strong> {html_escape(wid)}</li>"
-                    f"<li><strong>Customer:</strong> {html_escape(cust_name)}</li>"
-                    + (f"<li><strong>SKU:</strong> {html_escape(sku_key)}</li>" if sku_key else "")
-                    + f"<li><strong>Reason:</strong> {html_escape(reason_clean)}</li>"
-                    f"<li><strong>What to correct:</strong> {html_escape(hint_clean)}</li>"
-                    + (f"<li><strong>Monta details:</strong> {html_escape(details_clean)}</li>" if details_clean else "")
-                    + prev_closed_line
-                    + f"</ul>"
-                )
+                if body_html is not None:
+                    final_body_html = body_html
+                else:
+                    final_body_html = (
+                        f"<p><strong>Monta delivery could not be sent automatically.</strong></p>"
+                        f"<ul>"
+                        f"<li><strong>Order:</strong> {html_escape(so_name)}</li>"
+                        f"<li><strong>Delivery:</strong> {html_escape(self.name)}</li>"
+                        f"<li><strong>Monta Ref:</strong> {html_escape(wid)}</li>"
+                        f"<li><strong>Customer:</strong> {html_escape(cust_name)}</li>"
+                        + (f"<li><strong>SKU:</strong> {html_escape(sku_key)}</li>" if sku_key else "")
+                        + f"<li><strong>Reason:</strong> {html_escape(reason_clean)}</li>"
+                        f"<li><strong>What to correct:</strong> {html_escape(hint_clean)}</li>"
+                        + (f"<li><strong>Monta details:</strong> {html_escape(details_clean)}</li>" if details_clean else "")
+                        + prev_closed_line
+                        + f"</ul>"
+                    )
 
                 new_ticket = self._monta_create_raw_helpdesk_ticket(
                     cfg=cfg,
                     team=team,
                     company=company,
-                    subject=subject,
-                    body_html=body_html,
+                    subject=final_subject,
+                    body_html=final_body_html,
                 )
                 t_ref = self._monta_ticket_display_ref(new_ticket)
-                self._monta_write_ticket_fields({
-                    "monta_ticket_id": new_ticket.id,
-                    "monta_ticket_ref": t_ref,
-                    "monta_ticket_kind": kind,
-                    "monta_ticket_sku": sku_key or False,
-                    "monta_ticket_last_reason": reason_clean,
-                })
+                write_vals = {
+                    ticket_id_field: new_ticket.id,
+                    ticket_ref_field: t_ref,
+                }
+                if update_step5_tracking:
+                    write_vals.update({
+                        "monta_ticket_kind": kind,
+                        "monta_ticket_sku": sku_key or False,
+                        "monta_ticket_last_reason": reason_clean,
+                    })
+                self._monta_write_ticket_fields(write_vals)
                 if "monta.sale.log" in self.env:
                     self.env["monta.sale.log"].sudo().log_event(
                         name=f"Support Ticket Created [{t_ref}] for {self.name}",
@@ -2076,6 +2193,880 @@ class StockPicking(models.Model):
             "view_mode": "form",
             "target": "current",
         }
+
+    # ------------------------------------------------------------------
+    # Step 6 (Issue 7): Returned Parcels Helpers, Tickets & List Actions
+    # ------------------------------------------------------------------
+    @classmethod
+    def _monta_translate_return_reason(cls, raw_status):
+        """
+        Translate known Dutch Monta return reasons into simple English + next step,
+        while preserving the original Monta text. Unknown texts are kept as-is.
+        Returns (simple_reason, next_step_or_none, raw_text, is_known).
+        """
+        raw = re.sub(r"\s+", " ", str(raw_status or "").strip())
+        low = raw.lower()
+        if "geweigerd" in low or "refused" in low:
+            return (
+                "Refused",
+                "Ask the customer if they still want the parcel.",
+                raw,
+                True,
+            )
+        if "verhuisd" in low or "moved" in low:
+            return (
+                "Customer moved",
+                "Ask for the new address.",
+                raw,
+                True,
+            )
+        if (
+            "onbekend of incorrect adres" in low
+            or "incorrect adres" in low
+            or "onbekend adres" in low
+            or "adres onbekend" in low
+            or "wrong address" in low
+            or "unknown address" in low
+        ):
+            return (
+                "Address unknown or wrong",
+                "Check the address with the customer.",
+                raw,
+                True,
+            )
+        return (raw or "Returned", None, raw, False)
+
+    def _monta_get_parcel_sent_at(self, meta=None):
+        """Return best available UTC-naive datetime when this parcel was sent."""
+        self.ensure_one()
+        meta = meta or {}
+        if getattr(self, "monta_last_push", False):
+            val = self.monta_last_push
+            return fields.Datetime.from_string(val) if isinstance(val, str) else val
+        raw_shipped = meta.get("shipped_dt")
+        if raw_shipped:
+            try:
+                if "monta.outbound.import.service" in self.env:
+                    cfg = self.env["monta.config"].sudo().get_singleton()
+                    tz_name = (cfg.warehouse_tz if cfg else "Europe/Amsterdam") or "Europe/Amsterdam"
+                    parsed = self.env["monta.outbound.import.service"].sudo()._parse_monta_dt_to_utc_naive(
+                        raw_shipped, tz_name
+                    )
+                    if parsed:
+                        return parsed
+            except Exception:
+                pass
+            if isinstance(raw_shipped, str):
+                try:
+                    dt = datetime.fromisoformat(raw_shipped.replace("Z", "+00:00"))
+                    if dt.tzinfo is not None:
+                        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+                    return dt
+                except Exception:
+                    pass
+        for fld in ("monta_shipped_at", "date_done", "create_date"):
+            val = getattr(self, fld, False)
+            if val:
+                return fields.Datetime.from_string(val) if isinstance(val, str) else val
+        return False
+
+    def _monta_get_delivery_address_text(self, meta=None):
+        """
+        Return the shipping address used for this parcel: prefer Monta's actual
+        DeliveryAddress from status_raw when present, otherwise Odoo's delivery partner.
+        """
+        self.ensure_one()
+        meta = meta or {}
+        raw_json = meta.get("status_raw")
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                if isinstance(parsed, dict):
+                    order_dict = parsed.get("order") if isinstance(parsed.get("order"), dict) else parsed
+                    consumer = order_dict.get("ConsumerDetails") if isinstance(order_dict, dict) else None
+                    d_addr = None
+                    if isinstance(consumer, dict) and isinstance(consumer.get("DeliveryAddress"), dict):
+                        d_addr = consumer.get("DeliveryAddress")
+                    elif isinstance(order_dict, dict) and isinstance(order_dict.get("DeliveryAddress"), dict):
+                        d_addr = order_dict.get("DeliveryAddress")
+                    if d_addr:
+                        name_parts = [
+                            (d_addr.get("Company") or "").strip(),
+                            " ".join(
+                                x for x in [
+                                    (d_addr.get("FirstName") or "").strip(),
+                                    (d_addr.get("LastName") or "").strip(),
+                                ] if x
+                            ),
+                        ]
+                        name_str = " / ".join(x for x in name_parts if x)
+                        street_str = " ".join(
+                            x for x in [
+                                (d_addr.get("Street") or "").strip(),
+                                str(d_addr.get("HouseNumber") or "").strip(),
+                                str(d_addr.get("HouseNumberAddition") or "").strip(),
+                            ] if x
+                        )
+                        city_str = " ".join(
+                            x for x in [
+                                (d_addr.get("PostalCode") or "").strip(),
+                                (d_addr.get("City") or "").strip(),
+                            ] if x
+                        )
+                        country_str = (d_addr.get("CountryCode") or "").strip()
+                        parts = [x for x in (name_str, street_str, city_str, country_str) if x]
+                        if parts:
+                            return ", ".join(parts)
+            except Exception:
+                pass
+
+        so = self.sale_id
+        partner = self.partner_id or (so.partner_shipping_id if so else False) or (so.partner_id if so else False)
+        if not partner:
+            return "Unknown address"
+        street_parts = [x for x in ((getattr(partner, "street", "") or "").strip(), (getattr(partner, "street2", "") or "").strip()) if x]
+        city_parts = [x for x in ((getattr(partner, "zip", "") or "").strip(), (getattr(partner, "city", "") or "").strip()) if x]
+        country = getattr(partner, "country_id", False)
+        country_code = (getattr(country, "code", "") or getattr(country, "name", "") or "").strip() if country else ""
+        parts = [
+            (partner.name or "").strip(),
+            " ".join(street_parts),
+            " ".join(city_parts),
+            country_code,
+        ]
+        cleaned = [p for p in parts if p]
+        return ", ".join(cleaned) if cleaned else "Unknown address"
+
+    @classmethod
+    def _monta_format_invoice_payment_state(cls, inv):
+        """Format a single account.move's payment_state in plain words."""
+        state = (getattr(inv, "payment_state", "") or "").strip().lower()
+        inv_name = getattr(inv, "name", None) or f"Invoice #{inv.id}"
+        if state == "paid":
+            return f"Paid ({inv_name}, payment_state: paid)"
+        if state == "in_payment":
+            return f"Paid / In payment ({inv_name}, payment_state: in_payment)"
+        if state == "partial":
+            rem = float(getattr(inv, "amount_residual", 0.0) or 0.0)
+            tot = float(getattr(inv, "amount_total", 0.0) or 0.0)
+            return f"Partially paid ({inv_name}, remaining {rem:.2f} of {tot:.2f}, payment_state: partial)"
+        if state == "not_paid":
+            return f"Not paid ({inv_name}, payment_state: not_paid)"
+        if state == "reversed":
+            return f"Reversed / Credited ({inv_name}, payment_state: reversed)"
+        return f"{state or 'Unknown'} ({inv_name})"
+
+    def _monta_is_subscription_order(self, so):
+        if not so:
+            return False
+        if "subscription_state" in so._fields and getattr(so, "subscription_state", False):
+            return True
+        if "is_subscription" in so._fields and getattr(so, "is_subscription", False):
+            return True
+        if "plan_id" in so._fields and getattr(so, "plan_id", False):
+            return True
+        return False
+
+    def _monta_get_delivery_payment_summary(self):
+        """
+        Determine whether THIS specific delivery is paid or not using account.move.payment_state
+        for the invoice of THIS delivery (never blindly the newest invoice on the order).
+        """
+        self.ensure_one()
+        so = self.sale_id
+        is_sub = self._monta_is_subscription_order(so)
+        extra_bits = []
+        if getattr(self, "monta_mollie_payment_id", False):
+            extra_bits.append(f"Mollie ref: {self.monta_mollie_payment_id}")
+        if is_sub and getattr(so, "monta_ship_without_mollie", False):
+            extra_bits.append("Ship Without Mollie enabled")
+        suffix = f" [{' | '.join(extra_bits)}]" if extra_bits else ""
+
+        # 1. Subscription renewal picking -> resolve THIS renewal's exact invoice
+        if self._monta_is_renewal_picking():
+            inv = self._monta_resolve_picking_invoice(so=so)
+            if not inv and so and getattr(self, "monta_renewal_period_start", False):
+                target_start = self.monta_renewal_period_start
+                for cand in so.invoice_ids.filtered(lambda m: m.move_type == "out_invoice" and m.state == "posted"):
+                    if self._monta_extract_invoice_deferred_start_date(cand) == target_start:
+                        inv = cand
+                        break
+            if inv:
+                return self._monta_format_invoice_payment_state(inv) + suffix
+            return "Unknown (no linked invoice found for this renewal delivery)" + suffix
+
+        # 2. First delivery of a subscription -> direct link OR oldest posted invoice (NEVER newest renewal)
+        if is_sub and self._monta_is_first_delivery():
+            inv = self.monta_renewal_invoice_id if getattr(self, "monta_renewal_invoice_id", False) else False
+            if not inv and so:
+                posted_all = so.invoice_ids.filtered(
+                    lambda m: m.move_type == "out_invoice" and m.state == "posted"
+                ).sorted(key=lambda m: (m.create_date or datetime(1970, 1, 1), m.id))
+                non_rev = posted_all.filtered(
+                    lambda m: getattr(m, "payment_state", "") != "reversed"
+                    and not (hasattr(m, "reversal_move_ids") and m.reversal_move_ids)
+                )
+                inv = (non_rev[:1] or posted_all[:1])
+            if inv:
+                return self._monta_format_invoice_payment_state(inv) + suffix
+
+        # 3. Normal non-subscription order (or fallback for uninvoiced first sub delivery)
+        invs = []
+        seen_inv_ids = set()
+        if getattr(self, "monta_renewal_invoice_id", False):
+            invs.append(self.monta_renewal_invoice_id)
+            seen_inv_ids.add(self.monta_renewal_invoice_id.id)
+        else:
+            for move in self.move_ids:
+                sale_line = getattr(move, "sale_line_id", False)
+                if not sale_line:
+                    continue
+                for inv_line in getattr(sale_line, "invoice_lines", ()):
+                    mv = getattr(inv_line, "move_id", False)
+                    if (
+                        mv
+                        and mv.id not in seen_inv_ids
+                        and getattr(mv, "move_type", "") == "out_invoice"
+                        and getattr(mv, "state", "") == "posted"
+                    ):
+                        seen_inv_ids.add(mv.id)
+                        invs.append(mv)
+            if not invs and so and not is_sub:
+                posted = so.invoice_ids.filtered(
+                    lambda m: m.move_type == "out_invoice" and m.state == "posted"
+                ).sorted(key=lambda m: (m.create_date or datetime(1970, 1, 1), m.id))
+                invs = list(posted)
+
+        if invs:
+            invs.sort(key=lambda m: (m.create_date or datetime(1970, 1, 1), m.id))
+            return "; ".join(self._monta_format_invoice_payment_state(i) for i in invs) + suffix
+
+        # Fallback: check online payment transaction on SO if no posted invoice yet
+        if so and "transaction_ids" in so._fields:
+            for tx in getattr(so, "transaction_ids", ()):
+                st = (getattr(tx, "state", "") or "").strip().lower()
+                if st in ("done", "authorized"):
+                    ref = (getattr(tx, "provider_reference", "") or getattr(tx, "reference", "") or "").strip()
+                    ref_part = f" ({ref})" if ref else ""
+                    return f"No posted invoice yet — online payment {st}{ref_part}" + suffix
+
+        return "Not paid / No posted invoice found" + suffix
+
+    def _monta_find_customer_open_tickets(self, company=None):
+        """
+        Read-only lookup of existing OPEN Helpdesk tickets for the same customer:
+          - matching partner_id (delivery, order, shipping, or invoice partner), OR
+          - matching partner_email (case-insensitive), OR
+          - Correction 4: order name in ticket subject (whole-word match so C7601
+            never matches C76012).
+        Never modifies any of these tickets.
+        Returns list of (ticket_ref, ticket_name, stage_name).
+        """
+        self.ensure_one()
+        if "helpdesk.ticket" not in self.env:
+            return []
+
+        Ticket = self.env["helpdesk.ticket"].sudo()
+        so = self.sale_id
+        so_name = (so.name or "").strip() if so else ""
+        company = company or self.company_id or (so.company_id if so else False) or self.env.company
+
+        partners = [
+            p for p in (
+                self.partner_id,
+                so.partner_id if so else False,
+                getattr(so, "partner_shipping_id", False) if so else False,
+                getattr(so, "partner_invoice_id", False) if so else False,
+            ) if p
+        ]
+        partner_ids = sorted({p.id for p in partners if getattr(p, "id", False)})
+        emails = sorted({
+            (getattr(p, "email", "") or "").strip().lower()
+            for p in partners
+            if (getattr(p, "email", "") or "").strip()
+        })
+
+        exclude_ids = {
+            int(getattr(self, "monta_return_ticket_id", 0) or 0),
+            int(getattr(self, "monta_ticket_id", 0) or 0),
+        } - {0}
+
+        company_domain = []
+        if company and "company_id" in Ticket._fields:
+            company_domain = [("company_id", "in", [company.id, False])]
+
+        found_by_id = {}
+
+        def _collect(recs):
+            for t in recs:
+                if t.id in exclude_ids or t.id in found_by_id:
+                    continue
+                if not self._monta_ticket_is_open(t):
+                    continue
+                found_by_id[t.id] = t
+
+        try:
+            if partner_ids and "partner_id" in Ticket._fields:
+                _collect(Ticket.search(company_domain + [("partner_id", "in", partner_ids)], order="id desc", limit=30))
+
+            if emails and "partner_email" in Ticket._fields:
+                for em in emails:
+                    _collect(Ticket.search(company_domain + [("partner_email", "ilike", em)], order="id desc", limit=30))
+
+            # Correction 4: Also search open tickets with the order name in the subject (whole word only)
+            if so_name and len(so_name) >= 2:
+                whole_word_re = re.compile(
+                    r"(?<![A-Za-z0-9])" + re.escape(so_name) + r"(?![A-Za-z0-9])",
+                    re.IGNORECASE,
+                )
+                subj_candidates = Ticket.search(
+                    company_domain + [("name", "ilike", so_name)],
+                    order="id desc",
+                    limit=50,
+                )
+                matched = [t for t in subj_candidates if whole_word_re.search(str(getattr(t, "name", "") or ""))]
+                _collect(matched)
+        except Exception:
+            _logger.exception("[Monta Return] Non-blocking error searching customer open tickets for %s", self.name)
+            return []
+
+        ordered = sorted(
+            found_by_id.values(),
+            key=lambda t: (getattr(t, "create_date", False) or datetime(1970, 1, 1), t.id),
+            reverse=True,
+        )[:10]
+
+        results = []
+        for t in ordered:
+            t_ref = self._monta_ticket_display_ref(t)
+            t_name = (getattr(t, "name", "") or "").strip()
+            stage = getattr(t, "stage_id", False)
+            stage_name = (getattr(stage, "name", "") or "").strip() if stage else ""
+            results.append((t_ref, t_name, stage_name))
+        return results
+
+    def _monta_get_step5_ticket_context(self):
+        """
+        Inspect any existing Step 5 push-error ticket linked to this delivery.
+        Returns (ticket_rec_or_none, ticket_ref, is_open, is_shared_sku).
+        """
+        self.ensure_one()
+        step5_tid = int(getattr(self, "monta_ticket_id", 0) or 0)
+        step5_ref = (getattr(self, "monta_ticket_ref", "") or "").strip()
+        is_shared_sku = (getattr(self, "monta_ticket_kind", "") or "").strip() == "push_sku"
+        if not step5_tid:
+            return None, step5_ref, False, is_shared_sku
+        if "helpdesk.ticket" not in self.env:
+            return None, step5_ref or f"#{step5_tid}", False, is_shared_sku
+        t = self.env["helpdesk.ticket"].sudo().browse(step5_tid)
+        if not t.exists():
+            return None, step5_ref or f"#{step5_tid}", False, is_shared_sku
+        return t, step5_ref or self._monta_ticket_display_ref(t), self._monta_ticket_is_open(t), is_shared_sku
+
+    def _monta_build_and_create_return_ticket(self, raw_status=None, meta=None, skip_fallback_alert=True):
+        """
+        Build the structured return ticket content and create ONE new Helpdesk ticket
+        using Step 5's _monta_create_support_ticket() helper.
+        Returns new ticket ID on success, or False on failure.
+        """
+        self.ensure_one()
+        meta = meta or {}
+        so = self.sale_id
+        so_name = so.name if so else "-"
+        wid = self.monta_webshop_order_id or "-"
+        cust_name = (
+            (self.partner_id.name if self.partner_id else "")
+            or (so.partner_id.name if so and so.partner_id else "")
+            or "Unknown customer"
+        )
+        company = self.company_id or (so.company_id if so else False) or self.env.company
+        raw_text = (raw_status or self.monta_status or "").strip()
+        delivery_msg = (meta.get("delivery_message") or "").strip()
+        track_trace = (meta.get("track_trace") or self.monta_track_trace or "").strip()
+
+        # Correction 3: Simple English reason + next step + original Dutch text
+        simple_reason, next_step, raw_clean, is_known = self._monta_translate_return_reason(raw_text)
+        if is_known:
+            subject = f"Monta Return: {so_name} ({self.name}) — {simple_reason}. {next_step}"
+            reason_display = simple_reason
+            next_step_display = next_step
+        else:
+            subject = f"Monta Return: {so_name} ({self.name}) — {raw_clean or 'Returned'}"
+            reason_display = raw_clean or "Returned"
+            next_step_display = "Contact the customer and decide whether to reship or refund."
+
+        address_text = self._monta_get_delivery_address_text(meta=meta)
+        payment_text = self._monta_get_delivery_payment_summary()
+        open_customer_tickets = self._monta_find_customer_open_tickets(company=company)
+        step5_ticket, step5_ref, step5_is_open, step5_is_sku = self._monta_get_step5_ticket_context()
+
+        if track_trace:
+            tt_html = f'<a href="{html_escape(track_trace)}">{html_escape(track_trace)}</a>'
+        else:
+            tt_html = "Not available"
+
+        step5_line = ""
+        if step5_ref:
+            state_lbl = "still open" if step5_is_open else "closed"
+            step5_line = (
+                f"<li><strong>Earlier push-error ticket ({state_lbl}):</strong> "
+                f"{html_escape(step5_ref)}</li>"
+            )
+
+        if open_customer_tickets:
+            cust_ticket_items = "".join(
+                f"<li>{html_escape(ref)} — {html_escape(name)}"
+                + (f" (Stage: {html_escape(st)})" if st else "")
+                + "</li>"
+                for ref, name, st in open_customer_tickets
+            )
+            cust_tickets_html = (
+                f"<p><strong>Open tickets from the same customer (not modified):</strong></p>"
+                f"<ul>{cust_ticket_items}</ul>"
+            )
+        else:
+            cust_tickets_html = "<p><strong>Open tickets from the same customer:</strong> None found.</p>"
+
+        orig_status_line = (
+            f"<li><strong>Original Monta status:</strong> {html_escape(raw_clean)}</li>"
+            if raw_clean
+            else ""
+        )
+        extra_msg_line = (
+            f"<li><strong>Monta message:</strong> {html_escape(delivery_msg)}</li>"
+            if delivery_msg and delivery_msg.lower() != raw_clean.lower()
+            else ""
+        )
+
+        body_html = (
+            f"<p><strong>Parcel returned by carrier (no stock change, refund, or replacement was made).</strong></p>"
+            f"<ul>"
+            f"<li><strong>Order:</strong> {html_escape(so_name)}</li>"
+            f"<li><strong>Delivery:</strong> {html_escape(self.name)}</li>"
+            f"<li><strong>Monta Ref:</strong> {html_escape(wid)}</li>"
+            f"<li><strong>Customer:</strong> {html_escape(cust_name)}</li>"
+            f"<li><strong>Reason:</strong> {html_escape(reason_display)}</li>"
+            f"<li><strong>Next step:</strong> {html_escape(next_step_display)}</li>"
+            f"{orig_status_line}"
+            f"{extra_msg_line}"
+            f"<li><strong>Address used:</strong> {html_escape(address_text)}</li>"
+            f"<li><strong>Track &amp; Trace:</strong> {tt_html}</li>"
+            f"<li><strong>Paid status:</strong> {html_escape(payment_text)}</li>"
+            f"{step5_line}"
+            f"</ul>"
+            f"{cust_tickets_html}"
+        )
+
+        tid = self._monta_create_support_ticket(
+            kind="parcel_returned",
+            reason=reason_display,
+            action_hint=next_step_display,
+            details=raw_clean,
+            subject=subject,
+            body_html=body_html,
+            ticket_id_field="monta_return_ticket_id",
+            ticket_ref_field="monta_return_ticket_ref",
+            update_step5_tracking=False,
+            always_new_if_empty_field=True,
+            skip_fallback_alert=skip_fallback_alert,
+        )
+        if tid:
+            self._monta_write_ticket_fields({
+                "monta_return_ticket_error": False,
+                "monta_return_notified": True,
+            })
+            # If delivery already has an OPEN per-delivery Step 5 ticket, post a short internal cross-reference
+            if step5_ticket and step5_is_open and not step5_is_sku:
+                new_ref = (getattr(self, "monta_return_ticket_ref", "") or f"#{tid}").strip()
+                self._monta_post_ticket_internal_note(
+                    step5_ticket,
+                    (
+                        f"<p>ℹ️ <strong>Monta Integration:</strong> Parcel for delivery "
+                        f"<strong>{html_escape(self.name)}</strong> (Order <strong>{html_escape(so_name)}</strong>) "
+                        f"was returned by the carrier ({html_escape(reason_display)}). "
+                        f"A new return ticket <strong>{html_escape(new_ref)}</strong> has been created.</p>"
+                    ),
+                    schedule_activity=False,
+                )
+        return tid
+
+    def _monta_handle_returned_parcel(self, was_first_check=False, raw_status=None, meta=None, now=None):
+        """
+        Called ONLY when monta_status_group transitions into 'returned' (prev_group != 'returned').
+        - Concurrency-safe via transaction advisory lock + monta_return_ticket_id / monta_return_notified.
+        - Respects own switch (enable_returned_parcel_tickets, default OFF), start-date
+          first-check cutoff (NO OLD RETURNS), and 30-day safety cap.
+        - Correction 6: If ticket cannot be created, sends ONE internal alert and marks
+          monta_return_ticket_error = 'ticket could not be made'.
+        """
+        self.ensure_one()
+        now = now or fields.Datetime.now()
+        if isinstance(now, str):
+            now = fields.Datetime.from_string(now)
+
+        if not self._monta_try_advisory_xact_lock("monta_return_ticket", self.id):
+            return False
+
+        if int(getattr(self, "monta_return_ticket_id", 0) or 0) or bool(getattr(self, "monta_return_notified", False)):
+            return False
+
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if not cfg or not cfg.enabled or not getattr(cfg, "enable_returned_parcel_tickets", False):
+            return False
+
+        sent_at = self._monta_get_parcel_sent_at(meta=meta)
+        start_dt = getattr(cfg, "returned_parcel_tickets_since", False)
+        if isinstance(start_dt, str):
+            start_dt = fields.Datetime.from_string(start_dt)
+
+        # NO OLD RETURNS (rule 1): already returned at FIRST status check and sent before start date -> list only
+        if was_first_check and start_dt and sent_at and sent_at < start_dt:
+            return False
+
+        # NO OLD RETURNS (rule 2): 30-day safety cap -> list only
+        if sent_at and sent_at < (now - timedelta(days=30)):
+            return False
+
+        tid = self._monta_build_and_create_return_ticket(
+            raw_status=raw_status,
+            meta=meta,
+            skip_fallback_alert=True,
+        )
+        if tid:
+            return tid
+
+        # Correction 6: Ticket could not be made -> mark reason on list + send ONE internal alert
+        self._monta_write_ticket_fields({
+            "monta_return_ticket_error": "ticket could not be made",
+            "monta_return_notified": True,
+        })
+        so = self.sale_id
+        so_name = so.name if so else "-"
+        wid = self.monta_webshop_order_id or "-"
+        simple_reason, next_step, raw_clean, is_known = self._monta_translate_return_reason(raw_status or self.monta_status)
+        reason_line = f"{simple_reason} — {next_step}" if is_known else (raw_clean or "Returned")
+        cfg.notify_alert(
+            subject=f"Returned Parcel — Ticket Could Not Be Made ({so_name} / {self.name})",
+            body_text=(
+                f"Order: {so_name} | Delivery: {self.name} | Monta Ref: {wid}\n"
+                f"Status: {reason_line}\n"
+                f"Original Monta status: {raw_clean or '-'}\n"
+                f"Reason: ticket could not be made. Open the Returned Parcels list or the delivery "
+                f"and use the 'Make ticket' button once Helpdesk/team settings are checked."
+            ),
+            target_record=self,
+        )
+        return False
+
+    def _monta_handle_return_reopened_delivered(self, raw_status=None, meta=None, now=None):
+        """
+        Handle the rare case where a parcel's status changes from 'returned' to 'delivered'
+        (e.g. via manual Sync Monta or an open delivery re-checked by cron).
+        Never auto-closes the return ticket, never auto-marks handled, never touches stock/refunds.
+        """
+        self.ensure_one()
+        if getattr(self, "monta_return_reopened_delivered", False):
+            return False
+
+        self._monta_write_ticket_fields({"monta_return_reopened_delivered": True})
+        so = self.sale_id
+        so_name = so.name if so else "-"
+        raw_clean = (raw_status or self.monta_status or "Delivered").strip()
+
+        chatter_body = (
+            f"ℹ️ Monta status update: Delivery {self.name} (Order {so_name}) changed from "
+            f"Returned to Delivered ({raw_clean}). Please review before reshipping or refunding."
+        )
+        try:
+            self._monta_post_internal_note(chatter_body, include_so=True)
+        except Exception:
+            pass
+
+        tid = int(getattr(self, "monta_return_ticket_id", 0) or 0)
+        if tid and "helpdesk.ticket" in self.env:
+            ticket = self.env["helpdesk.ticket"].sudo().browse(tid)
+            if ticket.exists():
+                note_html = (
+                    f"<p>ℹ️ <strong>Monta status update:</strong> Parcel for delivery "
+                    f"<strong>{html_escape(self.name)}</strong> (Order <strong>{html_escape(so_name)}</strong>) "
+                    f"changed from <em>Returned</em> to <em>Delivered</em> "
+                    f"({html_escape(raw_clean)}). Please review before reshipping or refunding, "
+                    f"and close this ticket if no action is needed.</p>"
+                )
+                self._monta_post_ticket_internal_note(
+                    ticket,
+                    note_html,
+                    schedule_activity=self._monta_ticket_is_open(ticket),
+                    activity_note=f"Parcel {self.name} ({so_name}) changed from Returned to Delivered ({raw_clean}).",
+                )
+        return True
+
+    def _monta_handle_status_group_change(
+        self,
+        prev_group,
+        new_group,
+        was_first_check=False,
+        raw_status=None,
+        meta=None,
+        now=None,
+    ):
+        """
+        Single entry point called by BOTH SaleOrder._monta_sync_batch and
+        StockPicking._monta_sync_batch (and therefore also the clean-up button).
+        Non-blocking: runs inside its own savepoint so a Helpdesk issue NEVER rolls back
+        the status write or Step 1's closing of an open delivery.
+        """
+        self.ensure_one()
+        now = now or fields.Datetime.now()
+        try:
+            with self.env.cr.savepoint():
+                if new_group == "returned":
+                    if "monta_returned_at" in self._fields and not getattr(self, "monta_returned_at", False):
+                        self._monta_write_ticket_fields({"monta_returned_at": now})
+                    # Correction 2: ONLY at the change to 'returned' (never if already 'returned')
+                    if prev_group != "returned":
+                        self._monta_handle_returned_parcel(
+                            was_first_check=was_first_check,
+                            raw_status=raw_status,
+                            meta=meta,
+                            now=now,
+                        )
+                elif prev_group == "returned" and new_group == "delivered":
+                    self._monta_handle_return_reopened_delivered(
+                        raw_status=raw_status,
+                        meta=meta,
+                        now=now,
+                    )
+        except Exception:
+            _logger.exception(
+                "[Monta Return] Non-blocking error handling status group change (%s -> %s) on %s",
+                prev_group, new_group, self.name,
+            )
+
+    def action_open_monta_return_ticket(self):
+        """Open the linked return Helpdesk ticket from the delivery form or Returned Parcels list."""
+        self.ensure_one()
+        tid = int(getattr(self, "monta_return_ticket_id", 0) or 0)
+        if not tid:
+            raise UserError(_("No return support ticket is linked to this delivery."))
+        if "helpdesk.ticket" not in self.env:
+            raise UserError(_("The Helpdesk app is not installed in this database."))
+        ticket = self.env["helpdesk.ticket"].sudo().browse(tid)
+        if not ticket.exists():
+            raise UserError(_("Return support ticket #%s no longer exists.") % tid)
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Returned Parcel Support Ticket"),
+            "res_model": "helpdesk.ticket",
+            "res_id": ticket.id,
+            "view_mode": "form",
+            "target": "current",
+        }
+
+    def action_monta_create_return_ticket(self):
+        """
+        Correction 6: Manual 'Make ticket' button on a returned delivery without a ticket
+        (useful both when automatic ticket creation failed and for old returns).
+        """
+        self.ensure_one()
+        if not self._monta_user_can_handle_returns():
+            raise AccessError(_("Only internal users can create a return support ticket."))
+        if self.picking_type_code != "outgoing" or getattr(self, "monta_bun_import", False):
+            raise UserError(_("Return tickets can only be created for outgoing Monta deliveries."))
+        if getattr(self, "monta_status_group", False) != "returned" and not getattr(self, "monta_returned_at", False):
+            raise UserError(_("This delivery is not marked as returned."))
+        if int(getattr(self, "monta_return_ticket_id", 0) or 0):
+            raise UserError(
+                _("A return support ticket (%s) already exists for this delivery.")
+                % (self.monta_return_ticket_ref or f"#{self.monta_return_ticket_id}")
+            )
+        if "helpdesk.ticket" not in self.env or "helpdesk.team" not in self.env:
+            raise UserError(_("The Helpdesk app is not installed in this database."))
+
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        company = self.company_id or (self.sale_id.company_id if self.sale_id else False) or self.env.company
+        team = cfg._resolve_support_ticket_team(company=company) if (cfg and hasattr(cfg, "_resolve_support_ticket_team")) else None
+        if not team:
+            raise UserError(_("Please choose a Support Ticket Team in Monta Configuration first."))
+
+        tid = self._monta_build_and_create_return_ticket(
+            raw_status=self.monta_status,
+            meta=None,
+            skip_fallback_alert=True,
+        )
+        if not tid:
+            self._monta_write_ticket_fields({"monta_return_ticket_error": "ticket could not be made"})
+            raise UserError(_("Return support ticket could not be made. Check Monta Logs for details."))
+
+        return self.action_open_monta_return_ticket()
+
+    def action_monta_mark_return_handled(self):
+        """
+        Correction 5: Mark selected returned parcel(s) as handled.
+        Saves who and when WITHOUT posting chatter notes on every delivery,
+        and writes ONE line in monta.sale.log with the number marked.
+        """
+        if not self._monta_user_can_handle_returns():
+            raise AccessError(_("Only internal users can mark returned parcels as handled."))
+
+        to_mark = self.filtered(
+            lambda p: (
+                getattr(p, "monta_status_group", False) == "returned"
+                or bool(getattr(p, "monta_return_reopened_delivered", False))
+            )
+            and not bool(getattr(p, "monta_return_handled", False))
+        )
+        now = fields.Datetime.now()
+        user = getattr(self.env, "user", False)
+        user_id = user.id if user else False
+        user_name = (getattr(user, "name", "") or "User") if user else "User"
+
+        if to_mark:
+            to_mark.sudo().write({
+                "monta_return_handled": True,
+                "monta_return_handled_by": user_id,
+                "monta_return_handled_at": now,
+            })
+            if "monta.sale.log" in self.env:
+                self.env["monta.sale.log"].sudo().log_event(
+                    name=f"Returned Parcels Marked Handled ({len(to_mark)})",
+                    payload={
+                        "action": "mark_selected_handled",
+                        "count": len(to_mark),
+                        "user": user_name,
+                        "handled_at": fields.Datetime.to_string(now),
+                    },
+                    level="info",
+                    category="returned_parcels",
+                )
+
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("Returned Parcels Updated"),
+                "message": _(
+                    "Marked %(count)d returned parcel(s) as handled.",
+                    count=len(to_mark),
+                ),
+                "type": "success" if to_mark else "info",
+                "sticky": False,
+            },
+        }
+
+    def action_monta_unmark_return_handled(self):
+        """Clear handled flag on selected returned parcel(s) (internal users only)."""
+        if not self._monta_user_can_handle_returns():
+            raise AccessError(_("Only internal users can update returned parcel handling status."))
+        to_unmark = self.filtered(lambda p: bool(getattr(p, "monta_return_handled", False)))
+        if to_unmark:
+            to_unmark.sudo().write({
+                "monta_return_handled": False,
+                "monta_return_handled_by": False,
+                "monta_return_handled_at": False,
+            })
+        return True
+
+    @api.model
+    def _monta_mark_old_returns_handled(self, cfg=None):
+        """
+        Correction 5: Admin bulk action to mark all old unhandled returned parcels
+        (without a return ticket and without a ticket failure) as handled at once.
+        Saves only who and when (ZERO chatter notes on deliveries) and writes ONE
+        line in monta.sale.log with the count.
+        """
+        if not (
+            (hasattr(self.env, "is_superuser") and self.env.is_superuser())
+            or (
+                getattr(self.env, "user", False)
+                and hasattr(self.env.user, "has_group")
+                and self.env.user.has_group("base.group_system")
+            )
+        ):
+            raise AccessError(_("Only Monta Administrators can mark all old returns as handled."))
+
+        cfg = cfg or self.env["monta.config"].sudo().get_singleton()
+        now = fields.Datetime.now()
+        start_dt = getattr(cfg, "returned_parcel_tickets_since", False) if cfg else False
+        if isinstance(start_dt, str):
+            start_dt = fields.Datetime.from_string(start_dt)
+        cutoff = start_dt or (now - timedelta(days=30))
+
+        candidates = self.sudo().search([
+            ("picking_type_code", "=", "outgoing"),
+            ("monta_bun_import", "=", False),
+            ("monta_return_handled", "=", False),
+            "|",
+            ("monta_status_group", "=", "returned"),
+            ("monta_return_reopened_delivered", "=", True),
+        ])
+
+        old_ids = []
+        for p in candidates:
+            if int(getattr(p, "monta_return_ticket_id", 0) or 0):
+                continue
+            if (getattr(p, "monta_return_ticket_error", "") or "").strip():
+                continue
+            sent_at = p._monta_get_parcel_sent_at()
+            if sent_at and sent_at < cutoff:
+                old_ids.append(p.id)
+
+        user = getattr(self.env, "user", False)
+        user_id = user.id if user else False
+        user_name = (getattr(user, "name", "") or "Admin") if user else "Admin"
+
+        if old_ids:
+            self.sudo().browse(old_ids).write({
+                "monta_return_handled": True,
+                "monta_return_handled_by": user_id,
+                "monta_return_handled_at": now,
+            })
+
+        if "monta.sale.log" in self.env:
+            self.env["monta.sale.log"].sudo().log_event(
+                name=f"Old Returned Parcels Marked Handled ({len(old_ids)})",
+                payload={
+                    "action": "mark_old_returns_handled",
+                    "count": len(old_ids),
+                    "cutoff": fields.Datetime.to_string(cutoff),
+                    "user": user_name,
+                    "handled_at": fields.Datetime.to_string(now),
+                },
+                level="info",
+                category="returned_parcels",
+            )
+        return len(old_ids)
+
+    @api.model
+    def action_open_returned_parcels(self):
+        """Open the 'Returned Parcels' list with 'Not Handled Yet' as default filter."""
+        view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_returned_parcels_list",
+            raise_if_not_found=False,
+        )
+        search_view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_returned_parcels_search",
+            raise_if_not_found=False,
+        )
+        action = {
+            "type": "ir.actions.act_window",
+            "name": _("Returned Parcels"),
+            "res_model": "stock.picking",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": [
+                ("picking_type_code", "=", "outgoing"),
+                ("monta_bun_import", "=", False),
+                "|",
+                ("monta_status_group", "=", "returned"),
+                ("monta_return_reopened_delivered", "=", True),
+            ],
+            "context": {"search_default_not_handled": 1},
+            "target": "current",
+        }
+        if search_view:
+            action["search_view_id"] = [search_view.id, "search"]
+        return action
 
     @api.model
     def _monta_classify_pending_error_kind(self, status_code=0, is_get_verify=False):

@@ -733,7 +733,13 @@ class SaleOrder(models.Model):
                 with self.env.cr.savepoint():
                     so.with_context(skip_monta_write_hook=True).write(vals_so)
 
+                    prev_by_pid = {}
                     if base_pickings:
+                        for picking in base_pickings:
+                            prev_by_pid[picking.id] = (
+                                picking.monta_status_group,
+                                not bool(picking.monta_last_status_check),
+                            )
                         vals_pick = {
                             "monta_status": raw_status,
                             "monta_status_group": group,
@@ -768,6 +774,19 @@ class SaleOrder(models.Model):
                         status_raw=meta.get("status_raw"),
                         last_sync=now,
                     )
+
+                    if base_pickings:
+                        for picking in base_pickings:
+                            if hasattr(picking, "_monta_handle_status_group_change"):
+                                prev_grp, was_first = prev_by_pid.get(picking.id, (False, False))
+                                picking._monta_handle_status_group_change(
+                                    prev_group=prev_grp,
+                                    new_group=group,
+                                    was_first_check=was_first,
+                                    raw_status=raw_status,
+                                    meta=meta,
+                                    now=now,
+                                )
             except Exception as exc:
                 stats["errors"] += 1
                 _logger.exception("[Monta] SO status write/propagation failed for %s: %s", so.name, exc)
@@ -1104,6 +1123,8 @@ class StockPicking(models.Model):
             }
             try:
                 with self.env.cr.savepoint():
+                    prev_group = picking.monta_status_group
+                    was_first_check = not bool(picking.monta_last_status_check)
                     picking.write(vals)
 
                     # Mirror ONLY to parent SO if this is the BASE delivery (supports 'Test ' staging prefix; never renewals)
@@ -1144,6 +1165,16 @@ class StockPicking(models.Model):
                             delivery_date=meta.get("delivery_date"),
                             status_raw=meta.get("status_raw"),
                             last_sync=now,
+                        )
+
+                    if hasattr(picking, "_monta_handle_status_group_change"):
+                        picking._monta_handle_status_group_change(
+                            prev_group=prev_group,
+                            new_group=group,
+                            was_first_check=was_first_check,
+                            raw_status=raw_status,
+                            meta=meta,
+                            now=now,
                         )
             except Exception as exc:
                 stats["errors"] += 1

@@ -178,6 +178,19 @@ class MontaConfig(models.Model):
         copy=False,
         readonly=True,
     )
+    enable_returned_parcel_tickets = fields.Boolean(
+        string="Create Support Tickets for Returned Parcels",
+        default=False,
+        help="When ON: when a parcel's status changes to 'returned', creates one internal "
+             "support ticket without emailing the customer. Old returns already returned on "
+             "their first status check before the start date go only on the Returned Parcels list.",
+    )
+    returned_parcel_tickets_since = fields.Datetime(
+        string="Returned Parcel Tickets Start Date",
+        help="Set automatically when 'Create Support Tickets for Returned Parcels' is first enabled. "
+             "Parcels sent before this date that are already returned at their first status check "
+             "go only on the list without a ticket.",
+    )
     # Delivery Options Visibility
     enable_next_day_delivery = fields.Boolean(
         string="Enable Next Day Delivery",
@@ -437,6 +450,11 @@ class MontaConfig(models.Model):
             for rec in self:
                 if not rec.require_accepted_payment_since:
                     super(MontaConfig, rec).write({"require_accepted_payment_since": now})
+        if vals.get("enable_returned_parcel_tickets") and "returned_parcel_tickets_since" not in vals:
+            now = now or fields.Datetime.now()
+            for rec in self:
+                if not rec.returned_parcel_tickets_since:
+                    super(MontaConfig, rec).write({"returned_parcel_tickets_since": now})
         return super(MontaConfig, self).write(vals)
 
     @api.model
@@ -748,3 +766,21 @@ class MontaConfig(models.Model):
         """Manual trigger button (Monta Admins only) to clean up 50 non-terminal parcel statuses per click."""
         self.ensure_one()
         return self.env["sale.order"].action_monta_cleanup_old_statuses(batch_limit=50)
+
+    def action_mark_old_returns_handled(self):
+        """Manual trigger button (Monta Admins only) to mark all old returned parcels without a ticket as handled."""
+        self.ensure_one()
+        count = self.env["stock.picking"]._monta_mark_old_returns_handled(cfg=self)
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("Old Returned Parcels Marked Handled"),
+                "message": _(
+                    "Marked %(count)d old returned parcel(s) as handled.",
+                    count=count,
+                ),
+                "type": "success" if count else "info",
+                "sticky": False,
+            },
+        }

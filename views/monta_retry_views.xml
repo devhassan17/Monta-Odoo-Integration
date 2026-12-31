@@ -185,6 +185,103 @@ action = model.action_open_unshipped_2d_pickings()
         </field>
     </record>
 
+    <!-- Returned Parcels (Step 6 / Issue 7) -->
+    <record id="view_monta_returned_parcels_search" model="ir.ui.view">
+        <field name="name">stock.picking.monta.returned.parcels.search</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <search string="Search Returned Parcels">
+                <field name="name" string="Delivery"/>
+                <field name="sale_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID"/>
+                <field name="monta_status" string="Monta Status"/>
+                <field name="monta_return_ticket_ref" string="Return Ticket"/>
+                <filter string="Not Handled Yet" name="not_handled"
+                        domain="[('monta_return_handled', '=', False)]"/>
+                <filter string="Handled" name="handled"
+                        domain="[('monta_return_handled', '=', True)]"/>
+                <separator/>
+                <filter string="Ticket Could Not Be Made" name="ticket_failed"
+                        domain="[('monta_return_ticket_error', '!=', False)]"/>
+                <filter string="With Return Ticket" name="with_ticket"
+                        domain="[('monta_return_ticket_id', '&gt;', 0)]"/>
+                <filter string="Without Ticket" name="without_ticket"
+                        domain="[('monta_return_ticket_id', '=', 0)]"/>
+                <filter string="Later Delivered" name="later_delivered"
+                        domain="[('monta_return_reopened_delivered', '=', True)]"/>
+                <group expand="0" string="Group By">
+                    <filter string="Handled" name="grp_handled" context="{'group_by': 'monta_return_handled'}"/>
+                    <filter string="Handled By" name="grp_handled_by" context="{'group_by': 'monta_return_handled_by'}"/>
+                    <filter string="Customer" name="grp_partner" context="{'group_by': 'partner_id'}"/>
+                    <filter string="Status Group" name="grp_status_group" context="{'group_by': 'monta_status_group'}"/>
+                    <filter string="Company" name="grp_company" context="{'group_by': 'company_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="view_monta_returned_parcels_list" model="ir.ui.view">
+        <field name="name">stock.picking.monta.returned.parcels.list</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <list string="Returned Parcels" create="0" default_order="monta_returned_at desc, id desc"
+                  decoration-danger="monta_return_ticket_error"
+                  decoration-info="monta_return_reopened_delivered and not monta_return_handled"
+                  decoration-muted="monta_return_handled">
+                <header>
+                    <button name="action_monta_mark_return_handled"
+                            type="object"
+                            string="Mark Selected as Handled"
+                            class="btn-primary"/>
+                    <button name="action_monta_unmark_return_handled"
+                            type="object"
+                            string="Unmark Selected"
+                            class="btn-secondary"/>
+                </header>
+                <field name="monta_return_ticket_id" column_invisible="1"/>
+                <field name="name" string="Delivery"/>
+                <field name="sale_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID"/>
+                <field name="monta_last_push" string="Sent Date"/>
+                <field name="monta_returned_at" string="Returned At"/>
+                <field name="monta_status" string="Monta Status"/>
+                <field name="monta_track_trace" string="Track &amp; Trace" widget="url" optional="show"/>
+                <field name="monta_return_ticket_ref" string="Return Ticket"/>
+                <field name="monta_return_ticket_error" string="Ticket Status"/>
+                <field name="monta_return_reopened_delivered" string="Later Delivered" optional="show"/>
+                <field name="monta_return_handled" string="Handled"/>
+                <field name="monta_return_handled_by" string="Handled By" optional="show"/>
+                <field name="monta_return_handled_at" string="Handled At" optional="show"/>
+                <button name="action_monta_create_return_ticket"
+                        type="object"
+                        string="Make ticket"
+                        class="btn-secondary"
+                        invisible="monta_return_ticket_id"/>
+                <button name="action_open_monta_return_ticket"
+                        type="object"
+                        string="Open Ticket"
+                        class="btn-secondary"
+                        invisible="not monta_return_ticket_id"/>
+                <button name="action_monta_mark_return_handled"
+                        type="object"
+                        string="Mark Handled"
+                        class="btn-link"
+                        invisible="monta_return_handled"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_server_monta_returned_parcels" model="ir.actions.server">
+        <field name="name">Returned Parcels</field>
+        <field name="model_id" ref="stock.model_stock_picking"/>
+        <field name="state">code</field>
+        <field name="code">
+action = model.action_open_returned_parcels()
+        </field>
+    </record>
+
     <menuitem id="menu_monta_unshipped_2d"
               name="Not Shipped (&gt;2 Days)"
               parent="monta_menu_root"
@@ -197,6 +294,13 @@ action = model.action_open_unshipped_2d_pickings()
               parent="monta_menu_root"
               action="action_server_monta_shipped_open_24h"
               sequence="25"
+              groups="base.group_user"/>
+
+    <menuitem id="menu_monta_returned_parcels"
+              name="Returned Parcels"
+              parent="monta_menu_root"
+              action="action_server_monta_returned_parcels"
+              sequence="26"
               groups="base.group_user"/>
 
     <menuitem id="menu_monta_confirmation_retry"
