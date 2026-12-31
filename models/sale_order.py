@@ -5,14 +5,14 @@ import re
 from collections import defaultdict
 from datetime import date, datetime
 
-from html import escape as html_escape
 from odoo import api, fields, models, _
 from odoo.exceptions import AccessError, UserError, ValidationError
 
 from ..services.monta_client import MontaClient
 from ..utils.address import split_street, split_street_legacy, split_street_safe
+from ..utils.html_markup import Markup
 from ..utils.pack import expand_to_leaf_components
-from ..utils.pickup_detection import partner_matches_pickup_keywords
+from ..utils.pickup_detection import get_checkout_text, partner_matches_pickup_keywords
 from ..utils.sku import resolve_sku
 
 _logger = logging.getLogger(__name__)
@@ -225,8 +225,32 @@ class SaleOrder(models.Model):
         return action
 
     # ---------------------------------------------------------
-    # Step 8: Home Delivery Only (cart cleanup, wizard & list)
+    # Step 8: Home Delivery Only (texts, cart cleanup, wizard & list)
     # ---------------------------------------------------------
+    def _monta_home_delivery_text(self, key, lang=None):
+        """
+        Return translated checkout text for key ('en', 'nl', 'de', fallback 'en').
+        Uses explicit lang, then request.env.lang, then self.env.context['lang'] / self.env.lang.
+        Never raises an error in checkout.
+        """
+        try:
+            page_lang = lang
+            if not page_lang:
+                try:
+                    from odoo.http import request as http_request
+                    if http_request and getattr(http_request, "env", None):
+                        page_lang = (
+                            getattr(http_request.env, "lang", None)
+                            or http_request.env.context.get("lang")
+                        )
+                except Exception:
+                    page_lang = None
+            if not page_lang:
+                page_lang = self.env.context.get("lang") or getattr(self.env, "lang", None)
+            return get_checkout_text(key, page_lang)
+        except Exception:
+            return get_checkout_text(key, "en")
+
     def _monta_user_can_change_to_home_delivery(self):
         """Return True iff the current user is a Sales Manager or Monta Admin."""
         return self._monta_user_can_edit_ship_without_mollie()
@@ -641,13 +665,13 @@ class SaleOrder(models.Model):
             else "No unsent open deliveries were updated."
         )
         self.message_post(
-            body=(
-                f"Monta Integration: Changed to home delivery.<br/>"
-                f"Previous delivery address: {html_escape(old_summary)}<br/>"
-                f"New delivery address: {html_escape(new_summary)}<br/>"
-                f"Cleared shipper code: {html_escape(old_code or '-')}<br/>"
-                f"{html_escape(unsent_txt)} Already-sent deliveries were left untouched."
-            ),
+            body=Markup(
+                "Monta Integration: Changed to home delivery.<br/>"
+                "Previous delivery address: {}<br/>"
+                "New delivery address: {}<br/>"
+                "Cleared shipper code: {}<br/>"
+                "{} Already-sent deliveries were left untouched."
+            ).format(old_summary, new_summary, old_code or "-", unsent_txt),
             subtype_xmlid="mail.mt_note",
             partner_ids=[],
         )
@@ -1448,7 +1472,7 @@ class SaleOrder(models.Model):
                 order.message_post(
                     body=(
                         f"⚠️ Monta Integration: Delivery address was changed by hand, but Monta Shipper Code "
-                        f"({html_escape(shipper_code)}) is still set. Parcels will still be sent to the "
+                        f"({shipper_code}) is still set. Parcels will still be sent to the "
                         f"pickup point until 'Change to home delivery' is used."
                     ),
                     subtype_xmlid="mail.mt_note",
@@ -1465,7 +1489,7 @@ class SaleOrder(models.Model):
             order.message_post(
                 body=(
                     f"⚠️ Monta Integration: Delivery address was changed by hand, but Monta Shipper Code "
-                    f"({html_escape(shipper_code)}) is still set. Parcels will still be sent to the "
+                    f"({shipper_code}) is still set. Parcels will still be sent to the "
                     f"pickup point until 'Change to home delivery' is used."
                 ),
                 subtype_xmlid="mail.mt_note",

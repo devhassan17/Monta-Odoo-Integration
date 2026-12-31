@@ -64,25 +64,31 @@ WARNING_EN = "This looks like a pickup point. Please choose a home or business a
 WARNING_NL = "Dit lijkt een afhaalpunt te zijn. Kies een huis- of bedrijfsadres."
 WARNING_DE = "Das sieht nach einer Abholstation aus. Bitte wählen Sie eine Privat- oder Firmenadresse."
 
+SPEED_TITLE_EN = "Choose your delivery speed"
+SPEED_TITLE_NL = "Kies je bezorgsnelheid"
+SPEED_TITLE_DE = "Wählen Sie Ihre Liefergeschwindigkeit"
+
+TWO_DAY_EN = "Standard: 2-day delivery"
+TWO_DAY_NL = "Standaard: bezorging in 2 dagen"
+TWO_DAY_DE = "Standard: Lieferung in 2 Tagen"
+
+TWO_DAY_DESC_EN = "Delivered within 2 business days"
+TWO_DAY_DESC_NL = "Bezorgd binnen 2 werkdagen"
+TWO_DAY_DESC_DE = "Lieferung innerhalb von 2 Werktagen"
+
+NEXT_DAY_EN = "Priority: Next day delivery"
+NEXT_DAY_NL = "Prioriteit: bezorging de volgende dag"
+NEXT_DAY_DE = "Priorität: Lieferung am nächsten Tag"
+
+NEXT_DAY_DESC_EN = "Next business day — surcharge applies for next day delivery"
+NEXT_DAY_DESC_NL = "Volgende werkdag, met toeslag"
+NEXT_DAY_DESC_DE = "Nächster Werktag, mit Aufpreis"
+
 try:
     import odoo as _real_odoo  # noqa: F401
     HAS_ODOO = hasattr(_real_odoo, "release")
 except ImportError:
     HAS_ODOO = False
-
-
-def _parse_po_file(path):
-    """Minimal PO parser returning dict[msgid, msgstr]."""
-    entries = {}
-    with open(path, "r", encoding="utf-8") as fh:
-        content = fh.read()
-    blocks = re.split(r"\n\s*\n", content)
-    for block in blocks:
-        msgid_m = re.search(r'^msgid\s+"(.*)"\s*$', block, re.MULTILINE)
-        msgstr_m = re.search(r'^msgstr\s+"(.*)"\s*$', block, re.MULTILINE)
-        if msgid_m and msgstr_m:
-            entries[msgid_m.group(1)] = msgstr_m.group(1)
-    return entries
 
 
 # ==============================================================================
@@ -121,12 +127,22 @@ class _Step8StaticMixin:
         self.assertNotIn("monta-pickup-box", tpl)
         self.assertNotIn("btn_search_monta_pickup", tpl)
         self.assertNotIn("monta_pickup_loading", tpl)
-        self.assertIn(NOTICE_EN, tpl)
-        self.assertIn(WARNING_EN, tpl)
+        self.assertIn("_monta_home_delivery_text('notice'", tpl)
+        self.assertIn("_monta_home_delivery_text('warning'", tpl)
+        self.assertIn("_monta_home_delivery_text('delivery_speed_title'", tpl)
+        self.assertIn("_monta_home_delivery_text('two_day_label'", tpl)
+        self.assertIn("_monta_home_delivery_text('two_day_tooltip'", tpl)
+        self.assertIn("_monta_home_delivery_text('two_day_desc'", tpl)
+        self.assertIn("_monta_home_delivery_text('next_day_label'", tpl)
+        self.assertIn("_monta_home_delivery_text('next_day_tooltip'", tpl)
+        self.assertIn("_monta_home_delivery_text('next_day_desc'", tpl)
         self.assertIn("monta_home_delivery_only_enabled", tpl)
         self.assertIn("monta_checkout_pickup_warning", tpl)
-        self.assertIn("delivery_two_day", tpl)
-        self.assertIn("delivery_next_day", tpl)
+        self.assertIn('name="monta_delivery_speed"', tpl)
+        self.assertIn('id="delivery_two_day"', tpl)
+        self.assertIn('id="delivery_next_day"', tpl)
+        self.assertIn("€ 0.00", tpl)
+        self.assertIn("+ € 1.00", tpl)
 
         with open(js_path, "r", encoding="utf-8") as fh:
             js = fh.read()
@@ -157,14 +173,51 @@ class _Step8StaticMixin:
         self.assertIn('name="enable_pickup_points" widget="boolean_toggle" invisible="1"', cfg_xml)
         self.assertIn('name="pickup_allowed_partner_ids" widget="many2many_tags" invisible="1"', cfg_xml)
 
-    def test_static_03_i18n_nl_and_de_translations_exact(self):
-        nl_po = _parse_po_file(os.path.join(ROOT_DIR, "i18n", "nl.po"))
-        de_po = _parse_po_file(os.path.join(ROOT_DIR, "i18n", "de.po"))
+    def test_static_03_no_po_files_and_python_translations_exact(self):
+        self.assertFalse(os.path.exists(os.path.join(ROOT_DIR, "i18n", "nl.po")))
+        self.assertFalse(os.path.exists(os.path.join(ROOT_DIR, "i18n", "de.po")))
 
-        self.assertEqual(nl_po.get(NOTICE_EN), NOTICE_NL)
-        self.assertEqual(nl_po.get(WARNING_EN), WARNING_NL)
-        self.assertEqual(de_po.get(NOTICE_EN), NOTICE_DE)
-        self.assertEqual(de_po.get(WARNING_EN), WARNING_DE)
+        if HAS_ODOO:
+            from ..utils import pickup_detection as pd
+        else:
+            pd = importlib.import_module("monta_pkg.utils.pickup_detection")
+
+        self.assertEqual(pd.get_checkout_text("notice", "en_US"), NOTICE_EN)
+        self.assertEqual(pd.get_checkout_text("notice", "en_GB"), NOTICE_EN)
+        self.assertEqual(pd.get_checkout_text("notice", "nl_NL"), NOTICE_NL)
+        self.assertEqual(pd.get_checkout_text("notice", "de_DE"), NOTICE_DE)
+        self.assertEqual(pd.get_checkout_text("notice", "fr_FR"), NOTICE_EN)
+        self.assertEqual(pd.get_checkout_text("notice", None), NOTICE_EN)
+
+        self.assertEqual(pd.get_checkout_text("warning", "en_US"), WARNING_EN)
+        self.assertEqual(pd.get_checkout_text("warning", "nl_NL"), WARNING_NL)
+        self.assertEqual(pd.get_checkout_text("warning", "de_DE"), WARNING_DE)
+
+        self.assertEqual(pd.get_checkout_text("delivery_speed_title", "en_US"), SPEED_TITLE_EN)
+        self.assertEqual(pd.get_checkout_text("delivery_speed_title", "nl_NL"), SPEED_TITLE_NL)
+        self.assertEqual(pd.get_checkout_text("delivery_speed_title", "de_DE"), SPEED_TITLE_DE)
+
+        self.assertEqual(pd.get_checkout_text("two_day_label", "en_US"), TWO_DAY_EN)
+        self.assertEqual(pd.get_checkout_text("two_day_label", "nl_NL"), TWO_DAY_NL)
+        self.assertEqual(pd.get_checkout_text("two_day_label", "de_DE"), TWO_DAY_DE)
+        self.assertEqual(pd.get_checkout_text("two_day_desc", "en_US"), TWO_DAY_DESC_EN)
+        self.assertEqual(pd.get_checkout_text("two_day_desc", "nl_NL"), TWO_DAY_DESC_NL)
+        self.assertEqual(pd.get_checkout_text("two_day_desc", "de_DE"), TWO_DAY_DESC_DE)
+
+        self.assertEqual(pd.get_checkout_text("next_day_label", "en_US"), NEXT_DAY_EN)
+        self.assertEqual(pd.get_checkout_text("next_day_label", "nl_NL"), NEXT_DAY_NL)
+        self.assertEqual(pd.get_checkout_text("next_day_label", "de_DE"), NEXT_DAY_DE)
+        self.assertEqual(pd.get_checkout_text("next_day_desc", "en_US"), NEXT_DAY_DESC_EN)
+        self.assertEqual(pd.get_checkout_text("next_day_desc", "nl_NL"), NEXT_DAY_DESC_NL)
+        self.assertEqual(pd.get_checkout_text("next_day_desc", "de_DE"), NEXT_DAY_DESC_DE)
+
+        for lang in ("en_US", "nl_NL", "de_DE"):
+            self.assertTrue(pd.get_checkout_text("two_day_tooltip", lang))
+            self.assertTrue(pd.get_checkout_text("next_day_tooltip", lang))
+        self.assertNotEqual(pd.get_checkout_text("two_day_tooltip", "nl_NL"), pd.get_checkout_text("two_day_tooltip", "en_US"))
+        self.assertNotEqual(pd.get_checkout_text("two_day_tooltip", "de_DE"), pd.get_checkout_text("two_day_tooltip", "en_US"))
+        self.assertNotEqual(pd.get_checkout_text("next_day_tooltip", "nl_NL"), pd.get_checkout_text("next_day_tooltip", "en_US"))
+        self.assertNotEqual(pd.get_checkout_text("next_day_tooltip", "de_DE"), pd.get_checkout_text("next_day_tooltip", "en_US"))
 
 
 # ==============================================================================
@@ -534,6 +587,7 @@ if not HAS_ODOO:
         _compute_is_monta_delivery_allowed = RealSaleOrderFields._compute_is_monta_delivery_allowed
         _compute_monta_home_delivery_flags = RealSaleOrderFields._compute_monta_home_delivery_flags
         _compute_monta_checkout_pickup_warning = RealSaleOrderFields._compute_monta_checkout_pickup_warning
+        _monta_home_delivery_text = RealSaleOrder._monta_home_delivery_text
         _monta_user_can_edit_ship_without_mollie = RealSaleOrder._monta_user_can_edit_ship_without_mollie
         _monta_user_can_change_to_home_delivery = RealSaleOrder._monta_user_can_change_to_home_delivery
         _monta_is_public_partner = RealSaleOrder._monta_is_public_partner
@@ -1202,6 +1256,34 @@ if not HAS_ODOO:
             self.assertIn("DHLservicepunt", so_notes[-1][1])
             self.assertEqual(len(self.env.cr._state.get("mail.mail", {})), mail_before)
 
+        def test_09_markup_log_note_escaping_and_home_delivery_text_method(self):
+            from monta_pkg.utils.html_markup import Markup
+            self.cfg.write({"home_delivery_only": True})
+            p_xss = self._make_partner(name="<b>Test</b>", street="Kerkstraat 12", zip="1015CR", city="Amsterdam")
+            p_pick = self._make_partner(name="<b>Test</b>", parent_id=p_xss.id, type="delivery", street="Station 1")
+            so = self._make_order(
+                "S8-XSS", p_xss, partner_shipping=p_pick, state="sale",
+                shipper_code="DHLservicepunt",
+            )
+            env_mgr = self.env.with_user(self.sales_manager, is_super=False)
+            self.db.posted_notes.clear()
+            env_mgr["sale.order"].browse(so.id)._monta_change_to_home_delivery(p_xss)
+            self.assertEqual(len(self.db.posted_notes), 1)
+            raw_body = self.db.posted_notes[0][1]
+            self.assertIn("<br/>", raw_body)
+            self.assertNotIn("&lt;br", raw_body)
+            self.assertIn("&lt;b&gt;Test&lt;/b&gt;", raw_body)
+            self.assertNotIn("<b>Test</b>", raw_body)
+
+            # Verify _monta_home_delivery_text handles explicit lang, context lang, fallback, and never raises
+            self.assertEqual(so._monta_home_delivery_text("notice", lang="nl_NL"), NOTICE_NL)
+            self.assertEqual(so._monta_home_delivery_text("notice", lang="de_DE"), NOTICE_DE)
+            self.assertEqual(so.with_context(lang="nl_NL")._monta_home_delivery_text("warning"), WARNING_NL)
+            self.assertEqual(so.with_context(lang="de_DE")._monta_home_delivery_text("delivery_speed_title"), SPEED_TITLE_DE)
+            self.assertEqual(so.with_context(lang="fr_FR")._monta_home_delivery_text("notice"), NOTICE_EN)
+            self.assertEqual(so._monta_home_delivery_text("unknown_key", lang="nl_NL"), "")
+            self.assertIsInstance(Markup("a<br/>{}").format("<b>x</b>"), Markup)
+
 
 # ==============================================================================
 # Real Odoo 18 Integration Tests (tag: monta_step8)
@@ -1233,7 +1315,14 @@ if HAS_ODOO:
             self.customer_loc = self.env.ref("stock.stock_location_customers")
             self.nl = self.env.ref("base.nl")
             self.be = self.env.ref("base.be")
-            self.website = self.env["website"].sudo().search([], limit=1)
+            self.website = self.env["website"].sudo().search(
+                [("company_id", "=", self.company.id)], limit=1
+            )
+            if not self.website:
+                self.website = self.env["website"].sudo().create({
+                    "name": "QA Step8 Website",
+                    "company_id": self.company.id,
+                })
 
             self.salesperson = self.env["res.users"].sudo().with_context(no_reset_password=True).create({
                 "name": "QA Step8 Salesperson",
@@ -1537,18 +1626,8 @@ if HAS_ODOO:
                     self.assertEqual(cart_pay.monta_shipper_code, "DHLservicepunt")
 
             # Verify live checkout HTML block via QWeb rendering (switch OFF vs ON, EN/NL/DE)
+            # No _update_translations and no try/except hiding errors.
             view = self.env.ref("Monta-Odoo-Integration.monta_pickup_widget_inject")
-            for lang_code in ("nl_NL", "de_DE"):
-                lang = self.env["res.lang"].sudo().with_context(active_test=False).search([("code", "=", lang_code)], limit=1)
-                if lang and not lang.active:
-                    lang.sudo().write({"active": True})
-            try:
-                mod = self.env["ir.module.module"].sudo().search([("name", "=", "Monta-Odoo-Integration")], limit=1)
-                if mod and hasattr(mod, "_update_translations"):
-                    mod._update_translations(["nl_NL", "de_DE"])
-            except Exception:
-                pass
-
             p_pba_render = self._make_partner(parent_id=p_main.id, type="delivery", street="Dorpsstraat 1", street2="300 PBA")
             cart_render = self._make_order(
                 "QA-S8-RENDER", p_main, partner_shipping=p_pba_render, state="draft", website=self.website
@@ -1558,7 +1637,7 @@ if HAS_ODOO:
             from lxml import etree as lxml_etree
 
             def _render_snippet(lang_code):
-                arch = view.with_context(lang=lang_code).arch_db
+                arch = view.arch_db
                 root = lxml_etree.fromstring(arch.encode("utf-8"))
                 xpath_el = root.find(".//xpath")
                 inner_xml = "".join(
@@ -1567,32 +1646,50 @@ if HAS_ODOO:
                 qweb_arch = f"<div>{inner_xml}</div>"
                 rendered = self.env["ir.qweb"].with_context(lang=lang_code)._render(
                     lxml_etree.fromstring(qweb_arch.encode("utf-8")),
-                    {"website_sale_order": cart_render},
+                    {"website_sale_order": cart_render.with_context(lang=lang_code)},
                 )
                 return str(rendered)
 
-            # Switch OFF -> HTML has NO notice and NO warning
+            # Switch OFF -> HTML has NO notice and NO warning, delivery speed still rendered
             self.cfg.write({"home_delivery_only": False})
             cart_render.invalidate_recordset()
             html_off = _render_snippet("en_US")
             self.assertNotIn(NOTICE_EN, html_off)
             self.assertNotIn(WARNING_EN, html_off)
             self.assertNotIn("monta_use_pickup", html_off)
+            self.assertIn(SPEED_TITLE_EN, html_off)
+            self.assertIn(TWO_DAY_EN, html_off)
 
-            # Switch ON -> EN, NL, DE rendered HTML show exact notice and warning
+            # Switch ON -> EN, NL, DE rendered HTML show exact notice, warning, and delivery speed texts
             self.cfg.write({"home_delivery_only": True})
             cart_render.invalidate_recordset()
+
             html_en = _render_snippet("en_US")
             self.assertIn(NOTICE_EN, html_en)
             self.assertIn(WARNING_EN, html_en)
+            self.assertIn(SPEED_TITLE_EN, html_en)
+            self.assertIn(TWO_DAY_EN, html_en)
+            self.assertIn(TWO_DAY_DESC_EN, html_en)
+            self.assertIn(NEXT_DAY_EN, html_en)
+            self.assertIn(NEXT_DAY_DESC_EN, html_en)
 
             html_nl = _render_snippet("nl_NL")
             self.assertIn(NOTICE_NL, html_nl)
             self.assertIn(WARNING_NL, html_nl)
+            self.assertIn(SPEED_TITLE_NL, html_nl)
+            self.assertIn(TWO_DAY_NL, html_nl)
+            self.assertIn(TWO_DAY_DESC_NL, html_nl)
+            self.assertIn(NEXT_DAY_NL, html_nl)
+            self.assertIn(NEXT_DAY_DESC_NL, html_nl)
 
             html_de = _render_snippet("de_DE")
             self.assertIn(NOTICE_DE, html_de)
             self.assertIn(WARNING_DE, html_de)
+            self.assertIn(SPEED_TITLE_DE, html_de)
+            self.assertIn(TWO_DAY_DE, html_de)
+            self.assertIn(TWO_DAY_DESC_DE, html_de)
+            self.assertIn(NEXT_DAY_DE, html_de)
+            self.assertIn(NEXT_DAY_DESC_DE, html_de)
 
         def test_real_03_pickup_subscription_renewal_button_vat_pending_and_manual_note(self):
             p_main = self._make_partner(street="Davisstraat 38-1", zip="1057TL", city="Amsterdam")
@@ -1700,6 +1797,41 @@ if HAS_ODOO:
             self.assertEqual(pl_home["ConsumerDetails"]["DeliveryAddress"]["Street"], "Davisstraat")
             self.assertEqual(pl_home["ConsumerDetails"]["DeliveryAddress"]["HouseNumber"], "38")
             self.assertEqual(pl_home["ConsumerDetails"]["DeliveryAddress"]["HouseNumberAddition"], "1")
+
+        def test_real_04_change_to_home_delivery_log_note_html_and_escaping(self):
+            self.cfg.write({"home_delivery_only": True})
+            p_xss = self._make_partner(
+                name="<b>Test</b>",
+                street="Kerkstraat 12",
+                zip="1015CR",
+                city="Amsterdam",
+            )
+            p_pick = self._make_partner(
+                name="<b>Test</b>",
+                parent_id=p_xss.id,
+                type="delivery",
+                street="Station 1",
+                zip="1012AB",
+                city="Amsterdam",
+            )
+            so = self._make_order(
+                "QA-S8-LOG-HTML",
+                p_xss,
+                partner_shipping=p_pick,
+                is_sub=False,
+                state="sale",
+                shipper_code="DHLservicepunt",
+                shipper_options='[{"Code":"x"}]',
+            )
+            msgs_before = so.message_ids
+            so.with_user(self.sales_manager)._monta_change_to_home_delivery(p_xss)
+            new_msgs = so.message_ids - msgs_before
+            self.assertEqual(len(new_msgs), 1)
+            body = str(new_msgs[0].body or "")
+            self.assertIn("<br", body, "Log note must contain real <br> HTML tag")
+            self.assertNotIn("&lt;br", body, "Log note must NOT escape <br> tag as text")
+            self.assertIn("&lt;b&gt;Test&lt;/b&gt;", body, "Customer name HTML must be escaped")
+            self.assertNotIn("<b>Test</b>", body, "Raw customer HTML tag must NOT appear unescaped")
 
     @tagged("post_install", "-at_install", "monta_step8")
     class TestStep8RemovedRoutesHttpOdoo(HttpCase):

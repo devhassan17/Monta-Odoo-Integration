@@ -4,6 +4,8 @@ from datetime import timedelta
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
 
+from ..utils.html_markup import Markup
+
 
 class MontaConfig(models.Model):
     _name = "monta.config"
@@ -653,7 +655,7 @@ class MontaConfig(models.Model):
                 with self.env.cr.savepoint():
                     partner_ids = internal_users.mapped("partner_id").ids if internal_users else []
                     target_record.sudo().message_post(
-                        body=f"⚠️ <b>{html_escape(subject)}</b><br/>{html_escape(body_text or '')}",
+                        body=Markup("⚠️ <b>{}</b><br/>{}").format(subject or "", body_text or ""),
                         partner_ids=partner_ids,
                         subtype_xmlid="mail.mt_note",
                     )

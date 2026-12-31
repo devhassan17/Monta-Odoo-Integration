@@ -28,6 +28,8 @@ except ImportError:
     def html_escape(text):
         return _stdlib_html_escape(str(text or ""), quote=True)
 
+from ..utils.html_markup import Markup
+
 _logger = logging.getLogger(__name__)
 
 _EXTRA_SUFFIX_RE = re.compile(r"-EXTRA(\d+)$", re.IGNORECASE)
@@ -1857,16 +1859,16 @@ class StockPicking(models.Model):
                             "monta_ticket_last_reason": reason_clean,
                         })
                         if not already_linked:
-                            note_html = (
-                                f"<p><strong>Another delivery failed with the same unknown SKU ({html_escape(sku_key)}):</strong></p>"
-                                f"<ul>"
-                                f"<li><strong>Order:</strong> {html_escape(so_name)}</li>"
-                                f"<li><strong>Delivery:</strong> {html_escape(self.name)}</li>"
-                                f"<li><strong>Monta Ref:</strong> {html_escape(wid)}</li>"
-                                f"<li><strong>Customer:</strong> {html_escape(cust_name)}</li>"
-                                f"<li><strong>Details:</strong> {html_escape(details_clean or reason_clean)}</li>"
-                                f"</ul>"
-                            )
+                            note_html = Markup(
+                                "<p><strong>Another delivery failed with the same unknown SKU ({}):</strong></p>"
+                                "<ul>"
+                                "<li><strong>Order:</strong> {}</li>"
+                                "<li><strong>Delivery:</strong> {}</li>"
+                                "<li><strong>Monta Ref:</strong> {}</li>"
+                                "<li><strong>Customer:</strong> {}</li>"
+                                "<li><strong>Details:</strong> {}</li>"
+                                "</ul>"
+                            ).format(sku_key, so_name, self.name, wid, cust_name, details_clean or reason_clean)
                             self._monta_post_ticket_internal_note(
                                 shared_ticket,
                                 note_html,
@@ -1897,14 +1899,15 @@ class StockPicking(models.Model):
                         return prev_ticket.id
 
                     # Different error while ticket is open (including unfolded 'Solved' stage -> Correction 6!)
-                    note_html = (
-                        f"<p><strong>New Monta error on delivery {html_escape(self.name)} (Order {html_escape(so_name)}):</strong></p>"
-                        f"<ul>"
-                        f"<li><strong>Reason:</strong> {html_escape(reason_clean)}</li>"
-                        f"<li><strong>What to fix:</strong> {html_escape(hint_clean)}</li>"
-                        + (f"<li><strong>Details:</strong> {html_escape(details_clean)}</li>" if details_clean else "")
-                        + f"</ul>"
-                    )
+                    details_li = Markup("<li><strong>Details:</strong> {}</li>").format(details_clean) if details_clean else Markup("")
+                    note_html = Markup(
+                        "<p><strong>New Monta error on delivery {} (Order {}):</strong></p>"
+                        "<ul>"
+                        "<li><strong>Reason:</strong> {}</li>"
+                        "<li><strong>What to fix:</strong> {}</li>"
+                        "{}"
+                        "</ul>"
+                    ).format(self.name, so_name, reason_clean, hint_clean, details_li)
                     self._monta_post_ticket_internal_note(
                         prev_ticket,
                         note_html,
@@ -2015,18 +2018,18 @@ class StockPicking(models.Model):
                 so_name = self.sale_id.name if self.sale_id else "-"
                 wid = self.monta_webshop_order_id or "-"
                 if duplicate_outcome == "sent_blocked":
-                    note_html = (
-                        f"<p>⚠️ <strong>Monta Integration:</strong> Delivery <strong>{html_escape(self.name)}</strong> "
-                        f"(Order <strong>{html_escape(so_name)}</strong>, Monta ref {html_escape(wid)}) "
-                        f"exists in Monta as <em>Blocked</em> ({html_escape(blocked_reason or 'Blocked')}). "
-                        f"Ticket left open for review.</p>"
-                    )
+                    note_html = Markup(
+                        "<p>⚠️ <strong>Monta Integration:</strong> Delivery <strong>{}</strong> "
+                        "(Order <strong>{}</strong>, Monta ref {}) "
+                        "exists in Monta as <em>Blocked</em> ({}). "
+                        "Ticket left open for review.</p>"
+                    ).format(self.name, so_name, wid, blocked_reason or "Blocked")
                 else:
-                    note_html = (
-                        f"<p>✅ <strong>Monta Integration:</strong> Delivery <strong>{html_escape(self.name)}</strong> "
-                        f"(Order <strong>{html_escape(so_name)}</strong>, Monta ref {html_escape(wid)}) "
-                        f"has now been sent to Monta successfully. Please review and close this ticket when ready.</p>"
-                    )
+                    note_html = Markup(
+                        "<p>✅ <strong>Monta Integration:</strong> Delivery <strong>{}</strong> "
+                        "(Order <strong>{}</strong>, Monta ref {}) "
+                        "has now been sent to Monta successfully. Please review and close this ticket when ready.</p>"
+                    ).format(self.name, so_name, wid)
                 self._monta_post_ticket_internal_note(ticket, note_html, schedule_activity=False)
                 return True
         except Exception:
@@ -2091,7 +2094,7 @@ class StockPicking(models.Model):
                     if existing_open:
                         self._monta_post_ticket_internal_note(
                             existing_ticket,
-                            "<p>✅ <strong>Monta Integration:</strong> All previously waiting deliveries have now been sent to Monta (or cleared). Please review and close this ticket when ready.</p>",
+                            Markup("<p>✅ <strong>Monta Integration:</strong> All previously waiting deliveries have now been sent to Monta (or cleared). Please review and close this ticket when ready.</p>"),
                             schedule_activity=False,
                         )
                         cfg.sudo().write({
@@ -2119,20 +2122,22 @@ class StockPicking(models.Model):
                     attempts = int(getattr(p, "monta_push_attempts", 0) or 0)
                     err = (getattr(p, "monta_push_error", "") or "")[:200]
                     rows_html.append(
-                        f"<li><strong>{html_escape(p.name)}</strong> (Order {html_escape(so_name)}, {html_escape(cust_name)}, "
-                        f"Monta ref {html_escape(wid)}) — waiting since {html_escape(since_str)}, "
-                        f"{attempts} attempts — {html_escape(err)}</li>"
+                        Markup(
+                            "<li><strong>{}</strong> (Order {}, {}, "
+                            "Monta ref {}) — waiting since {}, "
+                            "{} attempts — {}</li>"
+                        ).format(p.name, so_name, cust_name, wid, since_str, attempts, err)
                     )
                     rows_text.append(
                         f"- {p.name} (Order {so_name}, {cust_name}, ref {wid}): waiting since {since_str}, {attempts} attempts — {err}"
                     )
-                extra_html = f"<p>… and {n - 50} more waiting deliveries.</p>" if n > 50 else ""
-                body_html = (
-                    f"<p><strong>{html_escape(subject)}</strong> (waiting longer than {hours} hours).</p>"
-                    f"<p>Odoo continues retrying automatically every 60 minutes with the same Monta order numbers.</p>"
-                    f"<ul>{''.join(rows_html)}</ul>"
-                    f"{extra_html}"
-                )
+                extra_html = Markup("<p>… and {} more waiting deliveries.</p>").format(n - 50) if n > 50 else Markup("")
+                body_html = Markup(
+                    "<p><strong>{}</strong> (waiting longer than {} hours).</p>"
+                    "<p>Odoo continues retrying automatically every 60 minutes with the same Monta order numbers.</p>"
+                    "<ul>{}</ul>"
+                    "{}"
+                ).format(subject, hours, Markup("").join(rows_html), extra_html)
 
                 company = waiting[0].company_id or (cfg.allowed_company_ids[:1] if cfg.allowed_company_ids else self.env.company)
                 team = cfg._resolve_support_ticket_team(company=company) if (has_helpdesk and hasattr(cfg, "_resolve_support_ticket_team")) else None
@@ -2688,12 +2693,12 @@ class StockPicking(models.Model):
                 new_ref = (getattr(self, "monta_return_ticket_ref", "") or f"#{tid}").strip()
                 self._monta_post_ticket_internal_note(
                     step5_ticket,
-                    (
-                        f"<p>ℹ️ <strong>Monta Integration:</strong> Parcel for delivery "
-                        f"<strong>{html_escape(self.name)}</strong> (Order <strong>{html_escape(so_name)}</strong>) "
-                        f"was returned by the carrier ({html_escape(reason_display)}). "
-                        f"A new return ticket <strong>{html_escape(new_ref)}</strong> has been created.</p>"
-                    ),
+                    Markup(
+                        "<p>ℹ️ <strong>Monta Integration:</strong> Parcel for delivery "
+                        "<strong>{}</strong> (Order <strong>{}</strong>) "
+                        "was returned by the carrier ({}). "
+                        "A new return ticket <strong>{}</strong> has been created.</p>"
+                    ).format(self.name, so_name, reason_display, new_ref),
                     schedule_activity=False,
                 )
         return tid
@@ -2794,13 +2799,13 @@ class StockPicking(models.Model):
         if tid and "helpdesk.ticket" in self.env:
             ticket = self.env["helpdesk.ticket"].sudo().browse(tid)
             if ticket.exists():
-                note_html = (
-                    f"<p>ℹ️ <strong>Monta status update:</strong> Parcel for delivery "
-                    f"<strong>{html_escape(self.name)}</strong> (Order <strong>{html_escape(so_name)}</strong>) "
-                    f"changed from <em>Returned</em> to <em>Delivered</em> "
-                    f"({html_escape(raw_clean)}). Please review before reshipping or refunding, "
-                    f"and close this ticket if no action is needed.</p>"
-                )
+                note_html = Markup(
+                    "<p>ℹ️ <strong>Monta status update:</strong> Parcel for delivery "
+                    "<strong>{}</strong> (Order <strong>{}</strong>) "
+                    "changed from <em>Returned</em> to <em>Delivered</em> "
+                    "({}). Please review before reshipping or refunding, "
+                    "and close this ticket if no action is needed.</p>"
+                ).format(self.name, so_name, raw_clean)
                 self._monta_post_ticket_internal_note(
                     ticket,
                     note_html,

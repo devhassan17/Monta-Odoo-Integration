@@ -10,14 +10,14 @@
 
                     <!-- Home & Business Delivery Only Notice & Non-Blocking Pickup Warning (Step 8) -->
                     <t t-if="website_sale_order.monta_home_delivery_only_enabled">
-                        <p class="monta-home-delivery-notice text-muted mb-3" style="font-size: 0.9rem;">We deliver to home and business addresses, not to pickup points.</p>
+                        <p class="monta-home-delivery-notice text-muted mb-3" style="font-size: 0.9rem;"><t t-out="website_sale_order._monta_home_delivery_text('notice', lang=env.lang)"/></p>
                         <t t-if="website_sale_order.monta_checkout_pickup_warning">
-                            <div class="alert alert-warning monta-pickup-address-warning py-2 px-3 mb-3" role="alert">This looks like a pickup point. Please choose a home or business address.</div>
+                            <div class="alert alert-warning monta-pickup-address-warning py-2 px-3 mb-3" role="alert"><t t-out="website_sale_order._monta_home_delivery_text('warning', lang=env.lang)"/></div>
                         </t>
                     </t>
 
                     <!-- Delivery Speed Section -->
-                    <h3 class="o_page_header mt8 mb-3" style="text-transform: uppercase; font-weight: bold; font-size: 1.1rem; color: #212529;">Choose your delivery speed</h3>
+                    <h3 class="o_page_header mt8 mb-3" style="text-transform: uppercase; font-weight: bold; font-size: 1.1rem; color: #212529;"><t t-out="website_sale_order._monta_home_delivery_text('delivery_speed_title', lang=env.lang)"/></h3>
                     <div class="border rounded mb-4" style="background-color: transparent;">
                         <!-- Standard 2-day -->
                         <div class="p-3 d-flex align-items-center gap-3 monta-delivery-card"
@@ -29,12 +29,12 @@
                             <div class="flex-grow-1">
                                 <div class="d-flex justify-content-between align-items-center">
                                     <label class="mb-0" for="delivery_two_day" style="cursor: pointer; font-weight: 500; font-size: 1rem; color: #212529;">
-                                        Standard: 2-day delivery
-                                        <span class="monta-info-badge ms-1" title="Delivered within 2 business days at no extra cost">i</span>
+                                        <t t-out="website_sale_order._monta_home_delivery_text('two_day_label', lang=env.lang)"/>
+                                        <span class="monta-info-badge ms-1" t-att-title="website_sale_order._monta_home_delivery_text('two_day_tooltip', lang=env.lang)">i</span>
                                     </label>
                                     <span class="fw-bold ms-3 text-nowrap" style="color: #212529;">€ 0.00</span>
                                 </div>
-                                <div class="text-muted mt-1" style="font-size: 0.85rem;">Delivered within 2 business days</div>
+                                <div class="text-muted mt-1" style="font-size: 0.85rem;"><t t-out="website_sale_order._monta_home_delivery_text('two_day_desc', lang=env.lang)"/></div>
                             </div>
                         </div>
 
@@ -49,12 +49,12 @@
                                 <div class="flex-grow-1">
                                     <div class="d-flex justify-content-between align-items-center">
                                         <label class="mb-0" for="delivery_next_day" style="cursor: pointer; font-weight: 500; font-size: 1rem; color: #212529;">
-                                            Priority: Next day delivery
-                                            <span class="monta-info-badge ms-1" title="Order before cut-off time for next business day delivery">i</span>
+                                            <t t-out="website_sale_order._monta_home_delivery_text('next_day_label', lang=env.lang)"/>
+                                            <span class="monta-info-badge ms-1" t-att-title="website_sale_order._monta_home_delivery_text('next_day_tooltip', lang=env.lang)">i</span>
                                         </label>
                                         <span class="fw-bold ms-3 text-nowrap" style="color: #212529;">+ € 1.00</span>
                                     </div>
-                                    <div class="text-muted mt-1" style="font-size: 0.85rem;">Next business day — surcharge applies for next day delivery</div>
+                                    <div class="text-muted mt-1" style="font-size: 0.85rem;"><t t-out="website_sale_order._monta_home_delivery_text('next_day_desc', lang=env.lang)"/></div>
                                 </div>
                             </div>
                         </t>

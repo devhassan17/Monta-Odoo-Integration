@@ -8,6 +8,7 @@ from odoo import Command, api, fields, models, _
 from odoo.exceptions import UserError
 
 from ..services.monta_client import MontaClient
+from ..utils.html_markup import Markup
 
 _logger = logging.getLogger(__name__)
 
@@ -379,9 +380,10 @@ class MontaInboundReceiptService(models.AbstractModel):
                 picking=picking,
                 category="inbound_receipt",
             )
-            picking.sudo().message_post(body=f"⚠️ <b>Monta Over-Delivery Flagged for Purchasing:</b><br/>{over_msg}")
+            over_html = Markup("⚠️ <b>Monta Over-Delivery Flagged for Purchasing:</b><br/>{}").format(over_msg)
+            picking.sudo().message_post(body=over_html)
             if po:
-                po.sudo().message_post(body=f"⚠️ <b>Monta Over-Delivery Flagged for Purchasing:</b><br/>{over_msg}")
+                po.sudo().message_post(body=over_html)
                 if po.user_id and hasattr(po, "activity_schedule"):
                     try:
                         with self.env.cr.savepoint():
