@@ -75,6 +75,7 @@
                             <field name="returned_parcel_tickets_since"
                                    invisible="not enable_returned_parcel_tickets and not returned_parcel_tickets_since"/>
                             <field name="use_improved_address_split" widget="boolean_toggle"/>
+                            <field name="convert_uom_and_check_whole_qty" widget="boolean_toggle"/>
                             <field name="support_ticket_helpdesk_available" invisible="1"/>
                             <field name="support_ticket_team_ref"
                                    invisible="(not enable_error_classification_and_tickets and not enable_returned_parcel_tickets) or not support_ticket_helpdesk_available"/>

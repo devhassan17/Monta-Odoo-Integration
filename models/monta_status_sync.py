@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import json
 import logging
 import re
 import threading
@@ -762,6 +763,26 @@ class SaleOrder(models.Model):
                                         picking._monta_handle_cancel_refused_already_shipped(ref)
                                     _logger.info("[Monta propagation] Closing base picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
                                     picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
+                                elif hasattr(picking, "_monta_check_and_record_order_change"):
+                                    order_payload_chk = {}
+                                    if meta.get("status_raw"):
+                                        try:
+                                            pr = json.loads(meta["status_raw"]) if isinstance(meta["status_raw"], str) else meta["status_raw"]
+                                            order_payload_chk = pr.get("order") or {} if isinstance(pr, dict) else {}
+                                        except Exception:
+                                            order_payload_chk = {}
+                                    picking._monta_check_and_record_order_change(order_payload=order_payload_chk)
+                        else:
+                            order_payload_chk = {}
+                            if meta.get("status_raw"):
+                                try:
+                                    pr = json.loads(meta["status_raw"]) if isinstance(meta["status_raw"], str) else meta["status_raw"]
+                                    order_payload_chk = pr.get("order") or {} if isinstance(pr, dict) else {}
+                                except Exception:
+                                    order_payload_chk = {}
+                            for picking in base_pickings:
+                                if hasattr(picking, "_monta_check_and_record_order_change"):
+                                    picking._monta_check_and_record_order_change(order_payload=order_payload_chk)
 
                     Snapshot.upsert_for_order(
                         so,
@@ -1151,6 +1172,15 @@ class StockPicking(models.Model):
                             picking._monta_handle_cancel_refused_already_shipped(ref)
                         _logger.info("[Monta] Closing picking %s (group=%s, shipped_dt=%s)", picking.name, group, shipped_dt)
                         picking._monta_validate_on_shipped_confirmation(webshop_order_id=ref, meta=meta)
+                    elif hasattr(picking, "_monta_check_and_record_order_change"):
+                        order_payload_chk = {}
+                        if meta.get("status_raw"):
+                            try:
+                                pr = json.loads(meta["status_raw"]) if isinstance(meta["status_raw"], str) else meta["status_raw"]
+                                order_payload_chk = pr.get("order") or {} if isinstance(pr, dict) else {}
+                            except Exception:
+                                order_payload_chk = {}
+                        picking._monta_check_and_record_order_change(order_payload=order_payload_chk)
 
                     if picking.sale_id:
                         Snapshot.upsert_for_renewal(

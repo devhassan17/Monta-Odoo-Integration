@@ -342,6 +342,69 @@ action = model.action_open_waiting_for_lot_pickings()
         </field>
     </record>
 
+    <!-- Changed in Monta (Step 10 / Issue 10) -->
+    <record id="view_monta_changed_in_monta_search" model="ir.ui.view">
+        <field name="name">stock.picking.monta.changed.in.monta.search</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <search string="Search Changed in Monta">
+                <field name="name" string="Delivery"/>
+                <field name="sale_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID"/>
+                <field name="monta_order_changed_summary" string="Changes"/>
+                <filter string="Still open" name="still_open"
+                        domain="[('state', 'not in', ('done', 'cancel'))]"/>
+                <filter string="Closed / Done" name="closed_done"
+                        domain="[('state', '=', 'done')]"/>
+                <separator/>
+                <filter string="Weight unknown" name="weight_unknown"
+                        domain="[('monta_weight_unknown', '=', True)]"/>
+                <group expand="0" string="Group By">
+                    <filter string="Status" name="grp_state" context="{'group_by': 'state'}"/>
+                    <filter string="Customer" name="grp_partner" context="{'group_by': 'partner_id'}"/>
+                    <filter string="Company" name="grp_company" context="{'group_by': 'company_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="view_monta_changed_in_monta_list" model="ir.ui.view">
+        <field name="name">stock.picking.monta.changed.in.monta.list</field>
+        <field name="model">stock.picking</field>
+        <field name="arch" type="xml">
+            <list string="Changed in Monta" create="0" edit="0" delete="0"
+                  default_order="monta_order_changed_at desc, id desc"
+                  decoration-warning="state not in ('done', 'cancel')"
+                  decoration-muted="state == 'done'">
+                <field name="name" string="Delivery"/>
+                <field name="sale_id" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="monta_webshop_order_id" string="Monta Order ID"/>
+                <field name="monta_last_push" string="Sent Date" optional="show"/>
+                <field name="monta_order_changed_at" string="Detected At"/>
+                <field name="monta_status" string="Monta Status"/>
+                <field name="monta_weight_diff_display" string="Weight Diff (kg)"/>
+                <field name="monta_weight_diff_kg" string="Numeric Diff (kg)" optional="hide"/>
+                <field name="monta_order_changed_summary" string="Changes"/>
+                <field name="state" widget="badge"/>
+                <button name="action_monta_open_delivery"
+                        type="object"
+                        string="Open"
+                        class="btn-link"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_server_monta_changed_in_monta" model="ir.actions.server">
+        <field name="name">Changed in Monta</field>
+        <field name="model_id" ref="stock.model_stock_picking"/>
+        <field name="state">code</field>
+        <field name="code">
+action = model.action_open_changed_in_monta_pickings()
+        </field>
+    </record>
+
     <menuitem id="menu_monta_unshipped_2d"
               name="Not Shipped (&gt;2 Days)"
               parent="monta_menu_root"
@@ -368,6 +431,13 @@ action = model.action_open_waiting_for_lot_pickings()
               parent="monta_menu_root"
               action="action_server_monta_returned_parcels"
               sequence="27"
+              groups="base.group_user"/>
+
+    <menuitem id="menu_monta_changed_in_monta"
+              name="Changed in Monta"
+              parent="monta_menu_root"
+              action="action_server_monta_changed_in_monta"
+              sequence="28"
               groups="base.group_user"/>
 
     <menuitem id="menu_monta_confirmation_retry"

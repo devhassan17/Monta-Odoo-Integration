@@ -202,6 +202,14 @@ class MontaConfig(models.Model):
              "phone/email instead of fake placeholders, and posts one internal warning when house number "
              "or country is missing. When OFF: sends the exact legacy payload.",
     )
+    convert_uom_and_check_whole_qty = fields.Boolean(
+        string="Convert Unit of Measure & Block Non-Whole Quantities",
+        default=False,
+        help="When ON: converts delivery, order, and kit/BoM line quantities into each product's own "
+             "unit of measure before pushing to Monta. If any resulting quantity is not a whole number, "
+             "stops before calling Monta with a clear error and creates a support ticket (when Step 5 is ON). "
+             "Normal orders with matching units keep the exact same payload.",
+    )
     # Delivery Options Visibility
     home_delivery_only = fields.Boolean(
         string="Home & Business Delivery Only",

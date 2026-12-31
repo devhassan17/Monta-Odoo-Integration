@@ -10,11 +10,25 @@
                 <field name="monta_ticket_id" invisible="1"/>
                 <field name="monta_return_ticket_id" invisible="1"/>
                 <field name="monta_returned_at" invisible="1"/>
+                <field name="monta_order_changed" invisible="1"/>
+                <field name="monta_block_auto_push_backorder" invisible="1"/>
                 <button name="action_send_renewal_to_monta" 
                         string="Push to Monta" 
                         type="object" 
                         class="oe_highlight"
-                        invisible="monta_pushed == True or monta_bun_import == True or picking_type_code != 'outgoing' or state in ('done', 'cancel') or monta_cancel_state == 'pending'"/>
+                        invisible="monta_pushed == True or monta_bun_import == True or picking_type_code != 'outgoing' or state in ('done', 'cancel') or monta_cancel_state == 'pending' or monta_block_auto_push_backorder == True"/>
+                <button name="action_send_renewal_to_monta"
+                        string="Push to Monta (-EXTRA)"
+                        type="object"
+                        class="oe_highlight"
+                        confirm="Monta may still ship the missing products under the original order number. Send as a new Monta order anyway?"
+                        invisible="monta_pushed == True or monta_bun_import == True or picking_type_code != 'outgoing' or state in ('done', 'cancel') or monta_cancel_state == 'pending' or not monta_block_auto_push_backorder or not monta_is_extra_delivery"/>
+                <button name="action_open_use_monta_products_wizard"
+                        string="Use Monta's products"
+                        type="object"
+                        class="btn-primary"
+                        groups="stock.group_stock_manager,base.group_system"
+                        invisible="not monta_order_changed or state in ('done', 'cancel') or picking_type_code != 'outgoing' or monta_bun_import == True"/>
                 <button name="action_open_monta_ticket"
                         string="Open Support Ticket"
                         type="object"
@@ -41,6 +55,20 @@
                 <field name="monta_return_ticket_error" invisible="1"/>
                 <field name="monta_return_reopened_delivered" invisible="1"/>
                 <field name="monta_waiting_for_lot" invisible="1"/>
+                <div class="alert alert-warning mb-0" role="alert"
+                     invisible="not monta_order_changed">
+                    <strong>Changed in Monta:</strong>
+                    <field name="monta_order_changed_summary" readonly="1" nolabel="1"/>
+                    <span invisible="not monta_weight_diff_display">
+                        — Weight diff: <field name="monta_weight_diff_display" readonly="1" nolabel="1"/>
+                    </span>
+                </div>
+                <div class="alert alert-info mb-0" role="alert"
+                     invisible="not monta_block_auto_push_backorder or monta_pushed == True or state in ('done', 'cancel')">
+                    <strong>Monta Short-Shipment / Changed Backorder:</strong>
+                    This backorder will not be sent to Monta automatically. If you want to send it as a new Monta order,
+                    check "Extra Monta Delivery (-EXTRA)" and click "Push to Monta (-EXTRA)".
+                </div>
                 <div class="alert alert-warning mb-0" role="alert"
                      invisible="not monta_waiting_for_lot or state in ('done', 'cancel')">
                     <strong>Waiting for lot number:</strong>
@@ -111,6 +139,11 @@
                         <field name="monta_track_trace" widget="url" readonly="1"/>
                         <field name="monta_delivery_date" readonly="1"/>
                         <field name="monta_lot_source" readonly="1" invisible="not monta_lot_source"/>
+                        <field name="monta_order_changed" readonly="1" invisible="not monta_order_changed"/>
+                        <field name="monta_order_changed_at" readonly="1" invisible="not monta_order_changed_at"/>
+                        <field name="monta_weight_diff_display" readonly="1" invisible="not monta_order_changed"/>
+                        <field name="monta_order_changed_summary" readonly="1" invisible="not monta_order_changed"/>
+                        <field name="monta_block_auto_push_backorder" readonly="1" invisible="not monta_block_auto_push_backorder"/>
                         <field name="monta_push_error" readonly="1" invisible="not monta_push_error"/>
                         <field name="monta_cancel_error" readonly="1" invisible="not monta_cancel_error"/>
                         <field name="monta_ticket_ref" readonly="1" invisible="not monta_ticket_ref"/>
@@ -140,6 +173,8 @@
                         domain="[('monta_lot_source', '=', 'odoo')]"/>
                 <filter string="Waiting for lot number" name="monta_waiting_for_lot"
                         domain="[('monta_waiting_for_lot', '=', True), ('state', 'not in', ('done', 'cancel'))]"/>
+                <filter string="Changed in Monta" name="monta_order_changed"
+                        domain="[('monta_order_changed', '=', True)]"/>
             </xpath>
         </field>
     </record>

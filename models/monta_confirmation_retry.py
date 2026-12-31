@@ -308,7 +308,9 @@ class MontaConfirmationRetry(models.Model):
 
                 if self.operation_type == "shipment_confirm":
                     prev_attempts = int(self.attempt_count or 0)
-                    if payload.get("immediate_validate"):
+                    if payload.get("use_monta_products"):
+                        ok = bool(picking._monta_close_applied_monta_products_waiting_for_lot())
+                    elif payload.get("immediate_validate"):
                         ok = bool(picking._monta_auto_validate_immediately())
                     elif payload.get("bun_import") or getattr(picking, "monta_bun_import", False):
                         s_dt = (

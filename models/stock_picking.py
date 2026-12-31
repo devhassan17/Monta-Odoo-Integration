@@ -158,6 +158,13 @@ _MONTA_MESSAGE_WORD_RULES = (
         "Check and correct the customer's postal code and country on the delivery address, then click 'Push to Monta' on the delivery.",
     ),
     (
+        re.compile(r"\b(?:not\s+a\s+whole\s+number|non-whole|unit\s+of\s+measure)\b", re.IGNORECASE),
+        "permanent",
+        "push_uom",
+        "Product quantity is not a whole number in the product's unit of measure.",
+        "Check the product's unit of measure and kit/BoM line unit, fix the quantity or unit, then click 'Push to Monta' on the delivery.",
+    ),
+    (
         re.compile(r"\b(?:sku|unknown\s+product|product\s+not\s+found|product\s+does\s+not\s+exist|onbekend\s+product|artikel|ean|order\s*lines?|orderedquantity|missing\s+a\s+real\s+sku|no\s+resolvable\s+components)\b", re.IGNORECASE),
         "permanent",
         "push_sku",
@@ -468,6 +475,80 @@ class StockPicking(models.Model):
         copy=False,
         index=True,
     )
+    monta_sent_lines_json = fields.Text(
+        string="Monta Sent Lines (JSON)",
+        copy=False,
+        help="Exact SKU and quantity map sent to Monta when this delivery became sent.",
+    )
+    monta_actual_lines_json = fields.Text(
+        string="Monta Actual Lines (JSON)",
+        copy=False,
+        help="Latest SKU and quantity map reported by Monta (shipped colli or order lines).",
+    )
+    monta_actual_lines_from_colli = fields.Boolean(
+        string="Monta Actual Lines From Shipped Colli",
+        default=False,
+        copy=False,
+    )
+    monta_order_changed = fields.Boolean(
+        string="Changed in Monta",
+        default=False,
+        copy=False,
+        index=True,
+        help="True when Monta's order lines or shipped products differ from the lines sent by Odoo.",
+    )
+    monta_order_changed_summary = fields.Text(
+        string="Monta Order Changes",
+        copy=False,
+        readonly=True,
+    )
+    monta_order_changed_at = fields.Datetime(
+        string="Change Detected At",
+        copy=False,
+        readonly=True,
+        index=True,
+    )
+    monta_order_changed_note_sig = fields.Char(
+        string="Monta Order Change Note Signature",
+        copy=False,
+    )
+    monta_sent_weight_kg = fields.Float(
+        string="Sent Weight (kg)",
+        digits=(10, 3),
+        copy=False,
+        readonly=True,
+    )
+    monta_actual_weight_kg = fields.Float(
+        string="Monta Weight (kg)",
+        digits=(10, 3),
+        copy=False,
+        readonly=True,
+    )
+    monta_weight_diff_kg = fields.Float(
+        string="Weight Diff (kg)",
+        digits=(10, 3),
+        copy=False,
+        readonly=True,
+    )
+    monta_weight_unknown = fields.Boolean(
+        string="Weight Unknown",
+        default=False,
+        copy=False,
+        readonly=True,
+    )
+    monta_weight_diff_display = fields.Char(
+        string="Weight Diff",
+        copy=False,
+        readonly=True,
+    )
+    monta_block_auto_push_backorder = fields.Boolean(
+        string="Monta Shipped-Close Backorder (Do Not Push)",
+        default=False,
+        copy=False,
+        index=True,
+        help="Set automatically on backorders created when closing a Monta-shipped or Monta-changed delivery. "
+             "Cannot be pushed via normal buttons or jobs; only via Extra Monta Delivery (-EXTRA).",
+    )
     is_monta_managed_receipt = fields.Boolean(
         string="Is Monta/IN Managed Receipt",
         compute="_compute_monta_receipt_flags",
@@ -546,6 +627,21 @@ class StockPicking(models.Model):
 
     def action_assign(self):
         return super(StockPicking, self.with_context(monta_odoo_auto_assign=True)).action_assign()
+
+    def _create_backorder(self):
+        backorders = super(StockPicking, self)._create_backorder()
+        for bo in backorders:
+            parent = getattr(bo, "backorder_id", False)
+            if not parent:
+                continue
+            should_block = bool(
+                self.env.context.get("monta_automated_close")
+                or self.env.context.get("monta_mark_backorder_not_pushable")
+                or getattr(parent, "monta_order_changed", False)
+            )
+            if should_block and not getattr(bo, "monta_block_auto_push_backorder", False):
+                bo.sudo().write({"monta_block_auto_push_backorder": True})
+        return backorders
 
     def _monta_check_inbound_manual_quantities_at_validate(self):
         """
@@ -1028,6 +1124,13 @@ class StockPicking(models.Model):
         if self.monta_cancel_state in ('pending', 'cancelled'):
             _logger.info("[Monta Eligible] %s: cancel state=%s -- never push.", self.name, self.monta_cancel_state)
             return False
+        if getattr(self, "monta_block_auto_push_backorder", False) and not getattr(self, "monta_is_extra_delivery", False):
+            _logger.info(
+                "[Monta Eligible] %s: backorder created on Monta shipped/changed close -- "
+                "blocked unless marked as Extra Monta Delivery (-EXTRA).",
+                self.name,
+            )
+            return False
         if not self.sale_id:
             _logger.debug("[Monta Eligible] %s: no sale_id -- skip.", self.name)
             return False
@@ -1046,7 +1149,10 @@ class StockPicking(models.Model):
         # Subscription orders must ONLY send invoice-driven deliveries (origin contains 'Subscription Renewal'),
         # unless staff explicitly marked this picking as an extra manual delivery (when Step 2 switch is ON).
         _sf = self.sale_id._fields
-        _allow_manual_extra = bool(cfg.use_fixed_renewal_order_id and self.monta_is_extra_delivery)
+        _allow_manual_extra = bool(
+            (cfg.use_fixed_renewal_order_id or getattr(self, "monta_block_auto_push_backorder", False))
+            and self.monta_is_extra_delivery
+        )
         _is_sub_so = (
             'Subscription Renewal' in (self.origin or '')
             or ('subscription_state' in _sf and getattr(self.sale_id, 'subscription_state', '') in ('2_renewal', '3_progress', '4_paused'))
@@ -3352,6 +3458,10 @@ class StockPicking(models.Model):
 
         # Switch OFF: preserve legacy behaviour completely
         if not fixed_mode:
+            if getattr(self, "monta_block_auto_push_backorder", False) and self.monta_is_extra_delivery:
+                webshop_order_id = self._monta_next_extra_webshop_order_id(so, prefix)
+                self.write({"monta_webshop_order_id": webshop_order_id})
+                return webshop_order_id
             other_picking = self.search([
                 ("sale_id", "=", so.id),
                 ("id", "!=", self.id),
@@ -3480,21 +3590,30 @@ class StockPicking(models.Model):
     def _prepare_monta_lines(self):
         """Build Monta lines from stock moves in the picking."""
         self.ensure_one()
+        if not self.sale_id:
+            return []
+
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
+        use_uom = bool(cfg and getattr(cfg, "convert_uom_and_check_whole_qty", False))
+
         components = []
         # Use move_ids for better compatibility across Odoo versions/configs
         for m in self.move_ids:
             if m.product_id and m.product_uom_qty > 0:
-                components.append((m.product_id, m.product_uom_qty))
-        
-        if not self.sale_id:
-             return []
-             
+                if use_uom and hasattr(self.sale_id, "_monta_convert_qty_to_product_uom"):
+                    conv_qty = self.sale_id._monta_convert_qty_to_product_uom(
+                        m.product_id, m.product_uom_qty, getattr(m, "product_uom", False)
+                    )
+                    components.append((m.product_id, conv_qty))
+                else:
+                    components.append((m.product_id, m.product_uom_qty))
+
         lines = self.sale_id._prepare_monta_lines_from_components(components)
-        
+
         # Log the specific lines being sent
         product_summary = ", ".join([f"{l['Sku']} (qty {l['OrderedQuantity']})" for l in lines])
         _logger.info("[Monta Push] %s: Preparing payload with %s products: %s", self.name, len(lines), product_summary)
-        
+
         return lines
 
     def _monta_post_address_warnings_once(self, warnings):
@@ -4166,6 +4285,723 @@ class StockPicking(models.Model):
             for m in active_moves
         }
 
+    # ---------------------------------------------------------
+    # Step 10: Order Change Detection, Weight Diff & Use Monta's Products
+    # ---------------------------------------------------------
+    @api.model
+    def _monta_normalize_sku_qty_map(self, raw_data, ignored_skus=None):
+        """
+        Normalize a dict {sku: qty} or list of {'Sku': ..., 'OrderedQuantity'|'Quantity': ...}
+        into {canonical_sku: float_qty}, ignoring empty SKUs, qty <= 0, 'DISC' (case-insensitive),
+        and any SKU in ignored_skus (e.g. IsFlyer SKUs).
+        """
+        ignored_up = {str(s).strip().upper() for s in (ignored_skus or ()) if str(s or "").strip()}
+        ignored_up.add("DISC")
+        totals_by_up = {}
+        display_by_up = {}
+
+        def _add(sku_raw, qty_raw):
+            sku = str(sku_raw or "").strip()
+            if not sku:
+                return
+            up = sku.upper()
+            if up in ignored_up:
+                return
+            try:
+                q = float(qty_raw or 0.0)
+            except (TypeError, ValueError):
+                q = 0.0
+            if q <= 1e-9:
+                return
+            display_by_up.setdefault(up, sku)
+            totals_by_up[up] = totals_by_up.get(up, 0.0) + q
+
+        if isinstance(raw_data, dict):
+            for k, v in raw_data.items():
+                _add(k, v)
+        elif isinstance(raw_data, list):
+            for row in raw_data:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("IsFlyer"):
+                    continue
+                sku = row.get("Sku") or row.get("sku")
+                qty = row.get("OrderedQuantity")
+                if qty is None:
+                    qty = row.get("Quantity")
+                if qty is None:
+                    qty = row.get("ShippedQuantity")
+                _add(sku, qty)
+
+        return {display_by_up[up]: totals_by_up[up] for up in sorted(totals_by_up.keys())}
+
+    @api.model
+    def _monta_extract_order_lines_from_payload(self, order_payload):
+        """
+        Extract (order_lines_map, flyer_skus_upper_set) from Monta's GET /order/{ref}
+        payload already present in meta['status_raw']. Returns (None, set()) when
+        order_payload has no Lines list (so we never treat a minimal payload as empty).
+        Ignores IsFlyer lines and DISC.
+        """
+        if not isinstance(order_payload, dict):
+            return None, set()
+        raw_lines = order_payload.get("Lines")
+        if raw_lines is None:
+            raw_lines = order_payload.get("OrderLines")
+        if not isinstance(raw_lines, list):
+            return None, set()
+
+        flyer_skus = set()
+        filtered = []
+        for ln in raw_lines:
+            if not isinstance(ln, dict):
+                continue
+            sku = str(ln.get("Sku") or ln.get("sku") or "").strip()
+            if ln.get("IsFlyer"):
+                if sku:
+                    flyer_skus.add(sku.upper())
+                continue
+            filtered.append(ln)
+
+        return self._monta_normalize_sku_qty_map(filtered, ignored_skus=flyer_skus), flyer_skus
+
+    def _monta_parse_sent_lines_json(self):
+        """
+        Return normalized {sku: qty} from monta_sent_lines_json, or None when empty.
+        Adjustment 3: deliveries sent before Step 10 have empty monta_sent_lines_json
+        and must NOT be compared against current SKUs or flagged as changed.
+        """
+        self.ensure_one()
+        raw = (getattr(self, "monta_sent_lines_json", "") or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(parsed, (dict, list)) or not parsed:
+            return None
+        return self._monta_normalize_sku_qty_map(parsed)
+
+    @api.model
+    def _monta_format_sku_lines_text(self, sku_qty_map):
+        if not sku_qty_map:
+            return "(none)"
+        parts = []
+        for sku in sorted(sku_qty_map.keys(), key=lambda s: s.upper()):
+            parts.append(f"{sku} x{self._monta_format_qty(sku_qty_map[sku])}")
+        return ", ".join(parts)
+
+    def _monta_find_products_for_sku(self, sku, company=None):
+        """Return active storable products in company matching sku (read-only, no logs/alerts)."""
+        self.ensure_one()
+        from ..utils.sku import resolve_sku
+        sku_clean = str(sku or "").strip()
+        if not sku_clean:
+            return self.env["product.product"].browse()
+        Product = self.env["product.product"].sudo()
+        comp = company or self.company_id or self.env.company
+        comp_dom = [("active", "=", True)]
+        if comp:
+            comp_dom.append(("company_id", "in", [comp.id, False]))
+        candidates = Product.search(comp_dom + [
+            "|", "|",
+            ("monta_sku", "=", sku_clean),
+            ("default_code", "=", sku_clean),
+            ("barcode", "=", sku_clean),
+        ])
+        if hasattr(Product, "_is_eligible_monta_stock_product"):
+            candidates = candidates.filtered(Product._is_eligible_monta_stock_product)
+        if not candidates:
+            all_active = Product.search(comp_dom)
+            if hasattr(Product, "_is_eligible_monta_stock_product"):
+                all_active = all_active.filtered(Product._is_eligible_monta_stock_product)
+            sku_up = sku_clean.upper()
+            candidates = all_active.filtered(
+                lambda p: (resolve_sku(p, env=self.env, allow_synthetic=False)[0] or "").upper() == sku_up
+            )
+        return candidates
+
+    def _monta_product_weight_kg(self, product):
+        """Return positive product weight converted to kg, or None if weight is missing/zero."""
+        if not product:
+            return None
+        w = float(getattr(product, "weight", 0.0) or 0.0)
+        if w <= 1e-9:
+            return None
+        try:
+            kg_uom = self.env.ref("uom.product_uom_kgm", raise_if_not_found=False)
+            tmpl_model = self.env["product.template"]
+            if kg_uom and hasattr(tmpl_model, "_get_weight_uom_id_from_ir_config_parameter"):
+                w_uom = tmpl_model._get_weight_uom_id_from_ir_config_parameter()
+                if w_uom and w_uom.id != kg_uom.id:
+                    return float(w_uom._compute_quantity(w, kg_uom, round=False))
+        except Exception:
+            pass
+        return w
+
+    def _monta_compute_weight_summary(self, sent_map, monta_map):
+        """
+        Compute (sent_kg, actual_kg, diff_kg, has_unknown, display_str) in kg.
+        Adjustment 7: if any product has no weight in Odoo (or SKU not uniquely weighted),
+        never silently count it as 0 without showing 'weight unknown' for that SKU.
+        """
+        self.ensure_one()
+        from ..utils.sku import resolve_sku
+
+        # Build quick map from picking's own moves first (most accurate for multi-product SKUs)
+        move_prod_by_sku = {}
+        for m in self.move_ids:
+            if not m.product_id:
+                continue
+            msku, _src = resolve_sku(m.product_id, env=self.env, allow_synthetic=False)
+            if msku:
+                move_prod_by_sku.setdefault(msku.upper(), []).append(m.product_id)
+
+        weight_cache = {}
+        unknown_skus = set()
+
+        def _unit_weight_kg(sku):
+            up = sku.upper()
+            if up in weight_cache:
+                return weight_cache[up]
+            # 1. Check picking's own move products for this SKU
+            own_prods = move_prod_by_sku.get(up) or []
+            own_weights = [self._monta_product_weight_kg(p) for p in own_prods]
+            own_pos = [w for w in own_weights if w is not None]
+            if own_pos and len(own_pos) == len(own_prods):
+                if all(abs(w - own_pos[0]) <= 1e-6 for w in own_pos):
+                    weight_cache[up] = own_pos[0]
+                    return own_pos[0]
+
+            # 2. Search active storable products matching this SKU
+            cands = self._monta_find_products_for_sku(sku)
+            if not cands:
+                weight_cache[up] = None
+                unknown_skus.add(sku)
+                return None
+
+            cand_weights = [self._monta_product_weight_kg(p) for p in cands]
+            if all(w is not None for w in cand_weights) and all(abs(w - cand_weights[0]) <= 1e-6 for w in cand_weights):
+                weight_cache[up] = cand_weights[0]
+                return cand_weights[0]
+
+            primaries = cands.filtered(lambda p: getattr(p, "monta_primary", False))
+            if len(primaries) == 1:
+                pw = self._monta_product_weight_kg(primaries[0])
+                if pw is not None:
+                    weight_cache[up] = pw
+                    return pw
+
+            weight_cache[up] = None
+            unknown_skus.add(sku)
+            return None
+
+        sent_kg = 0.0
+        for sku, qty in (sent_map or {}).items():
+            uw = _unit_weight_kg(sku)
+            if uw is not None:
+                sent_kg += uw * float(qty or 0.0)
+
+        actual_kg = 0.0
+        for sku, qty in (monta_map or {}).items():
+            uw = _unit_weight_kg(sku)
+            if uw is not None:
+                actual_kg += uw * float(qty or 0.0)
+
+        sent_kg = round(sent_kg, 3)
+        actual_kg = round(actual_kg, 3)
+        diff_kg = round(actual_kg - sent_kg, 3)
+        has_unknown = bool(unknown_skus)
+
+        if not has_unknown:
+            display = f"{diff_kg:+.3f} kg" if abs(diff_kg) >= 1e-6 else "0.000 kg"
+        else:
+            unk_list = ", ".join(sorted(unknown_skus, key=lambda s: s.upper()))
+            if sent_kg > 0 or actual_kg > 0:
+                diff_part = f"{diff_kg:+.3f} kg" if abs(diff_kg) >= 1e-6 else "0.000 kg"
+                display = f"{diff_part} (weight unknown: {unk_list})"
+            else:
+                display = f"weight unknown: {unk_list}"
+
+        return sent_kg, actual_kg, diff_kg, has_unknown, display
+
+    @api.model
+    def _monta_classify_line_diff(self, sent_map, monta_map, is_shipped_source=False):
+        """
+        Compare normalized sent_map vs monta_map (case-insensitive SKU keys):
+          - 'match'      : exact same SKUs and quantities
+          - 'real_short' : shipped source only, non-empty, every shipped SKU was sent
+                           with qty <= sent qty, and at least one SKU is short (nothing replaced/added)
+          - 'changed'    : any replaced SKU, extra SKU, higher qty, all-zero shipped,
+                           or order lines modified in Monta before shipping
+        """
+        sent_up = {k.upper(): float(v) for k, v in (sent_map or {}).items()}
+        monta_up = {k.upper(): float(v) for k, v in (monta_map or {}).items()}
+
+        if set(sent_up.keys()) == set(monta_up.keys()) and all(
+            abs(sent_up[k] - monta_up[k]) <= 1e-6 for k in sent_up
+        ):
+            return "match"
+
+        if is_shipped_source and monta_up:
+            all_known = set(monta_up.keys()).issubset(set(sent_up.keys()))
+            if all_known:
+                no_increase = all(monta_up[k] <= sent_up[k] + 1e-6 for k in monta_up)
+                has_short = any(monta_up.get(k, 0.0) + 1e-6 < sent_up[k] for k in sent_up)
+                if no_increase and has_short:
+                    return "real_short"
+
+        return "changed"
+
+    def _monta_check_and_record_order_change(self, order_payload=None, shipped_by_sku=None):
+        """
+        Step 10 (Points 2, 3 & Adjustments 3, 5, 6, 7):
+          - Only compares when monta_sent_lines_json is filled (Adjustment 3).
+          - Uses shipped_by_sku (from /colli) when available, else order_payload['Lines'] (Adjustment 5).
+          - Ignores IsFlyer and DISC.
+          - When changed: sets monta_order_changed=True, weight diff (or 'weight unknown'),
+            monta_actual_lines_json, and posts ONE deduplicated internal note (zero customer emails).
+          - When Monta changes back to what we sent: removes monta_order_changed flag, posts
+            ONE internal note that it changed back, and allows normal close (Adjustment 6).
+        """
+        self.ensure_one()
+        sent_map = self._monta_parse_sent_lines_json()
+        if sent_map is None:
+            return {"has_sent_snapshot": False, "outcome": "no_snapshot", "effective_monta": None, "from_colli": False}
+
+        order_lines, flyer_skus = self._monta_extract_order_lines_from_payload(order_payload)
+        has_shipped_input = bool(shipped_by_sku)
+        shipped_clean = (
+            self._monta_normalize_sku_qty_map(shipped_by_sku, ignored_skus=flyer_skus)
+            if has_shipped_input
+            else None
+        )
+
+        if has_shipped_input:
+            effective_monta = shipped_clean or {}
+            from_colli = True
+        elif order_lines is not None:
+            effective_monta = order_lines
+            from_colli = False
+        else:
+            return {"has_sent_snapshot": True, "outcome": "no_monta_lines", "effective_monta": None, "from_colli": False}
+
+        outcome = self._monta_classify_line_diff(sent_map, effective_monta, is_shipped_source=from_colli)
+        sent_txt = self._monta_format_sku_lines_text(sent_map)
+        monta_txt = self._monta_format_sku_lines_text(effective_monta)
+
+        if outcome == "match":
+            if getattr(self, "monta_order_changed", False):
+                vals = {
+                    "monta_order_changed": False,
+                    "monta_actual_lines_json": json.dumps(effective_monta, sort_keys=True, ensure_ascii=False),
+                    "monta_actual_lines_from_colli": from_colli,
+                    "monta_sent_weight_kg": 0.0,
+                    "monta_actual_weight_kg": 0.0,
+                    "monta_weight_diff_kg": 0.0,
+                    "monta_weight_unknown": False,
+                    "monta_weight_diff_display": False,
+                    "monta_order_changed_note_sig": "reverted",
+                }
+                self.sudo().write(vals)
+                if getattr(self, "monta_order_changed_note_sig", "") != "reverted_posted":
+                    self.sudo().write({"monta_order_changed_note_sig": "reverted_posted"})
+                    self._monta_post_internal_note(
+                        f"ℹ️ Monta changed this order back to what we sent. Sent: {sent_txt}. Monta: {monta_txt}.",
+                        include_so=False,
+                    )
+            return {
+                "has_sent_snapshot": True,
+                "outcome": "match",
+                "effective_monta": effective_monta,
+                "from_colli": from_colli,
+            }
+
+        if outcome == "real_short":
+            return {
+                "has_sent_snapshot": True,
+                "outcome": "real_short",
+                "effective_monta": effective_monta,
+                "from_colli": from_colli,
+            }
+
+        # outcome == "changed"
+        sent_kg, actual_kg, diff_kg, weight_unknown, weight_display = self._monta_compute_weight_summary(
+            sent_map, effective_monta
+        )
+        summary = f"Sent: {sent_txt}. Monta: {monta_txt}."
+        sig = json.dumps(
+            {
+                "sent": {k.upper(): round(float(v), 6) for k, v in sent_map.items()},
+                "monta": {k.upper(): round(float(v), 6) for k, v in effective_monta.items()},
+            },
+            sort_keys=True,
+        )
+        prev_sig = getattr(self, "monta_order_changed_note_sig", "") or ""
+        write_vals = {
+            "monta_order_changed": True,
+            "monta_order_changed_summary": summary,
+            "monta_actual_lines_json": json.dumps(effective_monta, sort_keys=True, ensure_ascii=False),
+            "monta_actual_lines_from_colli": from_colli,
+            "monta_sent_weight_kg": sent_kg,
+            "monta_actual_weight_kg": actual_kg,
+            "monta_weight_diff_kg": diff_kg,
+            "monta_weight_unknown": weight_unknown,
+            "monta_weight_diff_display": weight_display,
+        }
+        if not getattr(self, "monta_order_changed_at", False):
+            write_vals["monta_order_changed_at"] = fields.Datetime.now()
+        if prev_sig != sig:
+            write_vals["monta_order_changed_note_sig"] = sig
+        self.sudo().write(write_vals)
+
+        if prev_sig != sig:
+            self._monta_post_internal_note(
+                f"⚠️ Monta changed this order. {summary} Weight diff: {weight_display}.",
+                include_so=False,
+            )
+
+        return {
+            "has_sent_snapshot": True,
+            "outcome": "changed",
+            "effective_monta": effective_monta,
+            "from_colli": from_colli,
+        }
+
+    def _monta_user_can_use_monta_products(self):
+        if hasattr(self.env, "is_superuser") and self.env.is_superuser():
+            return True
+        user = getattr(self.env, "user", None)
+        if not user or not hasattr(user, "has_group"):
+            return True
+        return bool(
+            user.has_group("stock.group_stock_manager")
+            or user.has_group("base.group_system")
+        )
+
+    @api.model
+    def action_open_changed_in_monta_pickings(self):
+        """Open read-only list 'Changed in Monta' (default filter: Still open)."""
+        view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_changed_in_monta_list",
+            raise_if_not_found=False,
+        )
+        search_view = self.env.ref(
+            "Monta-Odoo-Integration.view_monta_changed_in_monta_search",
+            raise_if_not_found=False,
+        )
+        action = {
+            "type": "ir.actions.act_window",
+            "name": _("Changed in Monta"),
+            "res_model": "stock.picking",
+            "view_mode": "list,form",
+            "views": [(view.id if view else False, "list"), (False, "form")],
+            "domain": [
+                ("picking_type_code", "=", "outgoing"),
+                ("monta_bun_import", "=", False),
+                ("monta_order_changed", "=", True),
+            ],
+            "context": {"search_default_still_open": 1},
+            "target": "current",
+        }
+        if search_view:
+            action["search_view_id"] = [search_view.id, "search"]
+        return action
+
+    def action_open_use_monta_products_wizard(self):
+        """Open the 'Use Monta's products' confirmation wizard (Inventory Managers & Monta Admins only)."""
+        self.ensure_one()
+        if not self._monta_user_can_use_monta_products():
+            raise AccessError(
+                _("Only Inventory Managers and Monta Admins can use 'Use Monta's products'.")
+            )
+        if self.state in ("done", "cancel"):
+            raise UserError(_("This delivery is already closed or cancelled."))
+        if not getattr(self, "monta_order_changed", False):
+            raise UserError(_("This delivery is not flagged as changed in Monta."))
+
+        wiz = self.env["monta.use.monta.products.wizard"].create({"picking_id": self.id})
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Use Monta's products"),
+            "res_model": "monta.use.monta.products.wizard",
+            "res_id": wiz.id,
+            "view_mode": "form",
+            "target": "new",
+        }
+
+    def _monta_close_applied_monta_products_waiting_for_lot(self):
+        """Close a delivery that had 'Use Monta's products' applied and was waiting for a lot."""
+        self.ensure_one()
+        if self.state in ("done", "cancel"):
+            self._monta_clear_waiting_for_lot()
+            return True
+
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+        if not active_moves:
+            return True
+
+        move_target_qty = self._monta_get_cached_waiting_target_qty(active_moves)
+        missing = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+        if missing:
+            return False
+
+        shipped_dt = self.monta_shipped_at or fields.Datetime.now()
+        return self._monta_validate_without_backorder_preserving_so(
+            active_moves=active_moves,
+            move_target_qty=move_target_qty,
+            shipped_dt=shipped_dt,
+            retry_payload={"use_monta_products": True, "waiting_for_lot": True},
+        )
+
+    def _monta_validate_without_backorder_preserving_so(
+        self,
+        active_moves,
+        move_target_qty,
+        shipped_dt,
+        retry_payload=None,
+    ):
+        """
+        Validate picking without creating any backorder, stamp Monta's shipped date
+        (same method as Step 9), and guarantee the Sales Order lines/price/invoices
+        stay completely unchanged.
+        """
+        self.ensure_one()
+        so = self.sudo().sale_id
+        orig_so_line_ids = set(so.order_line.ids) if so else set()
+        ref = self.monta_webshop_order_id or (so and so.name) or self.name
+
+        with self.env.cr.savepoint():
+            self._monta_apply_target_quantities_preserving_lots(active_moves, move_target_qty)
+            for move in active_moves:
+                if "picked" in getattr(move, "_fields", {}):
+                    tgt = float(move_target_qty.get(move.id, 0.0) or 0.0)
+                    move.sudo().write({"picked": tgt > 1e-6})
+
+            res = self.sudo().with_context(
+                skip_backorder=True,
+                cancel_backorder=True,
+                picking_label_report=False,
+                monta_skip_push=True,
+                monta_automated_close=True,
+                monta_mark_backorder_not_pushable=True,
+            ).button_validate()
+
+            if self.state != "done":
+                return self._monta_handle_validation_not_done(
+                    res,
+                    operation_type="shipment_confirm",
+                    monta_ref=ref,
+                    retry_payload=retry_payload or {"use_monta_products": True, "waiting_for_lot": True},
+                )
+
+            # Guarantee Odoo sale_stock did not add extra 0-qty lines onto the Sales Order
+            if so:
+                extra_so_lines = so.order_line.filtered(lambda l: l.id not in orig_so_line_ids)
+                if extra_so_lines:
+                    linked_moves = self.move_ids.filtered(
+                        lambda m: getattr(m, "sale_line_id", False) and m.sale_line_id.id in extra_so_lines.ids
+                    )
+                    if linked_moves:
+                        linked_moves.sudo().write({"sale_line_id": False})
+                    extra_so_lines.sudo().with_context(skip_monta_write_hook=True).unlink()
+
+            self._monta_backdate_done_picking(shipped_dt)
+            self._monta_record_lot_source_on_done()
+            self._monta_clear_waiting_for_lot()
+        return True
+
+    def _monta_apply_monta_products_and_close(self, line_specs):
+        """
+        Adjustment 1 execution helper for 'Use Monta's products':
+          - Inventory Managers and Monta Admins only.
+          - Updates delivery moves to Monta's shipped products/quantities (adds missing
+            products without linking to sale.order.line, sets unshipped moves to 0).
+          - Checks stock availability and lot tracking exactly as in Step 9 (waits with
+            clear message, invents nothing).
+          - Closes without backorder, stamped with Monta's shipped date.
+          - Never changes the sales order, price, invoice, or subscription.
+          - Posts ONE internal note with who did it.
+        ``line_specs`` is a list of dicts: [{"sku": str, "product": product.product, "qty_monta": float}].
+        Returns dict {"closed": bool, "reason": str, "message": str}.
+        """
+        self.ensure_one()
+        if not self._monta_user_can_use_monta_products():
+            raise AccessError(
+                _("Only Inventory Managers and Monta Admins can use 'Use Monta's products'.")
+            )
+        if self.state in ("done", "cancel"):
+            raise UserError(_("This delivery is already closed or cancelled."))
+        if not getattr(self, "monta_order_changed", False):
+            raise UserError(_("This delivery is not flagged as changed in Monta."))
+
+        from collections import defaultdict
+        OutboundSvc = self.env["monta.outbound.import.service"].sudo()
+        cfg = self.env["monta.config"].sudo().get_for_company(self.company_id) or self.env["monta.config"].sudo().get_singleton()
+
+        # 1. Validate every positive-qty line has a concrete product chosen
+        unresolved = []
+        target_by_pid = defaultdict(float)
+        prod_by_pid = {}
+        for spec in (line_specs or []):
+            q = float(spec.get("qty_monta") or 0.0)
+            sku = (spec.get("sku") or "").strip()
+            prod = spec.get("product")
+            if q > 1e-6:
+                if not prod:
+                    unresolved.append(sku or "(unknown)")
+                else:
+                    target_by_pid[prod.id] += q
+                    prod_by_pid[prod.id] = prod
+
+        if unresolved:
+            raise UserError(
+                _(
+                    "Please choose a product for the following Monta SKU(s) before confirming: %s."
+                )
+                % ", ".join(unresolved)
+            )
+        if not target_by_pid:
+            raise UserError(_("Monta reported no positive shipped quantities to apply."))
+
+        # 2. Update moves on this delivery (NEVER touch sale.order / sale.order.line / invoices)
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+        remaining_by_pid = dict(target_by_pid)
+        move_target_qty = {}
+
+        moves_by_pid = defaultdict(list)
+        for m in active_moves:
+            moves_by_pid[m.product_id.id].append(m)
+
+        for m in active_moves:
+            pid = m.product_id.id
+            if pid not in remaining_by_pid:
+                move_target_qty[m.id] = 0.0
+            else:
+                avail = remaining_by_pid[pid]
+                siblings = moves_by_pid[pid]
+                if len(siblings) > 1 and m.id != siblings[-1].id:
+                    alloc = min(float(m.product_uom_qty or 0.0), avail)
+                else:
+                    alloc = avail
+                move_target_qty[m.id] = max(0.0, float(alloc))
+                remaining_by_pid[pid] = max(0.0, avail - alloc)
+
+        # Add missing products shipped by Monta (detached from sale.order.line!)
+        for pid, rem_qty in list(remaining_by_pid.items()):
+            if rem_qty <= 1e-6:
+                continue
+            prod = prod_by_pid[pid]
+            move_vals = {
+                "name": prod.display_name,
+                "picking_id": self.id,
+                "product_id": prod.id,
+                "product_uom_qty": rem_qty,
+                "product_uom": prod.uom_id.id,
+                "location_id": self.location_id.id,
+                "location_dest_id": self.location_dest_id.id,
+                "company_id": self.company_id.id,
+            }
+            if "sale_line_id" in self.env["stock.move"]._fields:
+                move_vals["sale_line_id"] = False
+            new_move = self.env["stock.move"].sudo().with_context(monta_skip_push=True).create(move_vals)
+            if hasattr(new_move, "_action_confirm"):
+                new_move.sudo().with_context(monta_skip_push=True)._action_confirm(merge=False)
+            move_target_qty[new_move.id] = rem_qty
+
+        active_moves = self.move_ids.filtered(lambda m: m.state not in ("done", "cancel"))
+
+        # Build human summary of applied products and actor name
+        actor = self.env.user.name if getattr(self.env, "user", False) else "System"
+        applied_parts = [
+            f"{prod_by_pid[pid].display_name} x{self._monta_format_qty(q)}"
+            for pid, q in target_by_pid.items()
+        ]
+        applied_txt = ", ".join(applied_parts)
+
+        # 3. Stock shortage check (same as Step 9: wait with clear message, invent nothing)
+        shortages = []
+        for pid, req_q in target_by_pid.items():
+            prod = prod_by_pid[pid]
+            on_hand = OutboundSvc._get_on_hand_at_location(prod, self.location_id)
+            if on_hand + 1e-6 < req_q:
+                shortages.append(
+                    f"{prod.display_name}: need {self._monta_format_qty(req_q)}, "
+                    f"on-hand at {self.location_id.display_name} is {self._monta_format_qty(on_hand)}"
+                )
+
+        if shortages:
+            err = (
+                f"Cannot close delivery {self.name} with Monta's products — insufficient stock: "
+                + "; ".join(shortages)
+            )
+            self.sudo().write({"monta_confirm_error": err})
+            self._monta_post_internal_note(
+                f"⚠️ {actor} used 'Use Monta's products' ({applied_txt}), but delivery stays open due to low stock: "
+                f"{'; '.join(shortages)}. The sales order was not changed.",
+                include_so=False,
+            )
+            return {"closed": False, "reason": "low_stock", "message": err}
+
+        # 4. Lot tracking check (same as Step 9: auto-reserve if available, else wait as a whole)
+        missing_lots = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+        if missing_lots:
+            try:
+                self.sudo().action_assign()
+            except Exception:
+                pass
+            missing_lots = self._monta_find_missing_lot_moves(active_moves, move_target_qty)
+
+        if missing_lots:
+            ref = self.monta_webshop_order_id or (self.sale_id and self.sale_id.name) or self.name
+            self._monta_mark_waiting_for_lot(
+                missing_lots,
+                prefix="Shipped by Monta.",
+                operation_type="shipment_confirm",
+                monta_ref=ref,
+                retry_payload={"use_monta_products": True, "waiting_for_lot": True},
+                target_qty_map=move_target_qty,
+            )
+            self._monta_post_internal_note(
+                f"ℹ️ {actor} used 'Use Monta's products' ({applied_txt}). "
+                f"Delivery stays open waiting for lot number(s). The sales order was not changed.",
+                include_so=False,
+            )
+            return {
+                "closed": False,
+                "reason": "waiting_for_lot",
+                "message": self.monta_waiting_lot_message or "Waiting for lot number.",
+            }
+
+        # 5. Close without backorder, stamped with Monta's shipped date
+        shipped_dt = self.monta_shipped_at or fields.Datetime.now()
+        ok = self._monta_validate_without_backorder_preserving_so(
+            active_moves=active_moves,
+            move_target_qty=move_target_qty,
+            shipped_dt=shipped_dt,
+            retry_payload={"use_monta_products": True, "waiting_for_lot": True},
+        )
+        if not ok:
+            self._monta_post_internal_note(
+                f"ℹ️ {actor} used 'Use Monta's products' ({applied_txt}), but delivery stayed open for manual check. "
+                f"The sales order was not changed.",
+                include_so=False,
+            )
+            return {
+                "closed": False,
+                "reason": "not_done",
+                "message": self.monta_waiting_lot_message or self.monta_confirm_error or "Delivery could not be closed.",
+            }
+
+        self.sudo().write({"monta_confirm_error": False})
+        self._monta_post_internal_note(
+            f"✅ {actor} used 'Use Monta's products' ({applied_txt}) and closed the delivery without a backorder. "
+            f"The sales order was not changed.",
+            include_so=False,
+        )
+        return {"closed": True, "reason": "done", "message": f"Closed with Monta's products: {applied_txt}"}
+
     def _monta_validate_on_shipped_confirmation(self, webshop_order_id=None, meta=None):
         """
         Validate an open Monta-pushed picking once Monta confirms it is Shipped,
@@ -4174,6 +5010,9 @@ class StockPicking(models.Model):
         leaves the picking open and records the confirmation error.
         Never turns off product tracking: if tracked lines lack lots, leaves the
         whole delivery open with a clear message and waits for a lot number.
+        Step 10 (Option A): When Monta replaced/changed products compared to what we
+        sent (monta_sent_lines_json), flags monta_order_changed, posts ONE internal
+        note, and leaves the delivery open without creating a backorder.
         """
         self.ensure_one()
         if self.state in ("done", "cancel"):
@@ -4183,7 +5022,7 @@ class StockPicking(models.Model):
         if not active_moves:
             return True
 
-        # Adjustment 3: When already waiting for a lot and a tracked line STILL lacks a lot,
+        # Adjustment 3 (Step 9): When already waiting for a lot and a tracked line STILL lacks a lot,
         # stop immediately BEFORE GET /colli — do not call Monta, do not post, do not re-write.
         if getattr(self, "monta_waiting_for_lot", False):
             cached_targets = self._monta_get_cached_waiting_target_qty(active_moves)
@@ -4222,6 +5061,23 @@ class StockPicking(models.Model):
         if not self.monta_shipped_at:
             self.sudo().write({"monta_shipped_at": shipped_dt})
 
+        # Step 10 Option A: If already flagged as changed from /colli and waiting for human review,
+        # avoid repeated GET /colli calls unless order_payload['Lines'] reverted back to sent lines.
+        if (
+            getattr(self, "monta_order_changed", False)
+            and getattr(self, "monta_actual_lines_from_colli", False)
+            and not getattr(self, "monta_waiting_for_lot", False)
+        ):
+            sent_map_chk = self._monta_parse_sent_lines_json()
+            ord_lines_chk, _fly = self._monta_extract_order_lines_from_payload(order_payload)
+            reverted_in_order = bool(
+                sent_map_chk
+                and ord_lines_chk is not None
+                and self._monta_classify_line_diff(sent_map_chk, ord_lines_chk, is_shipped_source=False) == "match"
+            )
+            if not reverted_in_order:
+                return False
+
         # Reuse cached shipped quantities when closing a waiting-for-lot delivery so we avoid unnecessary GET /colli
         move_target_qty = None
         if getattr(self, "monta_waiting_for_lot", False) and (getattr(self, "monta_waiting_target_qty_json", "") or "").strip():
@@ -4234,22 +5090,52 @@ class StockPicking(models.Model):
             except Exception as exc:
                 _logger.warning("[Monta] Could not fetch colli/lines for %s (%s), falling back to move demand: %s", self.name, ref, exc)
 
+            # Step 10: Compare sent lines (monta_sent_lines_json) vs shipped_by_sku (or order lines if no /colli)
+            change_res = self._monta_check_and_record_order_change(
+                order_payload=order_payload,
+                shipped_by_sku=shipped_by_sku if shipped_by_sku else None,
+            )
+            if change_res.get("outcome") == "changed":
+                # Option A: keep delivery open for a person to review/close; NEVER create a backorder
+                return False
+
+            # Filter IsFlyer & DISC out of shipped_by_sku before allocating to moves
+            _ord_l, flyer_skus = self._monta_extract_order_lines_from_payload(order_payload)
+            shipped_clean = (
+                self._monta_normalize_sku_qty_map(shipped_by_sku, ignored_skus=flyer_skus)
+                if shipped_by_sku
+                else {}
+            )
+
             # Determine target shipped qty per move
-            remaining_sku_pool = dict(shipped_by_sku)
+            remaining_sku_pool = {k.upper(): v for k, v in shipped_clean.items()}
+            shipped_keys_up = set(remaining_sku_pool.keys())
             move_target_qty = {}
             for move in active_moves:
                 sku, _src = resolve_sku(move.product_id, env=self.env, allow_synthetic=False)
-                if shipped_by_sku and sku and sku in remaining_sku_pool:
-                    avail_shipped = remaining_sku_pool[sku]
+                sku_up = (sku or "").strip().upper()
+                if shipped_clean and sku_up and sku_up in remaining_sku_pool:
+                    avail_shipped = remaining_sku_pool[sku_up]
                     alloc = min(move.product_uom_qty, avail_shipped) if len(active_moves.filtered(lambda m: m.product_id == move.product_id)) > 1 else avail_shipped
                     move_target_qty[move.id] = max(0.0, float(alloc))
-                    remaining_sku_pool[sku] = max(0.0, avail_shipped - alloc)
-                elif shipped_by_sku and sku and sku not in shipped_by_sku:
+                    remaining_sku_pool[sku_up] = max(0.0, avail_shipped - alloc)
+                elif shipped_clean and sku_up and sku_up not in shipped_keys_up:
                     # Line was not shipped by Monta
                     move_target_qty[move.id] = 0.0
                 else:
                     # Fallback when no line-level breakdown was returned
                     move_target_qty[move.id] = move.product_uom_qty
+
+            # Adjustment 9: A single-line (or multi-line) order where ALL target quantities are 0
+            # must NEVER be closed with the original quantity (Odoo would auto-fill original demand!).
+            total_target_qty = sum(float(v or 0.0) for v in move_target_qty.values())
+            if total_target_qty <= 1e-6:
+                err = (
+                    f"Monta reported 0 shipped units for all ordered products on delivery {self.name} ({ref}). "
+                    f"Delivery left open so original stock is not deducted."
+                )
+                self.sudo().write({"monta_confirm_error": err})
+                return False
 
         # Check available on-hand stock at picking.location_id (e.g. location 224)
         req_by_prod = defaultdict(float)
@@ -4329,23 +5215,44 @@ class StockPicking(models.Model):
                         is_short_shipment = True
                 self._monta_apply_target_quantities_preserving_lots(active_moves, move_target_qty)
 
-                res = self.sudo().with_context(
-                    skip_backorder=not is_short_shipment,
-                    picking_label_report=False,
-                    monta_skip_push=True,
-                    monta_automated_close=True,
-                ).button_validate()
+                existing_bo_ids = set(
+                    self.env["stock.picking"].sudo().search([("backorder_id", "=", self.id)]).ids
+                ) if "backorder_id" in self._fields else set()
+
+                close_ctx = {
+                    "skip_backorder": not is_short_shipment,
+                    "picking_label_report": False,
+                    "monta_skip_push": True,
+                    "monta_automated_close": True,
+                    "monta_mark_backorder_not_pushable": True,
+                }
+                res = self.sudo().with_context(**close_ctx).button_validate()
                 # If Odoo returned a backorder confirmation wizard dict on a short shipment, process it automatically
                 if isinstance(res, dict) and res.get("res_model") == "stock.backorder.confirmation":
                     wiz_id = res.get("res_id")
+                    wiz_ctx = dict(res.get("context") or {})
+                    wiz_ctx.update({
+                        "monta_skip_push": True,
+                        "monta_automated_close": True,
+                        "monta_mark_backorder_not_pushable": True,
+                    })
                     wiz = (
-                        self.env["stock.backorder.confirmation"].sudo().browse(wiz_id)
+                        self.env["stock.backorder.confirmation"].sudo().with_context(**wiz_ctx).browse(wiz_id)
                         if wiz_id
-                        else self.env["stock.backorder.confirmation"].sudo().with_context(res.get("context") or {}).create({
+                        else self.env["stock.backorder.confirmation"].sudo().with_context(**wiz_ctx).create({
                             "pick_ids": [(4, self.id)],
                         })
                     )
                     wiz.process()
+
+                # Mark any newly created backorder as not pushable via normal buttons/jobs
+                if "backorder_id" in self._fields:
+                    new_bos = self.env["stock.picking"].sudo().search([
+                        ("backorder_id", "=", self.id),
+                        ("id", "not in", list(existing_bo_ids)),
+                    ])
+                    if new_bos:
+                        new_bos.sudo().write({"monta_block_auto_push_backorder": True})
 
                 # Adjustment 8: Never auto-confirm expired lots or unexpected wizards
                 if self.state != "done":
@@ -4661,6 +5568,7 @@ class StockPicking(models.Model):
         duplicate_outcome=None,
         duplicate_msg=None,
         blocked_reason=None,
+        sent_lines=None,
     ):
         self.ensure_one()
         Status = self.env["monta.order.status"].sudo()
@@ -4709,6 +5617,10 @@ class StockPicking(models.Model):
             pick_vals["monta_push_needs_get_check"] = False
         if "monta_address_error_alert_key" in self._fields:
             pick_vals["monta_address_error_alert_key"] = False
+        if sent_lines and "monta_sent_lines_json" in self._fields:
+            sent_map = self._monta_normalize_sku_qty_map(sent_lines)
+            if sent_map:
+                pick_vals["monta_sent_lines_json"] = json.dumps(sent_map, sort_keys=True, ensure_ascii=False)
         self.write(pick_vals)
 
         if cfg and hasattr(cfg, "clear_settings_alert"):
@@ -4992,6 +5904,9 @@ class StockPicking(models.Model):
                 ("monta_bun_import", "=", False),
                 ("monta_pushed", "=", False),
                 ("monta_push_state", "=", "pending"),
+                "|",
+                ("monta_block_auto_push_backorder", "=", False),
+                ("monta_is_extra_delivery", "=", True),
                 "|",
                 ("monta_cancel_state", "=", False),
                 ("monta_cancel_state", "=", "none"),
@@ -5351,6 +6266,12 @@ class StockPicking(models.Model):
                 sale_order, webshop_order_id
             )
             if g_out in ("sent", "sent_blocked"):
+                sent_lines_snapshot = None
+                if not getattr(self, "monta_sent_lines_json", False):
+                    try:
+                        sent_lines_snapshot = self._prepare_monta_lines()
+                    except Exception:
+                        sent_lines_snapshot = None
                 self._monta_finalize_sent_picking(
                     sale_order=sale_order,
                     webshop_order_id=webshop_order_id,
@@ -5362,6 +6283,7 @@ class StockPicking(models.Model):
                     duplicate_outcome=g_out,
                     duplicate_msg=g_msg,
                     blocked_reason=g_blocked,
+                    sent_lines=sent_lines_snapshot,
                 )
                 return True
             if g_out == "settings":
@@ -5463,9 +6385,10 @@ class StockPicking(models.Model):
         try:
             payload = self._monta_prepare_payload(sale_order, webshop_order_id)
         except ValidationError as verr:
-            if not smart_errors:
-                raise
             err_txt = str(verr).strip()
+            is_uom_err = ("not a whole number" in err_txt.lower()) or ("non-whole" in err_txt.lower())
+            if not smart_errors and not is_uom_err:
+                raise
             info = self._monta_classify_push_error(0 if "configuration missing" in err_txt.lower() else 400, {"Message": err_txt})
             if info["category"] == "settings":
                 if cfg and hasattr(cfg, "notify_settings_alert"):
@@ -5485,9 +6408,9 @@ class StockPicking(models.Model):
                     record_retry=False,
                 )
                 return False
-            # Missing SKU / unresolvable component -> permanent error, stop at once + per-SKU ticket
-            sku_key = info.get("sku")
-            if not sku_key and info["kind"] == "push_sku":
+            # Missing SKU / unresolvable component / non-whole UoM -> permanent error, stop at once
+            sku_key = None if is_uom_err else info.get("sku")
+            if not is_uom_err and not sku_key and info["kind"] == "push_sku":
                 # Derive deterministic key from the first missing-SKU product on this picking
                 m_comp = re.search(r"'([^']+)'", err_txt)
                 if m_comp:
@@ -5503,13 +6426,21 @@ class StockPicking(models.Model):
                 body={"error": err_txt},
                 record_retry=False,
             )
-            self._monta_create_support_ticket(
-                kind=info["kind"],
-                reason=info["plain_reason"],
-                action_hint=info["action_hint"],
-                details=err_txt,
-                sku=sku_key,
-            )
+            if smart_errors:
+                self._monta_create_support_ticket(
+                    kind="push_uom" if is_uom_err else info["kind"],
+                    reason=info["plain_reason"],
+                    action_hint=info["action_hint"],
+                    details=err_txt,
+                    sku=sku_key,
+                )
+            elif is_uom_err and cfg and hasattr(cfg, "notify_alert"):
+                so_name = sale_order.name if sale_order else "-"
+                cfg.notify_alert(
+                    subject=f"Non-Whole Unit of Measure Quantity: {self.name}",
+                    body_text=f"Order: {so_name} | Delivery: {self.name}\n{err_txt}",
+                    target_record=self,
+                )
             return False
 
         if addr_warnings:
@@ -5551,6 +6482,7 @@ class StockPicking(models.Model):
                 cfg=cfg,
                 is_renewal=is_renewal,
                 is_sub=is_sub,
+                sent_lines=payload.get("Lines"),
             )
             return True
 
@@ -5571,6 +6503,7 @@ class StockPicking(models.Model):
                         duplicate_outcome=outcome,
                         duplicate_msg=msg,
                         blocked_reason=blocked_reason,
+                        sent_lines=payload.get("Lines"),
                     )
                     return True
                 if outcome == "pending":
@@ -5615,6 +6548,7 @@ class StockPicking(models.Model):
                 is_renewal=is_renewal,
                 is_sub=is_sub,
                 duplicate_outcome="legacy_duplicate",
+                sent_lines=payload.get("Lines"),
             )
             return True
 

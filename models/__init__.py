@@ -24,3 +24,4 @@ from . import monta_confirmation_retry
 from . import monta_stock_diff
 from . import monta_change_home_delivery_wizard
 from . import monta_product_lot_check
+from . import monta_use_monta_products_wizard

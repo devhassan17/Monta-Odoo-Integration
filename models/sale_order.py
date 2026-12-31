@@ -1081,15 +1081,45 @@ class SaleOrder(models.Model):
             order._update_monta_delivery_speed_surcharge()
         return res
 
+    @api.model
+    def _monta_convert_qty_to_product_uom(self, product, qty, uom=None):
+        """
+        Convert qty from uom to product's own unit (product.uom_id) without rounding,
+        so fractional results (e.g. 100 Sachet -> 0.1667 Box of 600) can be detected.
+        When uom matches product.uom_id (normal orders), returns qty unchanged.
+        """
+        qty_f = float(qty or 0.0)
+        prod_uom = getattr(product, "uom_id", False)
+        if (
+            uom
+            and prod_uom
+            and getattr(uom, "id", None)
+            and getattr(prod_uom, "id", None)
+            and uom.id != prod_uom.id
+            and hasattr(uom, "_compute_quantity")
+        ):
+            return float(uom._compute_quantity(qty_f, prod_uom, round=False))
+        return qty_f
+
     def _prepare_monta_lines(self):
-        components = [
-            (l.product_id, l.product_uom_qty) 
-            for l in self.order_line 
-            if l.product_id and l.product_uom_qty > 0 
-            and not l.is_delivery 
-            and not getattr(l, 'is_monta_surcharge', False)
-            and not getattr(l, 'is_monta_delivery_surcharge', False)
-        ]
+        cfg = self._monta_config()
+        use_uom = bool(cfg and getattr(cfg, "convert_uom_and_check_whole_qty", False))
+        components = []
+        for l in self.order_line:
+            if (
+                l.product_id
+                and l.product_uom_qty > 0
+                and not l.is_delivery
+                and not getattr(l, "is_monta_surcharge", False)
+                and not getattr(l, "is_monta_delivery_surcharge", False)
+            ):
+                if use_uom:
+                    conv_qty = self._monta_convert_qty_to_product_uom(
+                        l.product_id, l.product_uom_qty, getattr(l, "product_uom", False)
+                    )
+                    components.append((l.product_id, conv_qty))
+                else:
+                    components.append((l.product_id, l.product_uom_qty))
         return self._prepare_monta_lines_from_components(components)
 
 
@@ -1099,7 +1129,10 @@ class SaleOrder(models.Model):
         Used by both Sales Order and Stock Picking.
         """
         from math import isfinite
+        cfg = self._monta_config()
+        use_uom = bool(cfg and getattr(cfg, "convert_uom_and_check_whole_qty", False))
         sku_qty = defaultdict(float)
+        sku_product = {}
         missing = []
 
         for p, qty in components:
@@ -1110,7 +1143,9 @@ class SaleOrder(models.Model):
             if qty_f <= 0:
                 continue
 
-            leaves = expand_to_leaf_components(self.env, self.company_id.id, p, qty_f)
+            leaves = expand_to_leaf_components(
+                self.env, self.company_id.id, p, qty_f, convert_uom=use_uom
+            )
             if not leaves:
                 missing.append(f"'{p.display_name}' has no resolvable components.")
                 continue
@@ -1129,6 +1164,7 @@ class SaleOrder(models.Model):
                     qv = 0.0
 
                 sku_qty[sku] += qv
+                sku_product.setdefault(sku, comp)
 
         if missing:
             self._create_monta_log(
@@ -1139,15 +1175,50 @@ class SaleOrder(models.Model):
             )
             raise ValidationError("Cannot push to Monta:\n- " + "\n- ".join(missing))
 
-        # Monta v6 official documentation confirms 'OrderedQuantity' is required
-        lines = [
-            {
-                "Sku": sku, 
-                "OrderedQuantity": int(q),
-                "Description": sku
-            } 
-            for sku, q in sku_qty.items() if int(q) > 0
-        ]
+        if use_uom:
+            non_whole = []
+            for sku, q in sku_qty.items():
+                if q <= 0 or abs(q - round(q)) > 1e-6 or int(round(q)) <= 0:
+                    comp = sku_product.get(sku)
+                    comp_label = getattr(comp, "display_name", sku) if comp else sku
+                    prod_uom = getattr(comp, "uom_id", False) if comp else False
+                    uom_name = getattr(prod_uom, "name", "") if prod_uom else ""
+                    qty_str = f"{q:.6g}"
+                    unit_part = f" {uom_name}" if uom_name else ""
+                    non_whole.append(
+                        f"'{comp_label}' (SKU {sku}): quantity {qty_str}{unit_part} is not a whole number."
+                    )
+            if non_whole:
+                self._create_monta_log(
+                    {"non_whole_uom_quantities": non_whole},
+                    level="error",
+                    tag="Monta UoM check",
+                    console_summary=f"[Monta UoM check] {len(non_whole)} non-whole quantity(ies)",
+                )
+                raise ValidationError(
+                    "Cannot push to Monta (quantity is not a whole number in the product's unit of measure):\n- "
+                    + "\n- ".join(non_whole)
+                )
+
+            lines = [
+                {
+                    "Sku": sku,
+                    "OrderedQuantity": int(round(q)),
+                    "Description": sku,
+                }
+                for sku, q in sku_qty.items()
+                if int(round(q)) > 0
+            ]
+        else:
+            # Monta v6 official documentation confirms 'OrderedQuantity' is required
+            lines = [
+                {
+                    "Sku": sku, 
+                    "OrderedQuantity": int(q),
+                    "Description": sku
+                } 
+                for sku, q in sku_qty.items() if int(q) > 0
+            ]
         
         if not lines:
             raise ValidationError("Order lines expanded to empty/zero quantities in Monta format.")

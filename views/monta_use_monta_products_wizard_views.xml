@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_monta_use_monta_products_wizard_form" model="ir.ui.view">
+        <field name="name">monta.use.monta.products.wizard.form</field>
+        <field name="model">monta.use.monta.products.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Use Monta's products">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="picking_id"/>
+                            <field name="sale_order_name"/>
+                        </group>
+                        <group>
+                            <field name="monta_webshop_order_id"/>
+                            <field name="monta_weight_diff_display"/>
+                        </group>
+                    </group>
+                    <div class="alert alert-info" role="alert">
+                        <strong>The sales order stays the same.</strong>
+                        Only this delivery will be updated to match what Monta shipped and closed without a backorder
+                        (using Monta's shipped date). Price, invoice, and subscription are not changed.
+                    </div>
+                    <div class="alert alert-warning" role="alert" invisible="not resolution_warning">
+                        <field name="resolution_warning" readonly="1" nolabel="1"/>
+                    </div>
+                    <field name="line_ids">
+                        <list editable="bottom" create="0" delete="0"
+                              decoration-danger="needs_choice and not product_id"
+                              decoration-warning="needs_choice and product_id"
+                              decoration-muted="qty_monta == 0">
+                            <field name="needs_choice" column_invisible="1"/>
+                            <field name="is_unknown_sku" column_invisible="1"/>
+                            <field name="has_candidates" column_invisible="1"/>
+                            <field name="candidate_product_ids" column_invisible="1"/>
+                            <field name="sku" readonly="1"/>
+                            <field name="product_id"
+                                   readonly="not needs_choice"
+                                   domain="[('id', 'in', candidate_product_ids)] if has_candidates else [('type', '!=', 'service')]"
+                                   options="{'no_create': True, 'no_create_edit': True, 'no_open': True}"/>
+                            <field name="qty_odoo" readonly="1"/>
+                            <field name="qty_monta" readonly="1"/>
+                            <field name="status_note" readonly="1"/>
+                        </list>
+                    </field>
+                </sheet>
+                <footer>
+                    <button name="action_confirm"
+                            type="object"
+                            string="Use Monta's products and Close"
+                            class="btn-primary"/>
+                    <button string="Cancel" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+</odoo>
