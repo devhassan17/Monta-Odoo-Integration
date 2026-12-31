@@ -1433,6 +1433,11 @@ if HAS_ODOO:
                         "billing_period_unit": "month",
                     })
 
+            self.bun_picking_type = self.warehouse.out_type_id.sudo().copy({
+                "name": "QA Step9 BUN Outgoing",
+                "sequence_code": "QAS9BUN",
+            })
+
             self.cfg = self.env["monta.config"].sudo().get_singleton()
             self.cfg.write({
                 "enabled": True,
@@ -1449,7 +1454,7 @@ if HAS_ODOO:
                 "bun_location_id": self.stock_loc.id,
                 "bun_company_id": self.company.id,
                 "bun_warehouse_id": self.warehouse.id,
-                "bun_picking_type_id": self.warehouse.out_type_id.id,
+                "bun_picking_type_id": self.bun_picking_type.id,
                 "bun_partner_id": self.partner.id,
                 "bun_pricelist_id": self.env["product.pricelist"].sudo().search([], limit=1).id,
                 "bun_payment_term_id": self.env["account.payment.term"].sudo().search([], limit=1).id,
@@ -1561,15 +1566,19 @@ if HAS_ODOO:
             self.assertEqual(pk.monta_push_state, "sent")
             self.assertEqual(self.prod_lot.tracking, "lot", "Module must NEVER change product tracking")
 
-            shipped_dt = datetime(2026, 12, 10, 14, 0, 0)
-            meta = {"shipped_dt": shipped_dt.strftime("%Y-%m-%dT%H:%M:%S")}
+            shipped_dt_local = datetime(2026, 12, 10, 14, 0, 0)
+            shipped_dt_utc = datetime(2026, 12, 10, 13, 0, 0)
+            meta = {"shipped_dt": shipped_dt_local.strftime("%Y-%m-%dT%H:%M:%S")}
 
             # Shipped -> stays open, message with product & qty, 1 internal note
             msgs_before = pk.message_ids
             self.assertFalse(pk._monta_validate_on_shipped_confirmation(webshop_order_id=so.name, meta=meta))
             self.assertNotEqual(pk.state, "done")
             self.assertTrue(pk.monta_waiting_for_lot)
-            self.assertIn("Shipped by Monta. Add the lot number for: QA S9 Lot Coffee (qty 2), then click Validate.", pk.monta_waiting_lot_message)
+            self.assertIn(
+                f"Shipped by Monta. Add the lot number for: {self.prod_lot.display_name} (qty 2), then click Validate.",
+                pk.monta_waiting_lot_message,
+            )
             self.assertEqual(len(pk.message_ids - msgs_before), 1)
 
             # 3 repeated checks -> ZERO extra GET /colli calls, ZERO new notes, NO second POST /order
@@ -1604,8 +1613,8 @@ if HAS_ODOO:
             pk.sudo().button_validate()
             self.assertEqual(pk.state, "done")
             self.assertFalse(pk.monta_waiting_for_lot)
-            self.assertEqual(pk.date_done, shipped_dt)
-            self.assertEqual(move.date, shipped_dt)
+            self.assertEqual(pk.date_done, shipped_dt_utc)
+            self.assertEqual(move.date, shipped_dt_utc)
             self.assertEqual(pk.monta_lot_source, "person")
             self.assertEqual(pk.move_line_ids.mapped("lot_id"), lot1)
 
@@ -1685,7 +1694,11 @@ if HAS_ODOO:
             # Untracked short shipment -> backorder created as before, monta_lot_source empty
             so_s, pk_s = self._make_order_and_picking("QA-S9-SHORT", [(self.prod_normal, 5.0)])
             pk_s.action_push_to_monta()
-            self.mock_http_handler = lambda m, p, pl: (200, [{"Materials": [{"Sku": "QA-S9-NORM", "Quantity": 3}]}]) if "/colli" in str(p) else (200, {"OrderId": "M-SHORT"})
+            self.mock_http_handler = lambda m, p, pl: (
+                (200, {"ShippedBoxesNotOnPallets": [{"ShippedProduct": [{"Sku": "QA-S9-NORM", "Quantity": 3}]}]})
+                if "/colli" in str(p)
+                else (200, {"OrderId": "M-SHORT"})
+            )
             self.assertTrue(pk_s._monta_validate_on_shipped_confirmation(webshop_order_id=so_s.name, meta={}))
             self.mock_http_handler = None
             self.assertEqual(pk_s.state, "done")
@@ -1705,7 +1718,10 @@ if HAS_ODOO:
             self.assertEqual(pk_off.monta_push_state, "sent")
             self.assertNotEqual(pk_off.state, "done")
             self.assertTrue(pk_off.monta_waiting_for_lot)
-            self.assertIn("Sent to Monta. Add the lot number for: QA S9 Off Lot (qty 2), then click Validate.", pk_off.monta_waiting_lot_message)
+            self.assertIn(
+                f"Sent to Monta. Add the lot number for: {prod_off.display_name} (qty 2), then click Validate.",
+                pk_off.monta_waiting_lot_message,
+            )
 
             # Retry queue fairness: 60 waiting-for-lot + 5 normal -> all 5 normal done in first run
             self.cfg.write({"validate_only_on_monta_shipped": True})
@@ -1780,7 +1796,10 @@ if HAS_ODOO:
             self.assertTrue(receipt.monta_waiting_for_lot)
             self.assertEqual(prod_in_lot.tracking, "lot")
             self.assertEqual(receipt.move_ids[0].quantity, 6.0)
-            self.assertIn("Received by Monta. Add the lot number for: QA S9 In Lot (qty 6), then click Validate.", receipt.monta_waiting_lot_message)
+            self.assertIn(
+                f"Received by Monta. Add the lot number for: {prod_in_lot.display_name} (qty 6), then click Validate.",
+                receipt.monta_waiting_lot_message,
+            )
 
             # Second batch: 4 more -> total is 10
             inbounds_feed.append({
@@ -1802,8 +1821,8 @@ if HAS_ODOO:
             with self.assertRaises(UserError):
                 mv.with_user(self.salesperson).write({"product_uom_qty": 12.0})
 
-            ml = mv.move_line_ids[0]
-            ml.with_user(self.salesperson).write({"lot_name": "QA-IN-LOT-10"})
+            self.assertTrue(mv.move_line_ids)
+            mv.move_line_ids.with_user(self.salesperson).write({"lot_name": "QA-IN-LOT-10"})
             receipt.with_user(self.salesperson).button_validate()
             self.assertEqual(receipt.state, "done")
             self.assertFalse(receipt.monta_waiting_for_lot)
