@@ -24,7 +24,9 @@ class SaleOrderLine(models.Model):
 
     def _touch_parent_for_monta(self, orders=None):
         orders = orders if orders is not None else self.mapped("order_id")
-        orders = orders.filtered(lambda o: o.state in ("sale", "done"))
+        orders = orders.filtered(
+            lambda o: o.state in ("sale", "done") and not getattr(o, "monta_bun_import", False)
+        )
         if not orders:
             return
 

@@ -39,6 +39,13 @@
                         type="object"
                         class="btn-secondary"
                         invisible="not monta_return_ticket_id"/>
+                <button name="action_monta_bun_import_again"
+                        string="Import again"
+                        type="object"
+                        class="btn-secondary"
+                        groups="base.group_system"
+                        confirm="Re-import this cancelled Monta BUN/Portal delivery from Monta?"
+                        invisible="not monta_bun_import or state != 'cancel'"/>
                 <button name="action_monta_create_return_ticket"
                         string="Make ticket"
                         type="object"

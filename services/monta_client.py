@@ -16,6 +16,7 @@ class MontaClient:
     def __init__(self, env, company=None):
         self.env = env
         self.company = company or env.company
+        self.last_response_headers = {}
 
     def _conf(self):
         cfg = self.env["monta.config"].sudo().get_for_company(self.company)
@@ -122,6 +123,7 @@ class MontaClient:
                 _logger.exception("[Monta API] Failed to write request log")
 
         try:
+            self.last_response_headers = {}
             resp = requests.request(
                 method=method_u,
                 url=url,
@@ -130,6 +132,7 @@ class MontaClient:
                 auth=HTTPBasicAuth(user, pwd) if (user or pwd) else None,
                 timeout=timeout,
             )
+            self.last_response_headers = dict(getattr(resp, "headers", None) or {})
 
             elapsed = time.time() - start
             try:

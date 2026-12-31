@@ -13,9 +13,10 @@ _logger = logging.getLogger(__name__)
 class MontaResolverHttpError(Exception):
     """Raised when Monta returns HTTP 429 / 5xx / auth error or times out (not 'not found')."""
 
-    def __init__(self, message, status_code=0):
+    def __init__(self, message, status_code=0, retry_after=None):
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class MontaStatusResolver:
@@ -132,15 +133,30 @@ class MontaStatusResolver:
 
         if r.status_code == 429 and self.wait_on_rate_limit:
             wait_s = self._retry_after_seconds(r)
+            try:
+                cfg = self.env["monta.config"].sudo().get_singleton()
+                if cfg and callable(getattr(cfg, "set_rate_limit_until", None)):
+                    cfg.set_rate_limit_until(seconds=wait_s)
+            except Exception:
+                pass
             _logger.warning("[Monta] HTTP 429 on GET %s; waiting %.0fs and retrying once.", path, wait_s)
             self._sleep(wait_s)
             r = self._send_get(url, path, params)
 
         if r.status_code == 429 or r.status_code >= 500 or r.status_code in (401, 403):
             body_preview = (r.text or "")[:300]
+            retry_after = self._retry_after_seconds(r) if r.status_code == 429 else None
+            if r.status_code == 429:
+                try:
+                    cfg = self.env["monta.config"].sudo().get_singleton()
+                    if cfg and callable(getattr(cfg, "set_rate_limit_until", None)):
+                        cfg.set_rate_limit_until(seconds=retry_after)
+                except Exception:
+                    pass
             raise MontaResolverHttpError(
                 f"Monta HTTP {r.status_code} on GET {path}: {body_preview}",
                 status_code=r.status_code,
+                retry_after=retry_after,
             )
 
         try:

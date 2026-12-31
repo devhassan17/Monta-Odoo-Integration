@@ -67,6 +67,50 @@ class _Step11StaticMixin:
         self.assertIn("unexplained_diff_qty", sd_xml)
         self.assertIn("explained_detail", sd_xml)
 
+    def test_static_03_commit2_crons_views_and_acls(self):
+        for rel in (
+            "data/monta_jobs_cron.xml",
+            "views/monta_outbound_import_views.xml",
+            "views/sale_order_monta_sync_button.xml",
+            "views/stock_picking_views.xml",
+        ):
+            ET.parse(os.path.join(ROOT_DIR, rel))
+
+        with open(os.path.join(ROOT_DIR, "data/monta_jobs_cron.xml"), "r", encoding="utf-8") as fh:
+            cron_xml = fh.read()
+        self.assertIn("ir_cron_monta_confirmation_retries", cron_xml)
+        self.assertIn("ir_cron_monta_outbound_import", cron_xml)
+        self.assertIn("ir_cron_monta_inbound_receipt_sync", cron_xml)
+        self.assertIn("<field name=\"interval_number\">15</field>", cron_xml)
+        self.assertIn("<field name=\"interval_number\">60</field>", cron_xml)
+
+        with open(os.path.join(ROOT_DIR, "views/monta_outbound_import_views.xml"), "r", encoding="utf-8") as fh:
+            out_xml = fh.read()
+        self.assertIn("monta.outbound.import.failure", out_xml)
+        self.assertIn("monta.bun.dry.run.wizard", out_xml)
+        # Dry run screen must never show customer name or address
+        for forbidden in ("partner_id", "customer", "street", "postal", "email", "phone"):
+            self.assertNotIn(f'name="{forbidden}"', out_xml.lower())
+
+        with open(os.path.join(ROOT_DIR, "views/sale_order_monta_sync_button.xml"), "r", encoding="utf-8") as fh:
+            so_xml = fh.read()
+        self.assertIn("action_monta_bun_import_again", so_xml)
+        self.assertIn('groups="base.group_system"', so_xml)
+
+        with open(os.path.join(ROOT_DIR, "views/stock_picking_views.xml"), "r", encoding="utf-8") as fh:
+            pk_xml = fh.read()
+        self.assertIn("action_monta_bun_import_again", pk_xml)
+
+        with open(os.path.join(ROOT_DIR, "models/stock_picking.py"), "r", encoding="utf-8") as fh:
+            pk_py = fh.read()
+        self.assertIn("FOR UPDATE SKIP LOCKED", pk_py)
+
+        with open(os.path.join(ROOT_DIR, "security/ir.model.access.csv"), "r", encoding="utf-8") as fh:
+            acl = fh.read()
+        self.assertIn("model_monta_outbound_import_failure", acl)
+        self.assertIn("model_monta_bun_dry_run_wizard", acl)
+        self.assertIn("model_monta_bun_dry_run_line", acl)
+
     def test_static_02_stock_diff_never_writes_quant(self):
         with open(os.path.join(ROOT_DIR, "models/monta_stock_diff.py"), "r", encoding="utf-8") as fh:
             src = fh.read()
@@ -220,6 +264,112 @@ if not HAS_ODOO:
             self.assertEqual(c5["explained_qty"], 2)
             self.assertEqual(c5["unexplained_diff_qty"], 18)
             self.assertTrue(c5["exceeds_threshold"])
+
+        def test_local_45_pages_3_runs_with_overlap_and_midpage_order_cap(self):
+            # Simulate exact resumable round algorithm: 45 pages, limit=20 pages/run, 1-page overlap
+            page_size = 30
+            total_pages = 45
+            pages_data = {
+                p: [f"BUN-P{p:02d}-{i:02d}" for i in range(page_size)]
+                for p in range(total_pages)
+            }
+            pages_data[total_pages] = []  # empty terminator page
+
+            state = {
+                "bun_last_sync": datetime(2026, 12, 1, 0, 0, 0),
+                "round_started_at": None,
+                "next_page": 0,
+                "imported": [],
+            }
+            imported_set = set()
+            pages_visited_per_run = []
+
+            def run_once(max_pages=20, max_orders=1000, now_dt=None):
+                if not state["round_started_at"]:
+                    state["round_started_at"] = now_dt
+                    state["next_page"] = 0
+                visited = []
+                pages_fetched = 0
+                page = state["next_page"]
+                created_now = 0
+                hit_order_limit = False
+                round_complete = False
+                while pages_fetched < max_pages:
+                    rows = pages_data.get(page, [])
+                    visited.append(page)
+                    if not rows:
+                        round_complete = True
+                        break
+                    for wid in rows:
+                        if wid in imported_set:
+                            continue
+                        if created_now >= max_orders:
+                            hit_order_limit = True
+                            state["next_page"] = page
+                            break
+                        imported_set.add(wid)
+                        state["imported"].append(wid)
+                        created_now += 1
+                    if hit_order_limit:
+                        break
+                    pages_fetched += 1
+                    if len(rows) < page_size:
+                        round_complete = True
+                        break
+                    if pages_fetched >= max_pages:
+                        state["next_page"] = page  # 1-page overlap
+                        break
+                    page += 1
+
+                if round_complete and not hit_order_limit:
+                    state["bun_last_sync"] = state["round_started_at"]
+                    state["round_started_at"] = None
+                    state["next_page"] = 0
+                pages_visited_per_run.append(visited)
+                return round_complete
+
+            t1 = datetime(2026, 12, 15, 10, 0, 0)
+            t2 = datetime(2026, 12, 15, 11, 0, 0)
+            t3 = datetime(2026, 12, 15, 12, 0, 0)
+
+            self.assertFalse(run_once(max_pages=20, now_dt=t1))
+            self.assertEqual(state["next_page"], 19)
+            self.assertEqual(state["bun_last_sync"], datetime(2026, 12, 1, 0, 0, 0))
+
+            self.assertFalse(run_once(max_pages=20, now_dt=t2))
+            self.assertEqual(state["next_page"], 38)
+            self.assertEqual(state["bun_last_sync"], datetime(2026, 12, 1, 0, 0, 0))
+
+            self.assertTrue(run_once(max_pages=20, now_dt=t3))
+            # Finished in exactly 3 runs, bun_last_sync set to round START time (t1), position cleared
+            self.assertEqual(len(pages_visited_per_run), 3)
+            self.assertEqual(pages_visited_per_run[0], list(range(0, 20)))
+            self.assertEqual(pages_visited_per_run[1], list(range(19, 39)))
+            self.assertEqual(pages_visited_per_run[2], list(range(38, 46)))
+            self.assertEqual(state["bun_last_sync"], t1)
+            self.assertIsNone(state["round_started_at"])
+            self.assertEqual(state["next_page"], 0)
+            self.assertEqual(len(state["imported"]), total_pages * page_size)
+            self.assertEqual(len(set(state["imported"])), total_pages * page_size)
+
+        def test_local_pii_sanitizer_and_dec1_cet_cutoff(self):
+            from datetime import timezone
+            # Verify Dec 1 00:30 CET (UTC+1) converts to Nov 30 23:30 UTC >= default start Nov 30 23:00 UTC
+            cet = timezone(timedelta(hours=1))
+            start_utc = datetime(2026, 11, 30, 23, 0, 0)
+            dec1_0030_utc = datetime(2026, 12, 1, 0, 30, 0, tzinfo=cet).astimezone(timezone.utc).replace(tzinfo=None)
+            nov30_2359_utc = datetime(2026, 11, 30, 23, 59, 0, tzinfo=cet).astimezone(timezone.utc).replace(tzinfo=None)
+            self.assertGreaterEqual(dec1_0030_utc, start_utc)
+            self.assertLess(nov30_2359_utc, start_utc)
+
+            # Verify PII keys are listed in monta_outbound_import.py
+            with open(os.path.join(ROOT_DIR, "services/monta_outbound_import.py"), "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("_sanitize_order_payload_for_log", src)
+            self.assertIn('"consumerdetails"', src)
+            self.assertIn('"deliveryaddress"', src)
+            self.assertIn('"emailaddress"', src)
+            self.assertIn('"phonenumber"', src)
 
 
 # ==============================================================================
@@ -623,9 +773,9 @@ if HAS_ODOO:
                 PK._cron_monta_process_pending_pushes()
                 PK._cron_monta_alert_unshipped_2d()
                 self.env["monta.stock.diff"].sudo()._cron_run_nightly_stock_diff()
-                self.env["monta.outbound.import.service"].sudo().run_outbound_import()
-                self.env["monta.inbound.receipt.service"].sudo().run_inbound_receipt_sync()
-                self.env["monta.confirmation.retry"].sudo().process_due_retries()
+                self.env["monta.outbound.import.service"].sudo()._cron_run_outbound_import()
+                self.env["monta.inbound.receipt.service"].sudo()._cron_run_inbound_receipt_sync()
+                self.env["monta.confirmation.retry"].sudo()._cron_process_due_retries()
 
             self.assertEqual(http_mutating, [], "No POST/PUT/DELETE allowed with all default switches OFF")
             self.assertEqual(SO.search_count([]), so_before)
@@ -634,4 +784,760 @@ if HAS_ODOO:
             self.assertAlmostEqual(sum(Quant.search([]).mapped("quantity")), quant_before, places=4)
             if has_ticket:
                 self.assertEqual(self.env["helpdesk.ticket"].sudo().search_count([]), ticket_before)
+
+    # ==========================================================================
+    # Commit 2: Bundles Import (C1-C8) & Separate Jobs (D) — Real Odoo Suite
+    # ==========================================================================
+    @tagged("post_install", "-at_install", "monta_step11")
+    class TestStep11BundlesAndSeparateJobs(TransactionCase):
+
+        def setUp(self):
+            super().setUp()
+            self.company = self.env.company
+            self.cfg = self.env["monta.config"].sudo().get_singleton()
+            self.cfg.clear_rate_limit_until()
+
+            self.warehouse = self.env["stock.warehouse"].sudo().search(
+                [("company_id", "=", self.company.id)], limit=1
+            )
+            self.monta_loc = self.env["stock.location"].sudo().create({
+                "name": "Monta/Stock BUN Test 11",
+                "usage": "internal",
+                "location_id": self.warehouse.view_location_id.id,
+                "company_id": self.company.id,
+            })
+            self.cust_loc = self.env.ref("stock.stock_location_customers")
+            self.supp_loc = self.env.ref("stock.stock_location_suppliers")
+
+            # Dedicated BUN picking type (separate from normal warehouse out_type_id)
+            self.bun_picking_type = self.env["stock.picking.type"].sudo().create({
+                "name": "BUN Outgoing Dedicated 11",
+                "code": "outgoing",
+                "sequence_code": "BUNOUT11",
+                "warehouse_id": self.warehouse.id,
+                "default_location_src_id": self.monta_loc.id,
+                "default_location_dest_id": self.cust_loc.id,
+                "company_id": self.company.id,
+            })
+
+            self.bun_partner = self.env["res.partner"].sudo().create({
+                "name": "Test Bundles Partner",
+                "street": "Test Street 10",
+                "zip": "1000AA",
+                "city": "Test City",
+                "company_id": self.company.id,
+            })
+            self.other_partner = self.env["res.partner"].sudo().create({
+                "name": "Test Other Address",
+                "street": "Other Lane 20",
+                "zip": "2000BB",
+                "city": "Other City",
+                "company_id": self.company.id,
+            })
+            self.payment_term = self.env["account.payment.term"].sudo().create({
+                "name": "Test 30 Days Net S11",
+                "company_id": self.company.id,
+            })
+
+            prod_vals = {
+                "name": "Test Coffee Bag 1kg S11",
+                "default_code": "TEST-BUN-1KG",
+                "monta_primary": True,
+                "list_price": 25.0,
+                "standard_price": 10.0,
+                "company_id": self.company.id,
+            }
+            if "is_storable" in self.env["product.product"]._fields:
+                prod_vals.update({"type": "consu", "is_storable": True})
+            else:
+                prod_vals["type"] = "product"
+            self.coffee = self.env["product.product"].sudo().create(prod_vals)
+
+            self.vervoer = self.env["product.product"].sudo().create({
+                "name": "VERVOER",
+                "default_code": "VERVOER-S11",
+                "type": "service",
+                "list_price": 7.70,
+                "company_id": self.company.id,
+            })
+
+            self.pricelist = self.env["product.pricelist"].sudo().create({
+                "name": "Test Bundles Pricelist S11",
+                "currency_id": self.company.currency_id.id,
+                "company_id": self.company.id,
+                "item_ids": [
+                    Command.create({
+                        "applied_on": "0_product_variant",
+                        "product_id": self.coffee.id,
+                        "compute_price": "fixed",
+                        "fixed_price": 20.00,
+                    }),
+                    Command.create({
+                        "applied_on": "0_product_variant",
+                        "product_id": self.vervoer.id,
+                        "compute_price": "fixed",
+                        "fixed_price": 5.00,
+                    }),
+                ],
+            })
+
+            self.coffee_tax = self.env["account.tax"].sudo().create({
+                "name": "Test 9% Coffee S11",
+                "amount": 9.0,
+                "amount_type": "percent",
+                "type_tax_use": "sale",
+                "company_id": self.company.id,
+            })
+            self.transport_tax = self.env["account.tax"].sudo().create({
+                "name": "Test 9% Transport S11",
+                "amount": 9.0,
+                "amount_type": "percent",
+                "type_tax_use": "sale",
+                "company_id": self.company.id,
+            })
+
+            # Seed plenty of stock in Monta/Stock
+            q = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                "product_id": self.coffee.id,
+                "location_id": self.monta_loc.id,
+                "inventory_quantity": 5000.0,
+            })
+            q.action_apply_inventory()
+
+            self.cfg.write({
+                "enabled": True,
+                "base_url": "https://api-v6.monta.nl",
+                "username": "test_user",
+                "password": "test_password",
+                "enable_route_filter": False,
+                "allowed_company_ids": [Command.set([self.company.id])],
+                "bun_import_enable": True,
+                "bun_booking_mode": "sale_order_per_bun",
+                "bun_prefix": "BUN",
+                "bun_company_id": self.company.id,
+                "bun_partner_id": self.bun_partner.id,
+                "bun_pricelist_id": self.pricelist.id,
+                "bun_payment_term_id": self.payment_term.id,
+                "bun_transport_product_id": self.vervoer.id,
+                "bun_coffee_tax_id": self.coffee_tax.id,
+                "bun_transport_tax_id": self.transport_tax.id,
+                "bun_location_id": self.monta_loc.id,
+                "bun_warehouse_id": self.warehouse.id,
+                "bun_picking_type_id": self.bun_picking_type.id,
+                "bun_auto_validate_delivery": True,
+                "bun_start_date": "2026-11-30 23:00:00",
+                "bun_last_sync": False,
+                "bun_round_started_at": False,
+                "bun_round_created_since": False,
+                "bun_round_next_page": 0,
+                "bun_round_updated_since_done": False,
+                "bun_first_raw_logged": False,
+                "portal_import_enable": False,
+            })
+
+        def _make_bun_order(self, wid, shipped="2026-12-05T12:00:00+01:00", sku="TEST-BUN-1KG", qty=2, with_pii=False):
+            ord_obj = {
+                "WebshopOrderId": wid,
+                "MontaEorderGuid": f"guid-{wid}",
+                "Shipped": shipped,
+                "Deleted": False,
+                "Lines": [{"Sku": sku, "OrderedQuantity": qty}],
+            }
+            if with_pii:
+                ord_obj["ConsumerDetails"] = {
+                    "DeliveryAddress": {
+                        "FirstName": "PrivateFirst",
+                        "LastName": "PrivateLast",
+                        "Street": "Secret Street",
+                        "HouseNumber": "42",
+                        "PostalCode": "9999ZZ",
+                        "City": "PrivateCity",
+                        "EmailAddress": "private@example.invalid",
+                        "PhoneNumber": "0612345678",
+                    }
+                }
+            return {"Order": ord_obj}
+
+        def _colli(self, sku="TEST-BUN-1KG", qty=2):
+            return {
+                "ShippedBoxesNotOnPallets": [
+                    {"ShippedProduct": [{"Sku": sku, "Quantity": qty}]}
+                ]
+            }
+
+        # ------------------------------------------------------------------
+        # C1 + Correction 4: Cancelled BUN stays imported; "Import again"
+        # ------------------------------------------------------------------
+        def test_06_c1_cancelled_bun_not_reimported_and_admin_import_again(self):
+            from odoo.exceptions import AccessError
+            ord_payload = {"Orders": [self._make_bun_order("BUN-C1-001", qty=2)]}
+            colli_payload = self._colli(qty=2)
+
+            def fake_req(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, ord_payload
+                if path.startswith("order?created_since="):
+                    return 200, []
+                if path.endswith("/colli"):
+                    return 200, colli_payload
+                if path == "order/BUN-C1-001":
+                    return 200, ord_payload["Orders"][0]
+                return 404, {}
+
+            svc = self.env["monta.outbound.import.service"].sudo()
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                # Import with auto_validate OFF first so we can cancel both SO & picking cleanly,
+                # and also test blocking when a delivery is done
+                self.cfg.write({"bun_auto_validate_delivery": True})
+                r1 = svc.run_outbound_import()
+                self.assertEqual(r1["created"], 1)
+                so1 = self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-C1-001")], limit=1)
+                self.assertEqual(so1.picking_ids[:1].state, "done")
+
+                # Cancel SO while delivery is DONE -> "Import again" must be BLOCKED
+                so1.with_context(skip_monta_write_hook=True).write({"state": "cancel"})
+                with self.assertRaises(UserError):
+                    so1.action_monta_bun_import_again()
+
+                # Second import run must STILL treat cancelled order as already imported
+                r2 = svc.run_outbound_import()
+                self.assertEqual(r2["created"], 0)
+                self.assertEqual(r2["skipped_existing"], 1)
+
+                # Now create a cancelled order whose deliveries are ALSO cancelled
+                self.cfg.write({"bun_auto_validate_delivery": False})
+                ord2_payload = {"Orders": [self._make_bun_order("BUN-C1-002", qty=2)]}
+
+                def fake_req2(self_client, order, method, path, payload=None, headers=None):
+                    if "updated_since" in path:
+                        return 200, ord2_payload
+                    if path.startswith("order?created_since="):
+                        return 200, []
+                    if path.endswith("/colli"):
+                        return 200, colli_payload
+                    if path == "order/BUN-C1-002":
+                        return 200, ord2_payload["Orders"][0]
+                    return 404, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req2):
+                r3 = svc.run_outbound_import()
+                self.assertEqual(r3["created"], 1)
+                so2 = self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-C1-002")], limit=1)
+                so2.picking_ids.with_context(monta_skip_cancel_api=True).action_cancel()
+                so2.with_context(skip_monta_write_hook=True).action_cancel()
+                self.assertEqual(so2.state, "cancel")
+                self.assertTrue(all(p.state == "cancel" for p in so2.picking_ids))
+
+                # Automatic run still skips cancelled order
+                r4 = svc.run_outbound_import()
+                self.assertEqual(r4["created"], 0)
+
+                # Non-admin cannot click "Import again"
+                regular_user = self.env["res.users"].sudo().create({
+                    "name": "Regular User S11",
+                    "login": "regular_s11_test",
+                    "groups_id": [Command.set([self.env.ref("base.group_user").id])],
+                })
+                with self.assertRaises(AccessError):
+                    so2.with_user(regular_user).action_monta_bun_import_again()
+
+                # Monta Admin clicks "Import again" -> succeeds and resets monta_allow_reimport to False
+                act = so2.action_monta_bun_import_again()
+                self.assertEqual(act["res_model"], "sale.order")
+                self.assertNotEqual(act["res_id"], so2.id)
+                self.assertFalse(so2.monta_allow_reimport, "monta_allow_reimport must reset to False after re-import")
+                self.assertTrue(all(not p.monta_allow_reimport for p in so2.picking_ids))
+
+        # ------------------------------------------------------------------
+        # C2: Incomplete fetch imports page 0 but does NOT move bun_last_sync
+        # ------------------------------------------------------------------
+        def test_07_c2_incomplete_fetch_does_not_move_bun_last_sync(self):
+            old_sync = datetime(2026, 12, 2, 0, 0, 0)
+            self.cfg.write({"bun_last_sync": old_sync})
+            page0 = [self._make_bun_order(f"BUN-C2-{i:02d}", qty=1) for i in range(30)]
+
+            def fake_req(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": []}
+                if "page=0&" in path:
+                    return 200, page0
+                if "page=1&" in path:
+                    return 500, {"error": "Server boom"}
+                if path.endswith("/colli"):
+                    return 200, self._colli(qty=1)
+                return 404, {}
+
+            svc = self.env["monta.outbound.import.service"].sudo()
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                res = svc.run_outbound_import()
+                self.assertEqual(res["created"], 30)
+                self.assertFalse(res["round_complete"])
+                self.assertEqual(self.cfg.bun_last_sync, old_sync, "bun_last_sync must NOT move on incomplete fetch")
+
+        # ------------------------------------------------------------------
+        # C3 + Correction 3: Two failure kinds, retry checks _is_already_imported, 14d persistence
+        # ------------------------------------------------------------------
+        def test_08_c3_failed_orders_both_kinds_retry_and_14d_attention(self):
+            Failure = self.env["monta.outbound.import.failure"].sudo()
+            svc = self.env["monta.outbound.import.service"].sudo()
+
+            # Kind (a): empty shipped lines -> not_created, pending
+            # Kind (b): unknown SKU -> created_with_problem, needs_attention with SO/picking link
+            ord_empty = {"Order": {
+                "WebshopOrderId": "BUN-FAIL-EMPTY",
+                "MontaEorderGuid": "guid-fail-empty",
+                "Shipped": "2026-12-06T12:00:00+01:00",
+                "Deleted": False,
+                "Lines": [],
+            }}
+            ord_bad_sku = {"Order": {
+                "WebshopOrderId": "BUN-FAIL-BADSKU",
+                "MontaEorderGuid": "guid-fail-badsku",
+                "Shipped": "2026-12-06T12:00:00+01:00",
+                "Deleted": False,
+                "Lines": [
+                    {"Sku": "TEST-BUN-1KG", "OrderedQuantity": 1},
+                    {"Sku": "UNKNOWN-SKU-S11", "OrderedQuantity": 1},
+                ],
+            }}
+
+            def fake_req_initial(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": [ord_empty, ord_bad_sku]}
+                if path.startswith("order?created_since="):
+                    return 200, []
+                return 404, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req_initial):
+                svc.run_outbound_import()
+
+            f_empty = Failure.search([("webshop_order_id", "=", "BUN-FAIL-EMPTY")], limit=1)
+            f_bad = Failure.search([("webshop_order_id", "=", "BUN-FAIL-BADSKU")], limit=1)
+            self.assertEqual(f_empty.failure_kind, "not_created")
+            self.assertEqual(f_empty.state, "pending")
+            self.assertEqual(f_bad.failure_kind, "created_with_problem")
+            self.assertEqual(f_bad.state, "needs_attention")
+            self.assertTrue(f_bad.sale_order_id)
+            self.assertTrue(f_bad.picking_id)
+
+            # Clicking Retry on created_with_problem NEVER creates a second order
+            so_count_before = self.env["sale.order"].sudo().search_count([("client_order_ref", "=", "BUN-FAIL-BADSKU")])
+            f_bad.action_retry_now()
+            self.assertEqual(
+                self.env["sale.order"].sudo().search_count([("client_order_ref", "=", "BUN-FAIL-BADSKU")]),
+                so_count_before,
+            )
+
+            # Age f_empty past 14 days and fail again -> stays visible as needs_attention (not deleted)
+            f_empty.write({"first_failed_at": fields.Datetime.now() - timedelta(days=15)})
+            Failure.record_not_created("BUN-FAIL-EMPTY", "Still empty after 15 days", is_bun=True)
+            self.assertEqual(f_empty.state, "needs_attention")
+            self.assertTrue(f_empty.alert_sent_14d)
+
+            # Now Monta returns valid lines -> manual retry imports it and resolves!
+            def fake_req_retry(self_client, order, method, path, payload=None, headers=None):
+                if path == "order/BUN-FAIL-EMPTY":
+                    return 200, self._make_bun_order("BUN-FAIL-EMPTY", qty=2)
+                if path.endswith("/colli"):
+                    return 200, self._colli(qty=2)
+                return 404, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req_retry):
+                f_empty.action_retry_now()
+            self.assertEqual(f_empty.state, "resolved")
+            self.assertEqual(
+                self.env["sale.order"].sudo().search_count([("client_order_ref", "=", "BUN-FAIL-EMPTY")]), 1
+            )
+
+        # ------------------------------------------------------------------
+        # C4: Dec 1 00:30 Dutch time IS imported; Nov 30 23:59 Dutch time skipped
+        # ------------------------------------------------------------------
+        def test_09_c4_dec1_0030_dutch_time_imported_nov30_skipped(self):
+            payload = {
+                "Orders": [
+                    self._make_bun_order("BUN-NOV30-2359", shipped="2026-11-30T23:59:00", qty=1),
+                    self._make_bun_order("BUN-DEC01-0030", shipped="2026-12-01T00:30:00", qty=1),
+                ]
+            }
+
+            def fake_req(self_client, order, method, path, payload_arg=None, headers=None):
+                if "updated_since" in path:
+                    return 200, payload
+                if path.startswith("order?created_since="):
+                    return 200, []
+                if path.endswith("/colli"):
+                    return 200, self._colli(qty=1)
+                return 404, {}
+
+            svc = self.env["monta.outbound.import.service"].sudo()
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                res = svc.run_outbound_import()
+                self.assertEqual(res["created"], 1)
+                self.assertFalse(self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-NOV30-2359")]))
+                self.assertTrue(self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-DEC01-0030")]))
+
+        # ------------------------------------------------------------------
+        # C5 + Correction 1: 45 pages with limit 20 complete in 3 runs,
+        # each order imported once, mid-page order cap stays on same page
+        # ------------------------------------------------------------------
+        def test_10_c5_45_pages_3_runs_and_midpage_cap(self):
+            old_sync = datetime(2026, 12, 1, 0, 0, 0)
+            self.cfg.write({"bun_last_sync": old_sync})
+            # 45 pages: each page has 1 BUN order + 29 non-BUN orders (so 30 rows/page = full page!)
+            pages = {}
+            for p in range(45):
+                rows = [self._make_bun_order(f"BUN-45P-{p:02d}", qty=1)]
+                for j in range(29):
+                    rows.append({"Order": {
+                        "WebshopOrderId": f"OTHER-P{p:02d}-{j:02d}",
+                        "Shipped": "2026-12-05T12:00:00+01:00",
+                        "Deleted": False,
+                    }})
+                pages[p] = rows
+            pages[45] = []
+
+            updated_since_urls = []
+
+            def fake_req(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    updated_since_urls.append(path)
+                    return 200, {"Orders": []}
+                if path.startswith("order?created_since="):
+                    import re as _re
+                    m = _re.search(r"page=(\d+)", path)
+                    pno = int(m.group(1))
+                    return 200, pages.get(pno, [])
+                if path.endswith("/colli"):
+                    return 200, self._colli(qty=1)
+                return 404, {}
+
+            svc = self.env["monta.outbound.import.service"].sudo()
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                r1 = svc.run_outbound_import(max_pages_per_run=20, max_orders_per_run=100)
+                self.assertFalse(r1["round_complete"])
+                self.assertEqual(r1["created"], 20)
+                self.assertEqual(self.cfg.bun_round_next_page, 19)
+                self.assertEqual(self.cfg.bun_last_sync, old_sync)
+                saved_round_start = self.cfg.bun_round_started_at
+
+                r2 = svc.run_outbound_import(max_pages_per_run=20, max_orders_per_run=100)
+                self.assertFalse(r2["round_complete"])
+                self.assertEqual(r2["created"], 19)  # page 19 overlapped + 19 new (20..38)
+                self.assertEqual(self.cfg.bun_round_next_page, 38)
+                self.assertEqual(self.cfg.bun_last_sync, old_sync)
+
+                r3 = svc.run_outbound_import(max_pages_per_run=20, max_orders_per_run=100)
+                self.assertTrue(r3["round_complete"])
+                self.assertEqual(r3["created"], 6)  # pages 39..44
+                self.assertEqual(self.cfg.bun_last_sync, saved_round_start)
+                self.assertFalse(self.cfg.bun_round_started_at)
+                self.assertEqual(self.cfg.bun_round_next_page, 0)
+
+            # Verify all 45 BUN orders exist exactly once
+            all_45 = self.env["sale.order"].sudo().search([("client_order_ref", "like", "BUN-45P-%")])
+            self.assertEqual(len(all_45), 45)
+            self.assertEqual(len(set(all_45.mapped("client_order_ref"))), 45)
+
+            # Mid-page order cap stays on the same page and imports remaining orders next run
+            page0_five = [self._make_bun_order(f"BUN-CAP-{i}", qty=1) for i in range(5)]
+
+            def fake_req_cap(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": []}
+                if "page=0&" in path:
+                    return 200, page0_five
+                if path.endswith("/colli"):
+                    return 200, self._colli(qty=1)
+                return 404, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req_cap):
+                rc1 = svc.run_outbound_import(max_pages_per_run=20, max_orders_per_run=2)
+                self.assertFalse(rc1["round_complete"])
+                self.assertEqual(rc1["created"], 2)
+                self.assertEqual(self.cfg.bun_round_next_page, 0, "Must stay on page 0 when order cap hit mid-page")
+
+                rc2 = svc.run_outbound_import(max_pages_per_run=20, max_orders_per_run=10)
+                self.assertTrue(rc2["round_complete"])
+                self.assertEqual(rc2["created"], 3)
+            self.assertEqual(self.env["sale.order"].sudo().search_count([("client_order_ref", "like", "BUN-CAP-%")]), 5)
+
+        # ------------------------------------------------------------------
+        # C6: Zero PII in Monta logs ("First raw response" & "Empty Shipped Lines")
+        # ------------------------------------------------------------------
+        def test_11_c6_no_pii_in_outbound_logs(self):
+            ord_with_pii = self._make_bun_order("BUN-PII-001", qty=1, with_pii=True)
+            ord_empty_pii = {"Order": {
+                "WebshopOrderId": "BUN-PII-EMPTY",
+                "Shipped": "2026-12-06T12:00:00+01:00",
+                "Deleted": False,
+                "Lines": [],
+                "ConsumerDetails": {
+                    "DeliveryAddress": {
+                        "FirstName": "PrivateFirst",
+                        "LastName": "PrivateLast",
+                        "Street": "Secret Street",
+                        "PostalCode": "9999ZZ",
+                        "EmailAddress": "private@example.invalid",
+                    }
+                },
+            }}
+
+            def fake_req(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": [ord_with_pii, ord_empty_pii]}
+                if path.startswith("order?created_since="):
+                    return 200, []
+                if path == "order/BUN-PII-001/colli":
+                    return 200, self._colli(qty=1)
+                return 404, {}
+
+            Log = self.env["monta.sale.log"].sudo()
+            before_ids = set(Log.search([]).ids)
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                self.env["monta.outbound.import.service"].sudo().run_outbound_import()
+            new_logs = Log.search([("id", "not in", list(before_ids))])
+            self.assertTrue(new_logs)
+            combined = "\n".join(l.log_data or "" for l in new_logs)
+            for secret in ("PrivateFirst", "PrivateLast", "Secret Street", "9999ZZ", "private@example.invalid", "0612345678"):
+                self.assertNotIn(secret, combined)
+
+        # ------------------------------------------------------------------
+        # C7 + C7(rest): BUN never pushed to Monta via ANY path + concurrent lock
+        # ------------------------------------------------------------------
+        def test_12_c7_bun_never_sent_to_monta_and_concurrent_lock(self):
+            post_or_delete_calls = []
+
+            def fake_req(self_client, order, method, path, payload=None, headers=None):
+                if (method or "").upper() in ("POST", "DELETE"):
+                    post_or_delete_calls.append((method, path))
+                    return 200, {}
+                if "updated_since" in path:
+                    return 200, {"Orders": [self._make_bun_order("BUN-NOPUSH-01", qty=4)]}
+                if path.startswith("order?created_since="):
+                    return 200, []
+                if path.endswith("/colli"):
+                    return 200, self._colli(qty=4)
+                return 404, {}
+
+            svc = self.env["monta.outbound.import.service"].sudo()
+            self.cfg.write({"bun_auto_validate_delivery": False})
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                svc.run_outbound_import()
+                so = self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-NOPUSH-01")], limit=1)
+                picking = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                self.assertTrue(so.monta_bun_import)
+                self.assertTrue(picking.monta_bun_import)
+
+                # 1. Partial validation creating a backorder -> backorder inherits monta_bun_import=True, never pushed
+                picking.move_ids[:1].write({"quantity": 1.0})
+                res_val = picking.with_context(skip_backorder=False).button_validate()
+                if isinstance(res_val, dict) and res_val.get("res_model") == "stock.backorder.confirmation":
+                    wiz = self.env["stock.backorder.confirmation"].sudo().with_context(
+                        **(res_val.get("context") or {})
+                    ).create({"pick_ids": [(4, picking.id)]})
+                    wiz.process()
+                backorders = so.picking_ids.filtered(lambda p: p.id != picking.id)
+                for bo in backorders:
+                    self.assertTrue(bo.monta_bun_import, "Backorder of BUN delivery must inherit monta_bun_import=True")
+                    self.assertFalse(bo._is_monta_push_eligible())
+
+                # 2. "Send to Monta" on picking, SO, and monta.order.status
+                target_pick = backorders[:1] or picking
+                target_pick.action_send_renewal_to_monta()
+                target_pick.action_push_to_monta()
+                so.action_manual_send_to_monta()
+                so._monta_create()
+                snap = self.env["monta.order.status"].sudo().create({
+                    "sale_order_id": so.id,
+                    "picking_id": target_pick.id,
+                    "order_name": "BUN-NOPUSH-01",
+                    "order_kind": "sale",
+                })
+                snap.action_manual_send_to_monta()
+
+                # 3. 5-minute pending-push job (even if monta_push_state='pending' were forced)
+                target_pick.sudo().write({"monta_push_state": "pending"})
+                self.env["stock.picking"].sudo()._cron_monta_process_pending_pushes()
+
+                # 4. Retry job (even if outbound_push & outbound_cancel rows existed)
+                Retry = self.env["monta.confirmation.retry"].sudo()
+                Retry.create({
+                    "picking_id": target_pick.id,
+                    "operation_type": "outbound_push",
+                    "monta_ref": "BUN-NOPUSH-01",
+                    "state": "pending",
+                })
+                Retry.create({
+                    "picking_id": target_pick.id,
+                    "operation_type": "outbound_cancel",
+                    "monta_ref": "BUN-NOPUSH-01",
+                    "state": "pending",
+                })
+                Retry.process_due_retries()
+                Retry.process_due_cancel_retries()
+
+                # 5. Price change & address change on BUN SO
+                so.order_line[:1].write({"price_unit": 99.0})
+                so.write({"partner_shipping_id": self.other_partner.id})
+                self.assertFalse(so.monta_needs_sync, "Price/address change must not mark BUN SO as monta_needs_sync")
+
+            self.assertEqual(post_or_delete_calls, [], "BUN order must NEVER send POST/DELETE to Monta")
+
+            # 6. Concurrent import lock: when advisory lock is held by another worker, second skips cleanly
+            with patch.object(
+                type(svc), "_try_lock_webshop_order_id", return_value=False
+            ), patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                res_locked = svc._import_single_order_locked(
+                    cfg=self.cfg,
+                    client=MontaClient(self.env, company=self.company),
+                    ord_dict=self._make_bun_order("BUN-LOCK-01", qty=1)["Order"],
+                    shipped_dt=datetime(2026, 12, 5, 11, 0, 0),
+                    is_bun=True,
+                )
+                self.assertEqual(res_locked["outcome"], "skipped_locked")
+                self.assertFalse(self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-LOCK-01")]))
+
+        # ------------------------------------------------------------------
+        # C8: Dry run (works while bun_import_enable is OFF, creates nothing,
+        #     max 3 pages + has_more, exact price, zero PII, log has counts only)
+        # ------------------------------------------------------------------
+        def test_13_c8_dry_run_works_when_off_creates_nothing_and_3_page_cap(self):
+            self.cfg.write({"bun_import_enable": False})
+            pages = {}
+            for p in range(5):
+                rows = [self._make_bun_order(f"BUN-DRY-P{p}", qty=2, with_pii=True)]
+                for j in range(29):
+                    rows.append({"Order": {
+                        "WebshopOrderId": f"OTHER-DRY-{p}-{j}",
+                        "Shipped": "2026-12-05T12:00:00+01:00",
+                        "Deleted": False,
+                    }})
+                pages[p] = rows
+
+            def fake_req(self_client, order, method, path, payload=None, headers=None):
+                if "updated_since" in path:
+                    return 200, {"Orders": [self._make_bun_order("BUN-DRY-UNK", sku="NO-SUCH-SKU", qty=1, with_pii=True)]}
+                if path.startswith("order?created_since="):
+                    import re as _re
+                    m = _re.search(r"page=(\d+)", path)
+                    return 200, pages.get(int(m.group(1)), [])
+                if path == "order/BUN-DRY-UNK/colli":
+                    return 200, self._colli(sku="NO-SUCH-SKU", qty=1)
+                if path.endswith("/colli"):
+                    return 200, self._colli(qty=2)
+                return 404, {}
+
+            SO = self.env["sale.order"].sudo()
+            PK = self.env["stock.picking"].sudo()
+            Partner = self.env["res.partner"].sudo()
+            Failure = self.env["monta.outbound.import.failure"].sudo()
+            Log = self.env["monta.sale.log"].sudo()
+
+            so_before = SO.search_count([])
+            pk_before = PK.search_count([])
+            partner_before = Partner.search_count([])
+            fail_before = Failure.search_count([])
+            log_before_ids = set(Log.search([]).ids)
+
+            svc = self.env["monta.outbound.import.service"].sudo()
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
+                res = svc.run_outbound_import_dry_run()
+
+            # Max 3 pages + has_more=True
+            self.assertEqual(res["pages_scanned"], 3)
+            self.assertTrue(res["has_more"])
+            self.assertEqual(res["checked"], 4)  # 1 from updated_since + 3 from pages 0..2
+            self.assertEqual(res["unknown_sku_orders"], 1)
+
+            # Check exact Odoo price calculation: 2 * 20.00 + 1 * 5.00 = 45.00 + 9% tax = 49.05
+            p0_line = next(l for l in res["lines"] if l["webshop_order_id"] == "BUN-DRY-P0")
+            self.assertAlmostEqual(p0_line["estimated_total"], 49.05, places=2)
+            self.assertFalse(p0_line["already_imported"])
+
+            # Nothing created, no config cursor changed
+            self.assertEqual(SO.search_count([]), so_before)
+            self.assertEqual(PK.search_count([]), pk_before)
+            self.assertEqual(Partner.search_count([]), partner_before)
+            self.assertEqual(Failure.search_count([]), fail_before)
+            self.assertFalse(self.cfg.bun_last_sync)
+            self.assertFalse(self.cfg.bun_round_started_at)
+            self.assertFalse(self.cfg.bun_first_raw_logged)
+
+            # Log has counts only, zero PII
+            new_logs = Log.search([("id", "not in", list(log_before_ids))])
+            self.assertEqual(len(new_logs), 1)
+            for secret in ("PrivateFirst", "PrivateLast", "Secret Street", "BUN-DRY-P0"):
+                self.assertNotIn(secret, new_logs[0].log_data or "")
+
+        # ------------------------------------------------------------------
+        # D1, D2, D3: Row lock skip, shared HTTP 429 cooldown (user send allowed),
+        #             and error isolation between jobs
+        # ------------------------------------------------------------------
+        def test_14_d_separate_jobs_429_shared_cooldown_and_isolation(self):
+            # D2: Setting shared rate_limit_until stops all background jobs cleanly
+            self.cfg.set_rate_limit_until(seconds=60)
+            self.assertTrue(self.cfg.is_rate_limited())
+
+            http_calls = []
+
+            def _track(self_client, order, method, path, payload=None, headers=None):
+                http_calls.append((method, path))
+                return 200, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=_track):
+                self.env["sale.order"].sudo().cron_monta_sync_status(batch_limit=50)
+                self.env["stock.picking"].sudo()._cron_monta_process_pending_pushes()
+                self.env["monta.outbound.import.service"].sudo()._cron_run_outbound_import()
+                self.env["monta.inbound.receipt.service"].sudo()._cron_run_inbound_receipt_sync()
+                self.env["monta.confirmation.retry"].sudo()._cron_process_due_retries()
+                self.cfg.write({"stock_diff_enable": True})
+                self.env["monta.stock.diff"].sudo()._cron_run_nightly_stock_diff()
+
+            self.assertEqual(http_calls, [], "All background jobs must skip cleanly while shared 429 cooldown is active")
+
+            # Manual user send (action_push_to_monta) must NOT be blocked by shared 429 cooldown
+            so_manual = self.env["sale.order"].sudo().create({
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so_manual.with_context(monta_skip_push=True).action_confirm()
+            p_manual = so_manual.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            with patch.object(MontaClient, "request", autospec=True, side_effect=_track):
+                ok = p_manual.action_push_to_monta()
+            self.assertTrue(ok)
+            self.assertTrue(any(m == "POST" for m, _p in http_calls), "Manual user send must not be blocked by 429 cooldown")
+
+            self.cfg.clear_rate_limit_until()
+
+            # D3: Error in outbound import cron does not affect status sync or retry job
+            with patch.object(
+                type(self.env["monta.outbound.import.service"]),
+                "run_outbound_import",
+                side_effect=RuntimeError("Simulated outbound crash"),
+            ), patch.object(MontaClient, "request", autospec=True, side_effect=_track):
+                res_err = self.env["monta.outbound.import.service"].sudo()._cron_run_outbound_import()
+                self.assertEqual(res_err["errors"], 1)
+                # Independent jobs still succeed cleanly
+                self.assertTrue(self.env["sale.order"].sudo().cron_monta_sync_status(batch_limit=10))
+                self.assertEqual(self.env["monta.confirmation.retry"].sudo()._cron_process_due_retries(), 0)
+
+            # D1: Locked delivery row is skipped without incrementing retry attempts
+            Retry = self.env["monta.confirmation.retry"].sudo()
+            r_lock = Retry.create({
+                "picking_id": p_manual.id,
+                "operation_type": "shipment_confirm",
+                "monta_ref": so_manual.name,
+                "state": "pending",
+                "attempt_count": 1,
+            })
+            with patch.object(type(p_manual), "_monta_try_lock_picking_skip_locked", return_value=False):
+                ok_locked = r_lock._execute_single_retry()
+            self.assertFalse(ok_locked)
+            self.assertEqual(r_lock.attempt_count, 1, "Locked delivery must be skipped without incrementing attempts")
 

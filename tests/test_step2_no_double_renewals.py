@@ -322,10 +322,13 @@ class _SimCursor:
         sql_low = " ".join(str(sql).lower().split())
         params = params or ()
         self._last_rows = []
-        if ("for update nowait" in sql_low or "for no key update" in sql_low) and "stock_picking" in sql_low:
+        if ("for update nowait" in sql_low or "for update skip locked" in sql_low or "for no key update" in sql_low) and "stock_picking" in sql_low:
             pid = params[0]
             self._db.row_lock_calls.append(pid)
             if pid in self._db.locked_picking_ids:
+                if "skip locked" in sql_low:
+                    self._last_rows = []
+                    return
                 raise RuntimeError(f"could not obtain lock on row in relation stock_picking (id={pid})")
             rec = self._state.get("stock.picking", {}).get(pid)
             if rec:

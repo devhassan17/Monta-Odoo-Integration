@@ -1636,10 +1636,10 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
                 # Exactly ONE log entry written for the picking batch halt (SO batch had 0 orders)
                 self.assertEqual(len(env.tables["monta.sale.log"]), 1)
                 self.assertIn(str(code), env.tables["monta.sale.log"][0]["name"])
-                # Later parts of cron_monta_sync_status still executed
-                self.assertEqual(env.service_calls["run_outbound_import"], 1)
-                self.assertEqual(env.service_calls["run_inbound_receipt_sync"], 1)
-                self.assertEqual(env.service_calls["process_due_retries"], 1)
+                # Step 11 (Part D): BUN import, inbound receipts, and retries are now separate crons
+                self.assertEqual(env.service_calls["run_outbound_import"], 0)
+                self.assertEqual(env.service_calls["run_inbound_receipt_sync"], 0)
+                self.assertEqual(env.service_calls["process_due_retries"], 0)
 
         # Part B: Timeout and 5xx stay per-order, reset on success, and stop after 5 in a row
         env2 = _SimEnv()
@@ -1679,10 +1679,10 @@ class TestStep1ParcelStatusUnit(unittest.TestCase):
         # #9 and #10 were NOT checked because batch stopped after 5 consecutive transient errors (#4..#8)
         self.assertFalse(picks2[8].monta_last_status_check, "SEQ-9 must not be checked after 5 errors in a row")
         self.assertFalse(picks2[9].monta_last_status_check, "SEQ-10 must not be checked after 5 errors in a row")
-        # Later parts of cron still ran
-        self.assertEqual(env2.service_calls["run_outbound_import"], 1)
-        self.assertEqual(env2.service_calls["run_inbound_receipt_sync"], 1)
-        self.assertEqual(env2.service_calls["process_due_retries"], 1)
+        # Step 11 (Part D): BUN import, inbound receipts, and retries are now separate crons
+        self.assertEqual(env2.service_calls["run_outbound_import"], 0)
+        self.assertEqual(env2.service_calls["run_inbound_receipt_sync"], 0)
+        self.assertEqual(env2.service_calls["process_due_retries"], 0)
 
     # ------------------------------------------------------------------
     # 17. Review Point 6: Not found -> re-check max once per 24h (except new orders <24h),

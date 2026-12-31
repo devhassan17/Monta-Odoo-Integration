@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 from datetime import timedelta
+import threading
 
-from odoo import api, fields, models, _
+from odoo import SUPERUSER_ID, api, fields, models, tools, _
 from odoo.exceptions import ValidationError
 
 from ..utils.html_markup import Markup
@@ -381,6 +382,36 @@ class MontaConfig(models.Model):
     bun_last_sync = fields.Datetime(
         string="Last Successful BUN Sync",
         readonly=True,
+    )
+    bun_round_started_at = fields.Datetime(
+        string="Current BUN Round Start",
+        readonly=True,
+        copy=False,
+        help="Start timestamp of an in-progress multi-run BUN/Portal import round. Becomes bun_last_sync once the round finishes.",
+    )
+    bun_round_created_since = fields.Datetime(
+        string="Current BUN Round Created Since",
+        readonly=True,
+        copy=False,
+        help="Fixed created_since cursor kept stable across runs of the current BUN/Portal import round.",
+    )
+    bun_round_next_page = fields.Integer(
+        string="Current BUN Round Next Page",
+        default=0,
+        readonly=True,
+        copy=False,
+    )
+    bun_round_updated_since_done = fields.Boolean(
+        string="Current BUN Round Updated-Since Done",
+        default=False,
+        readonly=True,
+        copy=False,
+    )
+    rate_limit_until = fields.Datetime(
+        string="Monta HTTP 429 Wait Until (UTC)",
+        readonly=True,
+        copy=False,
+        help="Shared cooldown set when any Monta background job receives HTTP 429. Other background jobs wait until this timestamp; manual user sends are never blocked.",
     )
     bun_first_raw_logged = fields.Boolean(
         string="First Raw BUN Response Logged",
@@ -777,6 +808,137 @@ class MontaConfig(models.Model):
                 "sticky": bool(duplicates),
             },
         }
+
+    # -------------------------
+    # Shared HTTP 429 rate-limit coordination across background jobs
+    # -------------------------
+    _RATE_LIMIT_PARAM_KEY = "monta.rate_limit_until"
+    _RATE_LIMIT_DEFAULT_SECONDS = 30
+    _RATE_LIMIT_MAX_SECONDS = 60
+
+    @api.model
+    def _monta_in_test_mode(self):
+        return (
+            bool(getattr(threading.current_thread(), "testing", False))
+            or bool(self.env.registry.in_test_mode())
+            or bool(tools.config.get("test_enable"))
+            or bool(self.env.context.get("monta_no_commit"))
+        )
+
+    @api.model
+    def set_rate_limit_until(self, seconds=None, until_dt=None):
+        """
+        Save a shared HTTP 429 'wait until' timestamp so all background Monta jobs
+        respect it and stop cleanly until the next run.
+        Never blocks manual user pushes.
+        In production (outside tests), writes via a short dedicated cursor so
+        concurrent jobs see the cooldown immediately.
+        """
+        now = fields.Datetime.now()
+        if until_dt is not None:
+            target = fields.Datetime.from_string(until_dt) if isinstance(until_dt, str) else until_dt
+        else:
+            try:
+                sec = float(seconds) if seconds is not None else float(self._RATE_LIMIT_DEFAULT_SECONDS)
+            except (TypeError, ValueError):
+                sec = float(self._RATE_LIMIT_DEFAULT_SECONDS)
+            sec = max(1.0, min(float(self._RATE_LIMIT_MAX_SECONDS), sec))
+            target = now + timedelta(seconds=sec)
+
+        if not target or target <= now:
+            return False
+
+        target_str = fields.Datetime.to_string(target)
+
+        def _apply(env):
+            ICP = env["ir.config_parameter"].sudo()
+            existing_raw = ICP.get_param(self._RATE_LIMIT_PARAM_KEY)
+            existing_dt = False
+            if existing_raw:
+                try:
+                    existing_dt = fields.Datetime.from_string(existing_raw)
+                except Exception:
+                    existing_dt = False
+            final_dt = max(target, existing_dt) if existing_dt else target
+            final_str = fields.Datetime.to_string(final_dt)
+            ICP.set_param(self._RATE_LIMIT_PARAM_KEY, final_str)
+            cfg = env["monta.config"].sudo().search([], limit=1)
+            if cfg and (not cfg.rate_limit_until or cfg.rate_limit_until < final_dt):
+                cfg.sudo().write({"rate_limit_until": final_dt})
+            return final_dt
+
+        if self._monta_in_test_mode():
+            return _apply(self.env)
+
+        try:
+            with self.env.registry.cursor() as rl_cr:
+                rl_env = api.Environment(rl_cr, SUPERUSER_ID, {})
+                res = _apply(rl_env)
+                rl_cr.commit()
+                return res
+        except Exception:
+            try:
+                with self.env.cr.savepoint():
+                    return _apply(self.env)
+            except Exception:
+                return target
+
+    @api.model
+    def get_rate_limit_until(self, now=None):
+        """Return the shared HTTP 429 wait-until UTC datetime if still in the future, else False."""
+        now = now or fields.Datetime.now()
+        if isinstance(now, str):
+            now = fields.Datetime.from_string(now)
+
+        raw = None
+        if not self._monta_in_test_mode():
+            try:
+                with self.env.registry.cursor() as rl_cr:
+                    rl_cr.execute(
+                        "SELECT value FROM ir_config_parameter WHERE key = %s LIMIT 1",
+                        (self._RATE_LIMIT_PARAM_KEY,),
+                    )
+                    row = rl_cr.fetchone()
+                    raw = row[0] if row else None
+            except Exception:
+                raw = None
+
+        if raw is None:
+            raw = self.env["ir.config_parameter"].sudo().get_param(self._RATE_LIMIT_PARAM_KEY)
+
+        dt = False
+        if raw:
+            try:
+                dt = fields.Datetime.from_string(raw)
+            except Exception:
+                dt = False
+
+        if not dt:
+            cfg = self.sudo().search([], limit=1)
+            if cfg and cfg.rate_limit_until:
+                dt = cfg.rate_limit_until
+
+        if dt and dt > now:
+            return dt
+        return False
+
+    @api.model
+    def is_rate_limited(self, now=None):
+        """Return True iff the shared HTTP 429 cooldown is currently active."""
+        return bool(self.get_rate_limit_until(now=now))
+
+    @api.model
+    def clear_rate_limit_until(self):
+        self.env["ir.config_parameter"].sudo().set_param(self._RATE_LIMIT_PARAM_KEY, "")
+        cfg = self.sudo().search([], limit=1)
+        if cfg and cfg.rate_limit_until:
+            cfg.sudo().write({"rate_limit_until": False})
+        return True
+
+    def action_dry_run_bun_import(self):
+        """Open a read-only dry-run preview of what BUN import would create (works even when bun_import_enable is OFF)."""
+        self.ensure_one()
+        return self.env["monta.outbound.import.service"].sudo().action_open_dry_run_wizard()
 
     def action_run_bun_import_now(self):
         """Manual trigger button in Monta Configuration to run shipped BUN / Portal outbound import."""

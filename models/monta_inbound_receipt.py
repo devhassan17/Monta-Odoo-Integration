@@ -156,6 +156,13 @@ class MontaInboundReceiptService(models.AbstractModel):
         while pages < _MAX_INBOUND_PAGES:
             pages += 1
             st, body = client.request(None, "GET", f"inbounds?sinceid={cursor}")
+            if st == 429:
+                cfg = self.env["monta.config"].sudo().get_singleton()
+                if cfg and callable(getattr(cfg, "set_rate_limit_until", None)):
+                    retry_after = (getattr(client, "last_response_headers", None) or {}).get("Retry-After")
+                    cfg.set_rate_limit_until(seconds=retry_after)
+                _logger.warning("[Monta Inbound] HTTP 429 on GET /inbounds?sinceid=%s; stopping cleanly.", cursor)
+                break
             if not (200 <= st < 300):
                 raise RuntimeError(f"GET /inbounds?sinceid={cursor} failed with HTTP {st}: {body}")
 
@@ -713,6 +720,17 @@ class MontaInboundReceiptService(models.AbstractModel):
         # 5. Apply grouped receipts per open Monta/IN picking (savepoint per picking)
         for pick_id, items in grouped_for_picking.items():
             open_picking, po = picking_po_map[pick_id]
+            # Row lock (FOR UPDATE SKIP LOCKED): if another job is working on this receipt,
+            # leave events as needs_review so the next run picks them up cleanly.
+            if callable(getattr(open_picking, "_monta_try_lock_picking_skip_locked", None)) and not open_picking._monta_try_lock_picking_skip_locked():
+                _logger.info("[Monta Inbound] Receipt %s skipped: locked by another job.", open_picking.name)
+                for it in items:
+                    if it.get("event") and it["event"].exists():
+                        it["event"].sudo().write({
+                            "state": "needs_review",
+                            "note": "Deferred: receipt was locked by another Monta job; will retry next run.",
+                        })
+                continue
             # Adjustment 6: Merge any prior unbooked (needs_review) inbound events on this same
             # waiting receipt so a second batch adds to the first without ever double-counting.
             new_ev_ids = {it["event"].id for it in items if it.get("event")}
@@ -789,6 +807,20 @@ class MontaInboundReceiptService(models.AbstractModel):
                 category="inbound_receipt",
             )
         return summary
+
+    @api.model
+    def _cron_run_inbound_receipt_sync(self):
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if not cfg or not cfg.enabled or not cfg.inbound_receipt_sync_enable:
+            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 0}
+        if callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta Inbound Cron] Skipping run: shared HTTP 429 cooldown is active.")
+            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 0}
+        try:
+            return self.run_inbound_receipt_sync()
+        except Exception:
+            _logger.exception("[Monta Inbound Cron] Inbound receipt sync failed")
+            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 1}
 
 
 class StockMoveMontaInboundGuard(models.Model):

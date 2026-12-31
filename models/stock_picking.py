@@ -401,6 +401,12 @@ class StockPicking(models.Model):
         copy=False,
         index=True,
     )
+    monta_allow_reimport = fields.Boolean(
+        string="Allow Re-Import from Monta",
+        default=False,
+        copy=False,
+        help="Set temporarily by a Monta Admin via 'Import again' on a cancelled BUN/Portal delivery.",
+    )
     monta_eorder_guid = fields.Char(string="Monta Eorder GUID", copy=False, index=True)
     monta_eorder_id = fields.Integer(string="Monta Eorder ID", copy=False, index=True)
 
@@ -629,11 +635,22 @@ class StockPicking(models.Model):
         return super(StockPicking, self.with_context(monta_odoo_auto_assign=True)).action_assign()
 
     def _create_backorder(self):
-        backorders = super(StockPicking, self)._create_backorder()
+        bun_parents = self.filtered(
+            lambda p: getattr(p, "monta_bun_import", False)
+            or (p.sale_id and getattr(p.sale_id, "monta_bun_import", False))
+        )
+        ctx_self = self.with_context(monta_skip_push=True) if bun_parents else self
+        backorders = super(StockPicking, ctx_self)._create_backorder()
         for bo in backorders:
             parent = getattr(bo, "backorder_id", False)
             if not parent:
                 continue
+            is_bun_parent = bool(
+                getattr(parent, "monta_bun_import", False)
+                or (parent.sale_id and getattr(parent.sale_id, "monta_bun_import", False))
+            )
+            if is_bun_parent and not getattr(bo, "monta_bun_import", False):
+                bo.sudo().write({"monta_bun_import": True})
             should_block = bool(
                 self.env.context.get("monta_automated_close")
                 or self.env.context.get("monta_mark_backorder_not_pushable")
@@ -5357,6 +5374,29 @@ class StockPicking(models.Model):
         # Fallback for 4-column legacy mock cursors
         return True, row[0], bool(row[1]), row[2], (self.monta_cancel_state or "none"), row[3]
 
+    def _monta_try_lock_picking_skip_locked(self):
+        """
+        Lock this delivery row with FOR UPDATE SKIP LOCKED inside a savepoint.
+        Returns True if this transaction acquired the lock, False if another job
+        already holds it (caller skips the delivery and lets the next run handle it).
+        """
+        self.ensure_one()
+        if not callable(getattr(self.env.cr, "execute", None)):
+            return True
+        try:
+            with self.env.cr.savepoint():
+                self.env.cr.execute(
+                    "SELECT id FROM stock_picking WHERE id = %s FOR UPDATE SKIP LOCKED",
+                    (self.id,),
+                )
+                return bool(self.env.cr.fetchone())
+        except Exception as exc:
+            _logger.info(
+                "[Monta Row Lock] Picking %s (id=%s) skipped (lock error: %s)",
+                self.name, self.id, exc,
+            )
+            return False
+
     def _monta_acquire_picking_cancel_lock(self, lock_timeout_ms=5000):
         """
         Try to acquire FOR NO KEY UPDATE on this picking with a bounded lock_timeout.
@@ -5913,6 +5953,9 @@ class StockPicking(models.Model):
         """
         cfg = self.env["monta.config"].sudo().get_singleton()
         if not cfg or not cfg.enabled:
+            return 0
+        if callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta Pending Cron] Skipping run: shared HTTP 429 cooldown is active.")
             return 0
 
         cap = min(max(1, int(limit or 50)), 50)
@@ -6581,6 +6624,10 @@ class StockPicking(models.Model):
                 sent_lines=payload.get("Lines"),
             )
             return True
+
+        # Shared HTTP 429 cooldown for background jobs (never blocks manual user sends)
+        if status == 429 and cfg and callable(getattr(cfg, "set_rate_limit_until", None)):
+            cfg.set_rate_limit_until()
 
         # ── Step 5 Smart Error Classification & Tickets (when switch is ON) ────
         if smart_errors:
@@ -7536,6 +7583,13 @@ class StockPicking(models.Model):
     def action_send_renewal_to_monta(self, sale_order=None):
         """Deprecated/Legacy method kept for status button compatibility if needed."""
         return self.with_context(monta_create_delivery=True).action_push_to_monta(sale_order=sale_order)
+
+    def action_monta_bun_import_again(self):
+        """Monta Admins only: re-import a cancelled BUN/Portal delivery when all related deliveries/order are cancelled."""
+        self.ensure_one()
+        return self.env["monta.outbound.import.service"].reimport_cancelled_order(
+            source_record=self,
+        )
 
 
 class StockMoveMontaLotTrack(models.Model):

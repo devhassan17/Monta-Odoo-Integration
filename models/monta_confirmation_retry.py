@@ -250,6 +250,27 @@ class MontaConfirmationRetry(models.Model):
             })
             return True
 
+        # Never push or cancel a Monta-imported (BUN/Portal) delivery back to Monta
+        if self.operation_type in ("outbound_push", "outbound_cancel", "outbound_cancel_verify") and (
+            getattr(picking, "monta_bun_import", False)
+            or (picking.sale_id and getattr(picking.sale_id, "monta_bun_import", False))
+        ):
+            self.sudo().write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+            })
+            return True
+
+        # Row lock (FOR UPDATE SKIP LOCKED): skip without incrementing attempts if another job holds it
+        if callable(getattr(picking, "_monta_try_lock_picking_skip_locked", None)):
+            if not picking._monta_try_lock_picking_skip_locked():
+                _logger.info(
+                    "[Monta Retry] Skipping %s for picking %s (locked by another job).",
+                    self.operation_type, picking.name,
+                )
+                return False
+
         # Post-timeout 404 re-check runs specifically on an ALREADY-CANCELLED picking!
         if self.operation_type == "outbound_cancel_verify":
             try:
@@ -459,12 +480,17 @@ class MontaConfirmationRetry(models.Model):
         return len(due)
 
     @api.model
-    def process_due_retries(self, limit=50, lot_limit=20):
+    def process_due_retries(self, limit=50, lot_limit=20, allow_commit=False):
         """
         Adjustment 2: Process normal retries FIRST (up to ``limit``), then at most
         ``lot_limit`` (20) waiting-for-lot retries in one run so waiting-for-lot
         deliveries can never push out real retries.
         """
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if allow_commit and cfg and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta Retry] Skipping retry cron: shared HTTP 429 cooldown is active.")
+            return 0
+
         now = fields.Datetime.now()
         due_normal = self.sudo().search([
             ("state", "=", "pending"),
@@ -482,13 +508,24 @@ class MontaConfirmationRetry(models.Model):
             ("next_retry_at", "<=", now),
         ], limit=lot_limit, order="next_retry_at asc, id asc")
 
+        can_commit = bool(allow_commit) and not self._monta_in_test_mode()
         resolved = 0
-        for rec in due_normal:
-            if rec._execute_single_retry():
-                resolved += 1
-        for rec in due_lot:
-            if rec._execute_single_retry():
-                resolved += 1
+        for rec in list(due_normal) + list(due_lot):
+            if allow_commit and cfg and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+                _logger.info("[Monta Retry] Stopping retry cron early: shared HTTP 429 cooldown became active.")
+                break
+            try:
+                if rec._execute_single_retry():
+                    resolved += 1
+                if can_commit:
+                    self._monta_commit_cursor()
+            except Exception:
+                _logger.exception("[Monta Retry] Unexpected error on retry id=%s", rec.id)
+                if can_commit:
+                    try:
+                        self.env.cr.rollback()
+                    except Exception:
+                        pass
 
         total = len(due_normal) + len(due_lot)
         if total:
@@ -497,4 +534,14 @@ class MontaConfirmationRetry(models.Model):
                 total, len(due_normal), len(due_lot), resolved,
             )
         return total
+
+    @api.model
+    def _cron_process_due_retries(self, limit=50, lot_limit=20):
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if not cfg or not cfg.enabled:
+            return 0
+        if callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta Retry Cron] Skipping run: shared HTTP 429 cooldown is active.")
+            return 0
+        return self.process_due_retries(limit=limit, lot_limit=lot_limit, allow_commit=True)
 

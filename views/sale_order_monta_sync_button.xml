@@ -7,8 +7,16 @@
       <field name="inherit_id" ref="sale.view_order_form"/>
       <field name="arch" type="xml">
         <xpath expr="//form/header" position="inside">
+          <field name="monta_bun_import" invisible="1"/>
           <field name="monta_can_change_to_home_delivery" invisible="1"/>
           <field name="monta_pickup_shipper_warning" invisible="1"/>
+          <button name="action_monta_bun_import_again"
+                  type="object"
+                  string="Import again"
+                  class="btn-secondary"
+                  groups="base.group_system"
+                  confirm="Re-import this cancelled Monta BUN/Portal order from Monta?"
+                  invisible="not monta_bun_import or state != 'cancel'"/>
           <button name="action_open_change_to_home_delivery_wizard"
                   type="object"
                   string="Change to home delivery"

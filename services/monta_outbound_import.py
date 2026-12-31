@@ -1,26 +1,429 @@
 # -*- coding: utf-8 -*-
 import logging
 import re
+import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import pytz
 
-from odoo import Command, api, fields, models, _
+from odoo import Command, api, fields, models, tools, _
+from odoo.exceptions import AccessError, UserError
 
 from .monta_client import MontaClient
 
 _logger = logging.getLogger(__name__)
 
-_DEFAULT_BUN_START = "2026-12-01 00:00:00"
+# 2026-12-01 00:00:00 Europe/Amsterdam (CET = UTC+1) == 2026-11-30 23:00:00 UTC
+_DEFAULT_BUN_START = "2026-11-30 23:00:00"
 _ORDER_PAGE_SIZE = 30
-_MAX_ORDER_PAGES = 200
+_MAX_ORDER_PAGES_PER_RUN = 20
+_MAX_NEW_ORDERS_PER_RUN = 100
+_DRY_RUN_MAX_PAGES = 3
+_RETRY_AFTER_DEFAULT = 30
+_RETRY_AFTER_MAX = 60
+_FAILURE_ATTENTION_DAYS = 14
+_FAILURE_BACKOFF_MINUTES = (30, 60, 120, 240, 480, 1440)
+
+_PII_KEYS_LOWER = {
+    "consumerdetails",
+    "deliveryaddress",
+    "invoiceaddress",
+    "consumer",
+    "customer",
+    "firstname",
+    "middlename",
+    "lastname",
+    "name",
+    "company",
+    "companyname",
+    "street",
+    "housenumber",
+    "housenumberaddition",
+    "postalcode",
+    "zipcode",
+    "zip",
+    "city",
+    "state",
+    "country",
+    "phonenumber",
+    "phone",
+    "mobile",
+    "emailaddress",
+    "email",
+    "note",
+    "comment",
+    "customercomment",
+    "deliverynote",
+    "address",
+    "addressline1",
+    "addressline2",
+}
+
+
+class MontaOutboundImportFailure(models.Model):
+    _name = "monta.outbound.import.failure"
+    _description = "Failed or Problematic Monta BUN / Portal Outbound Imports"
+    _order = "state asc, last_attempt_at desc, id desc"
+    _rec_name = "webshop_order_id"
+
+    webshop_order_id = fields.Char(
+        string="Monta Order Number",
+        required=True,
+        index=True,
+    )
+    is_bun = fields.Boolean(string="Is Bundles (BUN)", default=True)
+    monta_eorder_guid = fields.Char(string="Monta Eorder GUID", index=True)
+    shipped_at = fields.Datetime(string="Shipped Date")
+
+    failure_kind = fields.Selection(
+        selection=[
+            ("not_created", "Not Created (Retry)"),
+            ("created_with_problem", "Created With Problem"),
+        ],
+        string="Kind",
+        required=True,
+        default="not_created",
+        index=True,
+    )
+    state = fields.Selection(
+        selection=[
+            ("pending", "Pending Retry"),
+            ("needs_attention", "Needs Attention"),
+            ("resolved", "Resolved"),
+        ],
+        string="Status",
+        required=True,
+        default="pending",
+        index=True,
+    )
+
+    sale_order_id = fields.Many2one(
+        "sale.order",
+        string="Sales Order",
+        ondelete="set null",
+        index=True,
+    )
+    picking_id = fields.Many2one(
+        "stock.picking",
+        string="Delivery",
+        ondelete="set null",
+        index=True,
+    )
+
+    attempt_count = fields.Integer(string="Attempts", default=1)
+    first_failed_at = fields.Datetime(
+        string="First Failed At",
+        default=fields.Datetime.now,
+        required=True,
+    )
+    last_attempt_at = fields.Datetime(
+        string="Last Attempt At",
+        default=fields.Datetime.now,
+    )
+    next_retry_at = fields.Datetime(string="Next Retry At", index=True)
+    resolved_at = fields.Datetime(string="Resolved At")
+    last_error = fields.Text(string="Error")
+    alert_sent_14d = fields.Boolean(string="14-Day Alert Sent", default=False)
+
+    @api.model
+    def _compute_next_retry_dt(self, attempts):
+        idx = max(0, min(int(attempts or 1) - 1, len(_FAILURE_BACKOFF_MINUTES) - 1))
+        return fields.Datetime.now() + timedelta(minutes=_FAILURE_BACKOFF_MINUTES[idx])
+
+    @api.model
+    def record_not_created(self, webshop_order_id, error_message, is_bun=True, eorder_guid=False, shipped_at=False):
+        """
+        Record or update a failed BUN/Portal import where NOTHING was created yet.
+        Retries with exponential back-off; after 14 days moves to 'needs_attention'
+        (never deleted) and sends ONE internal alert.
+        """
+        wid = str(webshop_order_id or "").strip()
+        if not wid:
+            return self.browse()
+
+        now = fields.Datetime.now()
+        existing = self.sudo().search([
+            ("webshop_order_id", "=", wid),
+            ("state", "!=", "resolved"),
+        ], limit=1)
+
+        if existing:
+            # Never downgrade a created_with_problem row into not_created
+            if existing.failure_kind == "created_with_problem":
+                existing.sudo().write({
+                    "last_attempt_at": now,
+                    "last_error": error_message or existing.last_error,
+                    "state": "needs_attention",
+                    "next_retry_at": False,
+                })
+                return existing
+
+            new_attempts = int(existing.attempt_count or 0) + 1
+            first_at = existing.first_failed_at or now
+            past_14d = (now - first_at) >= timedelta(days=_FAILURE_ATTENTION_DAYS)
+            vals = {
+                "attempt_count": new_attempts,
+                "last_attempt_at": now,
+                "last_error": error_message,
+                "monta_eorder_guid": eorder_guid or existing.monta_eorder_guid,
+                "shipped_at": shipped_at or existing.shipped_at,
+                "state": "needs_attention" if past_14d else "pending",
+                "next_retry_at": False if past_14d else self._compute_next_retry_dt(new_attempts),
+            }
+            existing.sudo().write(vals)
+            if past_14d and not existing.alert_sent_14d:
+                existing.sudo().write({"alert_sent_14d": True})
+                cfg = self.env["monta.config"].sudo().get_singleton()
+                if cfg:
+                    cfg.notify_alert(
+                        subject=f"Monta BUN/Portal Import Still Failing After {_FAILURE_ATTENTION_DAYS} Days: {wid}",
+                        body_text=(
+                            f"Monta order {wid} has failed to import for more than {_FAILURE_ATTENTION_DAYS} days "
+                            f"({new_attempts} attempts). It remains in 'Failed BUN / Portal Imports' with status "
+                            f"'Needs Attention' for manual review and retry.\nLast error: {error_message}"
+                        ),
+                    )
+            return existing
+
+        return self.sudo().create({
+            "webshop_order_id": wid,
+            "is_bun": bool(is_bun),
+            "monta_eorder_guid": eorder_guid or False,
+            "shipped_at": shipped_at or False,
+            "failure_kind": "not_created",
+            "state": "pending",
+            "attempt_count": 1,
+            "first_failed_at": now,
+            "last_attempt_at": now,
+            "next_retry_at": self._compute_next_retry_dt(1),
+            "last_error": error_message,
+        })
+
+    @api.model
+    def record_created_with_problem(
+        self,
+        webshop_order_id,
+        error_message,
+        is_bun=True,
+        eorder_guid=False,
+        shipped_at=False,
+        sale_order=None,
+        picking=None,
+    ):
+        """
+        Record a BUN/Portal import where the Odoo order/delivery WAS created,
+        but stayed open with a problem (unknown SKU, low stock, waiting for lot).
+        NEVER retried to create a second order; shown immediately as 'Needs Attention'
+        with links to the created Sales Order / Delivery.
+        """
+        wid = str(webshop_order_id or "").strip()
+        if not wid:
+            return self.browse()
+
+        now = fields.Datetime.now()
+        existing = self.sudo().search([
+            ("webshop_order_id", "=", wid),
+            ("state", "!=", "resolved"),
+        ], limit=1)
+
+        vals = {
+            "is_bun": bool(is_bun),
+            "monta_eorder_guid": eorder_guid or (existing.monta_eorder_guid if existing else False),
+            "shipped_at": shipped_at or (existing.shipped_at if existing else False),
+            "failure_kind": "created_with_problem",
+            "state": "needs_attention",
+            "sale_order_id": sale_order.id if sale_order else (existing.sale_order_id.id if existing else False),
+            "picking_id": picking.id if picking else (existing.picking_id.id if existing else False),
+            "last_attempt_at": now,
+            "next_retry_at": False,
+            "last_error": error_message,
+        }
+        if existing:
+            existing.sudo().write(vals)
+            return existing
+
+        vals.update({
+            "webshop_order_id": wid,
+            "attempt_count": 1,
+            "first_failed_at": now,
+        })
+        return self.sudo().create(vals)
+
+    @api.model
+    def mark_resolved(self, webshop_order_id, sale_order=None, picking=None):
+        wid = str(webshop_order_id or "").strip()
+        if not wid:
+            return
+        recs = self.sudo().search([
+            ("webshop_order_id", "=", wid),
+            ("state", "!=", "resolved"),
+        ])
+        if recs:
+            vals = {
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+            }
+            if sale_order:
+                vals["sale_order_id"] = sale_order.id
+            if picking:
+                vals["picking_id"] = picking.id
+            recs.sudo().write(vals)
+
+    def action_retry_now(self):
+        """Manual UI retry button on Failed BUN / Portal Imports."""
+        svc = self.env["monta.outbound.import.service"].sudo()
+        retried = 0
+        resolved = 0
+        skipped_created = 0
+        for rec in self:
+            if rec.state == "resolved":
+                continue
+            if rec.failure_kind == "created_with_problem":
+                if rec.picking_id and rec.picking_id.state == "done":
+                    rec.sudo().write({
+                        "state": "resolved",
+                        "resolved_at": fields.Datetime.now(),
+                        "next_retry_at": False,
+                    })
+                    resolved += 1
+                else:
+                    skipped_created += 1
+                continue
+            retried += 1
+            if svc.retry_failed_order(rec):
+                resolved += 1
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("BUN / Portal Import Retry"),
+                "message": _(
+                    "Retried: %(retried)d | Resolved: %(resolved)d | Already created (fix linked order/delivery): %(skipped)d",
+                    retried=retried,
+                    resolved=resolved,
+                    skipped=skipped_created,
+                ),
+                "type": "warning" if skipped_created else "success",
+                "sticky": bool(skipped_created),
+            },
+        }
 
 
 class MontaOutboundImportService(models.AbstractModel):
     _name = "monta.outbound.import.service"
     _description = "Import Monta-originated shipped outbound orders (BUN & Portal) into Odoo"
+
+    # ------------------------------------------------------------------
+    # Test mode, commit, sleep & PII sanitization helpers
+    # ------------------------------------------------------------------
+    @api.model
+    def _monta_in_test_mode(self):
+        return (
+            bool(getattr(threading.current_thread(), "testing", False))
+            or bool(self.env.registry.in_test_mode())
+            or bool(tools.config.get("test_enable"))
+            or bool(self.env.context.get("monta_no_commit"))
+        )
+
+    @api.model
+    def _monta_commit_cursor(self):
+        self.env.cr.commit()
+
+    @api.model
+    def _sleep(self, seconds):
+        """Only place that sleeps on HTTP 429; tests mock this method."""
+        if seconds and seconds > 0:
+            time.sleep(seconds)
+
+    @api.model
+    def _retry_after_seconds(self, headers):
+        raw = None
+        if isinstance(headers, dict):
+            raw = headers.get("Retry-After") or headers.get("retry-after")
+        seconds = None
+        if isinstance(raw, (str, bytes, int, float)) and not isinstance(raw, bool):
+            txt = raw.decode() if isinstance(raw, bytes) else str(raw)
+            txt = txt.strip()
+            try:
+                seconds = float(txt)
+            except ValueError:
+                try:
+                    when = parsedate_to_datetime(txt)
+                    seconds = when.timestamp() - time.time()
+                except Exception:
+                    seconds = None
+        if seconds is None:
+            seconds = _RETRY_AFTER_DEFAULT
+        return max(1.0, min(float(_RETRY_AFTER_MAX), float(seconds)))
+
+    @api.model
+    def _sanitize_order_payload_for_log(self, data, max_orders=3):
+        """
+        Strip all customer personal data (names, addresses, emails, phones, notes)
+        before saving any Monta outbound payload into monta.sale.log.
+        """
+        def _clean(obj, depth=0):
+            if depth > 6:
+                return "..."
+            if isinstance(obj, dict):
+                out = {}
+                for k, v in obj.items():
+                    kl = str(k or "").strip().lower()
+                    if kl in _PII_KEYS_LOWER:
+                        continue
+                    if kl in ("orders", "items") and isinstance(v, list):
+                        out[f"{k}_count"] = len(v)
+                        out[k] = [_clean(item, depth + 1) for item in v[:max_orders]]
+                    else:
+                        out[k] = _clean(v, depth + 1)
+                return out
+            if isinstance(obj, list):
+                return [_clean(item, depth + 1) for item in obj[:max_orders]]
+            return obj
+
+        return _clean(data, depth=0)
+
+    @api.model
+    def _request_get_with_429_retry(self, cfg, client, path, wait_on_rate_limit=False):
+        """
+        Execute GET via MontaClient with HTTP 429 handling:
+          - Always writes shared rate_limit_until on monta.config so other jobs respect it.
+          - When wait_on_rate_limit=True: waits Retry-After (30s default, max 60s) and retries once.
+          - Returns (status_code, body, rate_limited_bool).
+        """
+        st, body = client.request(None, "GET", path)
+        if st == 429:
+            wait_s = self._retry_after_seconds(getattr(client, "last_response_headers", None))
+            if cfg and callable(getattr(cfg, "set_rate_limit_until", None)):
+                cfg.set_rate_limit_until(seconds=wait_s)
+            if wait_on_rate_limit:
+                _logger.warning("[Monta Outbound] HTTP 429 on GET /%s; waiting %.0fs and retrying once.", path, wait_s)
+                self._sleep(wait_s)
+                st, body = client.request(None, "GET", path)
+                if st == 429:
+                    wait_s2 = self._retry_after_seconds(getattr(client, "last_response_headers", None))
+                    if cfg and callable(getattr(cfg, "set_rate_limit_until", None)):
+                        cfg.set_rate_limit_until(seconds=wait_s2)
+                    return st, body, True
+                return st, body, False
+            return st, body, True
+        return st, body, False
+
+    @api.model
+    def _try_lock_webshop_order_id(self, webshop_id):
+        """Acquire a transaction-scoped advisory lock per Monta order number."""
+        wid = str(webshop_id or "").strip().lower()
+        if not wid:
+            return True
+        Picking = self.env["stock.picking"]
+        if callable(getattr(Picking, "_monta_try_advisory_xact_lock", None)):
+            return bool(Picking._monta_try_advisory_xact_lock("monta_bun_import", wid))
+        return True
 
     # ------------------------------------------------------------------
     # Datetime helpers
@@ -42,7 +445,6 @@ class MontaOutboundImportService(models.AbstractModel):
         try:
             dt = datetime.fromisoformat(s)
         except Exception:
-            # Fallback for space-separated or fractional formats
             s_clean = s.split(".")[0].replace("T", " ")
             try:
                 dt = datetime.strptime(s_clean[:19], "%Y-%m-%d %H:%M:%S")
@@ -62,7 +464,7 @@ class MontaOutboundImportService(models.AbstractModel):
     def _to_monta_iso_param(self, utc_naive_dt, warehouse_tz_name="Europe/Amsterdam"):
         """Format an Odoo naive UTC datetime as ISO-8601 in Monta's warehouse timezone."""
         if not utc_naive_dt:
-            utc_naive_dt = datetime(2026, 12, 1, 0, 0, 0)
+            utc_naive_dt = fields.Datetime.from_string(_DEFAULT_BUN_START)
         aware_utc = utc_naive_dt.replace(tzinfo=timezone.utc)
         try:
             wh_tz = pytz.timezone(warehouse_tz_name or "Europe/Amsterdam")
@@ -75,7 +477,7 @@ class MontaOutboundImportService(models.AbstractModel):
     # Validation of required settings
     # ------------------------------------------------------------------
     @api.model
-    def _validate_settings(self, cfg):
+    def _validate_settings(self, cfg, for_dry_run=False):
         """
         Verify required settings are populated on monta.config.
         Returns (is_valid, missing_field_labels).
@@ -86,7 +488,7 @@ class MontaOutboundImportService(models.AbstractModel):
         if not cfg.bun_location_id:
             missing.append("BUN / Monta Source Stock Location (e.g. Monta/Stock)")
 
-        if cfg.bun_import_enable:
+        if cfg.bun_import_enable or for_dry_run:
             if not cfg.bun_partner_id:
                 missing.append("Bundles Partner")
             if cfg.bun_booking_mode == "sale_order_per_bun":
@@ -128,97 +530,126 @@ class MontaOutboundImportService(models.AbstractModel):
         return orders
 
     @api.model
-    def _fetch_shipped_orders_since(self, cfg, client, since_dt, start_dt):
+    def _fetch_updated_since_orders(self, cfg, client, since_dt, start_dt, wait_on_rate_limit=False, log_first_raw=True):
         """
-        Fetch shipped orders from Monta API v6 since ``since_dt`` using:
-          1. GET /order/updated_since/{updatedSince}?status=NonDeleted&shippedStatusOnly=true
-          2. Paginated GET /order?created_since={lookback}&page={0..N}&page_size=30
-        Deduplicates by WebshopOrderId and logs the raw payload on the first run.
+        Fetch GET /order/updated_since/{updatedSince}?status=NonDeleted&shippedStatusOnly=true.
+        Returns (orders_list, ok_bool, rate_limited_bool, error_or_None).
         """
         Log = self.env["monta.sale.log"].sudo()
         tz_name = (cfg.warehouse_tz or "Europe/Amsterdam").strip()
-
-        # Overlap 2 hours when incrementally syncing to guard against clock drift
         query_since = max(start_dt, since_dt - timedelta(hours=2)) if cfg.bun_last_sync else start_dt
         since_iso = self._to_monta_iso_param(query_since, tz_name)
 
-        by_webshop_id = {}
-        first_raw_logged = bool(cfg.bun_first_raw_logged)
-
-        # 1. /order/updated_since/{updatedSince}
         upd_path = f"order/updated_since/{quote(since_iso)}?status=NonDeleted&shippedStatusOnly=true"
-        st_upd, body_upd = client.request(None, "GET", upd_path)
-        if not first_raw_logged:
+        st_upd, body_upd, rate_limited = self._request_get_with_429_retry(
+            cfg, client, upd_path, wait_on_rate_limit=wait_on_rate_limit
+        )
+
+        if log_first_raw and not cfg.bun_first_raw_logged:
+            sanitized_preview = self._sanitize_order_payload_for_log(body_upd, max_orders=3)
             Log.log_event(
                 name="Monta Outbound Import - First Raw API Response (/order/updated_since)",
-                payload={"status": st_upd, "path": upd_path, "body_preview": body_upd},
+                payload={"status": st_upd, "path": upd_path, "body_preview": sanitized_preview},
                 level="info" if 200 <= st_upd < 300 else "error",
                 category="bun_import",
             )
             cfg.sudo().write({"bun_first_raw_logged": True})
-            first_raw_logged = True
 
+        if rate_limited:
+            return [], False, True, f"GET /{upd_path} rate limited (HTTP 429)"
         if 200 <= st_upd < 300:
-            for ord_obj in self._unwrap_order_list(body_upd):
-                wid = str(ord_obj.get("WebshopOrderId") or "").strip()
-                if wid:
-                    by_webshop_id[wid] = ord_obj
-        elif st_upd not in (404,):
-            raise RuntimeError(f"GET /{upd_path} failed with HTTP {st_upd}: {body_upd}")
+            return self._unwrap_order_list(body_upd), True, False, None
+        if st_upd == 404:
+            return [], True, False, None
+        return [], False, False, f"GET /{upd_path} failed with HTTP {st_upd}"
 
-        # 2. Paginated GET /order?created_since=...&page=...&page_size=30
-        # Monta docs note /order/updated_since may omit some status transitions,
-        # so we also page through /order created within a safe lookback window.
+    @api.model
+    def _fetch_order_page(self, cfg, client, created_since_dt, page, wait_on_rate_limit=False):
+        """
+        Fetch one page of GET /order?created_since=...&page=<page>&page_size=30.
+        Returns (orders_list, ok_bool, rate_limited_bool, error_or_None).
+        """
+        tz_name = (cfg.warehouse_tz or "Europe/Amsterdam").strip()
+        created_iso = self._to_monta_iso_param(created_since_dt, tz_name)
+        list_path = (
+            f"order?created_since={quote(created_iso)}"
+            f"&page={int(page)}&page_size={_ORDER_PAGE_SIZE}"
+        )
+        st_page, body_page, rate_limited = self._request_get_with_429_retry(
+            cfg, client, list_path, wait_on_rate_limit=wait_on_rate_limit
+        )
+        if rate_limited:
+            return [], False, True, f"GET /{list_path} rate limited (HTTP 429)"
+        if not (200 <= st_page < 300):
+            return [], False, False, f"GET /{list_path} failed with HTTP {st_page}"
+        return self._unwrap_order_list(body_page), True, False, None
+
+    @api.model
+    def _fetch_shipped_orders_since(self, cfg, client, since_dt, start_dt, max_pages=None, wait_on_rate_limit=False):
+        """
+        Helper retained for callers that want a bounded fetch with completeness info.
+        Returns (orders_list, is_complete_bool).
+        """
+        page_cap = int(max_pages or _MAX_ORDER_PAGES_PER_RUN)
+        by_webshop_id = {}
+        is_complete = True
+
+        upd_orders, ok_upd, _rl, _err = self._fetch_updated_since_orders(
+            cfg, client, since_dt, start_dt, wait_on_rate_limit=wait_on_rate_limit
+        )
+        if not ok_upd:
+            is_complete = False
+        for ord_obj in upd_orders:
+            wid = str(ord_obj.get("WebshopOrderId") or "").strip()
+            if wid:
+                by_webshop_id[wid] = ord_obj
+
+        query_since = max(start_dt, since_dt - timedelta(hours=2)) if cfg.bun_last_sync else start_dt
         created_lookback = min(query_since, since_dt - timedelta(days=14))
-        # Do not scan months before start_dt - 14 days
         min_created = start_dt - timedelta(days=14)
         if created_lookback < min_created:
             created_lookback = min_created
-        created_iso = self._to_monta_iso_param(created_lookback, tz_name)
 
         page = 0
-        while page < _MAX_ORDER_PAGES:
-            list_path = (
-                f"order?created_since={quote(created_iso)}"
-                f"&page={page}&page_size={_ORDER_PAGE_SIZE}"
+        while page < page_cap:
+            rows, ok_page, _rl_p, _err_p = self._fetch_order_page(
+                cfg, client, created_lookback, page, wait_on_rate_limit=wait_on_rate_limit
             )
-            st_page, body_page = client.request(None, "GET", list_path)
-            if not (200 <= st_page < 300):
-                if page == 0 and not by_webshop_id:
-                    raise RuntimeError(f"GET /{list_path} failed with HTTP {st_page}: {body_page}")
+            if not ok_page:
+                is_complete = False
                 break
-
-            rows = self._unwrap_order_list(body_page)
             if not rows:
                 break
-
             for ord_obj in rows:
                 wid = str(ord_obj.get("WebshopOrderId") or "").strip()
                 if wid and wid not in by_webshop_id:
                     by_webshop_id[wid] = ord_obj
-
             if len(rows) < _ORDER_PAGE_SIZE:
                 break
             page += 1
+        else:
+            # Hit page_cap while the last page was still full -> more pages exist
+            is_complete = False
 
-        return list(by_webshop_id.values())
+        return list(by_webshop_id.values()), is_complete
 
     @api.model
-    def extract_shipped_sku_quantities(self, client, order_dict):
+    def extract_shipped_sku_quantities(self, client, order_dict, cfg=None, wait_on_rate_limit=False):
         """
         Determine exact shipped quantities per SKU for a shipped Monta Order:
           1. Query GET /order/{webshoporderid}/colli (ShippedOrder schema) and sum
              ShippedProduct[].{Sku, Quantity} from ShippedBoxesOnPallets + ShippedBoxesNotOnPallets
              (or ShippedPallets[*].ShippedBoxes fallback).
-          2. Fallback to Order.Lines[].{Sku, OrderedQuantity} excluding IsFlyer/Backorder,
-             subtracting any deleted lines from GET /order/{webshoporderid}/linesdeleted.
+          2. Fallback to Order.Lines[].{Sku, OrderedQuantity} excluding IsFlyer/Backorder.
         Returns dict ``{sku: float_qty}``.
         """
         wid = str(order_dict.get("WebshopOrderId") or "").strip()
         sku_qty = defaultdict(float)
 
         if wid:
-            st_colli, body_colli = client.request(None, "GET", f"order/{quote(wid, safe='')}/colli")
+            st_colli, body_colli, _rl = self._request_get_with_429_retry(
+                cfg, client, f"order/{quote(wid, safe='')}/colli", wait_on_rate_limit=wait_on_rate_limit
+            )
             if 200 <= st_colli < 300 and isinstance(body_colli, dict):
                 boxes = []
                 on_pallets = body_colli.get("ShippedBoxesOnPallets") or []
@@ -248,10 +679,12 @@ class MontaOutboundImportService(models.AbstractModel):
         if sku_qty:
             return dict(sku_qty)
 
-        # Fallback: Order.Lines minus /linesdeleted
+        # Fallback: Order.Lines
         lines = order_dict.get("Lines")
         if lines is None and wid:
-            st_full, body_full = client.request(None, "GET", f"order/{quote(wid, safe='')}")
+            st_full, body_full, _rl2 = self._request_get_with_429_retry(
+                cfg, client, f"order/{quote(wid, safe='')}", wait_on_rate_limit=wait_on_rate_limit
+            )
             if 200 <= st_full < 300 and isinstance(body_full, dict):
                 full_ord = body_full.get("Order") if isinstance(body_full.get("Order"), dict) else body_full
                 lines = full_ord.get("Lines") or []
@@ -305,35 +738,71 @@ class MontaOutboundImportService(models.AbstractModel):
 
     @api.model
     def _is_already_imported(self, cfg, webshop_id, eorder_guid, is_bun=True):
-        """Strict idempotency guard across both SaleOrder and StockPicking."""
+        """
+        Strict idempotency guard across both SaleOrder and StockPicking.
+        A cancelled import STAYS 'already imported' unless a Monta Admin
+        explicitly allowed re-import (monta_allow_reimport=True).
+        """
         SaleOrder = self.env["sale.order"].sudo()
         Picking = self.env["stock.picking"].sudo()
         company = cfg.bun_company_id
+
+        blocking_tail = ["|", ("state", "!=", "cancel"), ("monta_allow_reimport", "=", False)]
 
         if is_bun and cfg.bun_partner_id:
             so_domain = [
                 ("company_id", "=", company.id),
                 ("client_order_ref", "=", webshop_id),
                 ("partner_id", "=", cfg.bun_partner_id.id),
-                ("state", "!=", "cancel"),
-            ]
+            ] + blocking_tail
             if SaleOrder.search(so_domain, limit=1):
                 return True
 
         if eorder_guid:
-            if SaleOrder.search([("monta_eorder_guid", "=", eorder_guid), ("state", "!=", "cancel")], limit=1):
+            if SaleOrder.search([("monta_eorder_guid", "=", eorder_guid)] + blocking_tail, limit=1):
                 return True
-            if Picking.search([("monta_eorder_guid", "=", eorder_guid), ("state", "!=", "cancel")], limit=1):
+            if Picking.search([("monta_eorder_guid", "=", eorder_guid)] + blocking_tail, limit=1):
                 return True
 
         if Picking.search([
             ("monta_bun_import", "=", True),
             ("monta_webshop_order_id", "=", webshop_id),
-            ("state", "!=", "cancel"),
-        ], limit=1):
+        ] + blocking_tail, limit=1):
             return True
 
         return False
+
+    @api.model
+    def _reset_allow_reimport_flags(self, cfg, webshop_id, eorder_guid=False):
+        """Reset monta_allow_reimport back to False on cancelled records after a successful import."""
+        SaleOrder = self.env["sale.order"].sudo()
+        Picking = self.env["stock.picking"].sudo()
+
+        so_domain = [
+            ("state", "=", "cancel"),
+            ("monta_allow_reimport", "=", True),
+            ("monta_bun_import", "=", True),
+        ]
+        if eorder_guid:
+            so_domain += ["|", ("client_order_ref", "=", webshop_id), ("monta_eorder_guid", "=", eorder_guid)]
+        else:
+            so_domain += [("client_order_ref", "=", webshop_id)]
+        old_sos = SaleOrder.search(so_domain)
+        if old_sos:
+            old_sos.with_context(skip_monta_write_hook=True).write({"monta_allow_reimport": False})
+
+        pk_domain = [
+            ("state", "=", "cancel"),
+            ("monta_allow_reimport", "=", True),
+            ("monta_bun_import", "=", True),
+        ]
+        if eorder_guid:
+            pk_domain += ["|", ("monta_webshop_order_id", "=", webshop_id), ("monta_eorder_guid", "=", eorder_guid)]
+        else:
+            pk_domain += [("monta_webshop_order_id", "=", webshop_id)]
+        old_pks = Picking.search(pk_domain)
+        if old_pks:
+            old_pks.write({"monta_allow_reimport": False})
 
     # ------------------------------------------------------------------
     # Stock check, validation & backdating on Location 224
@@ -379,11 +848,7 @@ class MontaOutboundImportService(models.AbstractModel):
         Returns ``(validated_bool, error_or_None)``.
         """
         Log = self.env["monta.sale.log"].sudo()
-        dest_loc = picking.location_dest_id or self.env.ref(
-            "stock.stock_location_customers", raise_if_not_found=False
-        )
 
-        # Ensure picking and all moves pull strictly from src_location (location 224)
         picking.sudo().write({
             "location_id": src_location.id,
             "scheduled_date": shipped_dt,
@@ -482,7 +947,6 @@ class MontaOutboundImportService(models.AbstractModel):
             monta_automated_close=True,
         ).button_validate()
 
-        # Adjustment 8: Never auto-confirm expired lots or unexpected wizards
         if picking.state != "done":
             picking._monta_handle_validation_not_done(
                 res,
@@ -496,7 +960,6 @@ class MontaOutboundImportService(models.AbstractModel):
             )
             return False, None
 
-        # Odoo 18 _action_done() stamps fields.Datetime.now(); backdate to Monta's shipped_dt
         picking._monta_backdate_done_picking(shipped_dt)
         picking._monta_record_lot_source_on_done()
         picking._monta_clear_waiting_for_lot()
@@ -557,7 +1020,6 @@ class MontaOutboundImportService(models.AbstractModel):
                 has_unknown_sku = True
                 continue
 
-            # Let Odoo's pricelist compute price_unit (do NOT hard-code price_unit)
             line_vals = {
                 "order_id": so.id,
                 "product_id": prod.id,
@@ -583,17 +1045,16 @@ class MontaOutboundImportService(models.AbstractModel):
 
         # Confirm SO (picking push-back is blocked by monta_bun_import=True)
         so.with_context(skip_monta_write_hook=True, monta_skip_push=True).action_confirm()
-        # Preserve shipped_dt on date_order in case action_confirm overwrote date_order with now()
         so.with_context(skip_monta_write_hook=True).write({"date_order": shipped_dt})
 
         pickings = so.picking_ids.filtered(
             lambda p: p.picking_type_code == "outgoing" and p.state != "cancel"
         )
         if not pickings and not has_unknown_sku:
-            # Safety net if all mapped products were non-stockable
-            return so, True, None
+            return so, self.env["stock.picking"], True, None
 
         any_error = None
+        first_picking = pickings[:1]
         for picking in pickings:
             pick_update = {
                 "origin": f"BUN {wid}",
@@ -622,7 +1083,7 @@ class MontaOutboundImportService(models.AbstractModel):
         if has_unknown_sku and not any_error:
             any_error = f"Order {wid} had unmapped/ambiguous SKU(s); delivery left open."
 
-        return so, (any_error is None), any_error
+        return so, first_picking, (any_error is None), any_error
 
     # ------------------------------------------------------------------
     # Booking Mode B & Portal Orders: Standalone Picking (+ optional Monthly SO link)
@@ -694,7 +1155,6 @@ class MontaOutboundImportService(models.AbstractModel):
 
             sale_line_id = False
             if monthly_so:
-                # Link onto monthly Bundles SO without triggering a second stock picking
                 existing_line = monthly_so.order_line.filtered(
                     lambda l: l.product_id.id == prod.id and not l.display_type
                 )[:1]
@@ -748,7 +1208,7 @@ class MontaOutboundImportService(models.AbstractModel):
 
         if not move_commands:
             err = f"Order {wid}: zero mapped stock moves created (all SKUs unmapped)."
-            return self.env["stock.picking"], False, err
+            return monthly_so, self.env["stock.picking"], False, err
 
         origin_label = f"BUN {wid}" if is_bun else f"Monta Portal {wid}"
         picking = Picking.with_context(monta_skip_push=True).create({
@@ -779,18 +1239,650 @@ class MontaOutboundImportService(models.AbstractModel):
             auto_validate=auto_val,
             sale_order=monthly_so or None,
         )
-        return picking, (err is None), err
+        return monthly_so, picking, (err is None), err
 
     # ------------------------------------------------------------------
-    # Public entry point (cron + manual button)
+    # Single-order atomic import (advisory lock + re-check + failure tracking)
     # ------------------------------------------------------------------
     @api.model
-    def run_outbound_import(self):
+    def _import_single_order_locked(
+        self,
+        cfg,
+        client,
+        ord_dict,
+        shipped_dt,
+        is_bun,
+        wait_on_rate_limit=False,
+    ):
+        """
+        Import a single shipped Monta order inside a savepoint under a per-order
+        advisory lock, re-checking _is_already_imported AFTER acquiring the lock.
+        Returns dict:
+          {
+            "outcome": "created" | "skipped_existing" | "skipped_locked" | "error",
+            "sale_order": sale.order,
+            "picking": stock.picking,
+            "had_problem": bool,
+            "error": str or None,
+          }
+        """
+        Log = self.env["monta.sale.log"].sudo()
+        Failure = self.env["monta.outbound.import.failure"].sudo()
+
+        wid = str(ord_dict.get("WebshopOrderId") or "").strip()
+        guid = str(ord_dict.get("MontaEorderGuid") or "").strip() or False
+
+        if not self._try_lock_webshop_order_id(wid):
+            _logger.info("[Monta Outbound] Order %s skipped: concurrent import holds lock.", wid)
+            return {"outcome": "skipped_locked", "sale_order": self.env["sale.order"], "picking": self.env["stock.picking"], "had_problem": False, "error": None}
+
+        # Re-check strictly AFTER acquiring the per-order lock
+        if self._is_already_imported(cfg, wid, guid, is_bun=is_bun):
+            Failure.mark_resolved(wid)
+            return {"outcome": "skipped_existing", "sale_order": self.env["sale.order"], "picking": self.env["stock.picking"], "had_problem": False, "error": None}
+
+        try:
+            with self.env.cr.savepoint():
+                sku_qty = self.extract_shipped_sku_quantities(
+                    client, ord_dict, cfg=cfg, wait_on_rate_limit=wait_on_rate_limit
+                )
+                if not sku_qty:
+                    err_msg = f"Order {wid}: empty shipped lines returned by Monta."
+                    Log.log_event(
+                        name=f"Monta Outbound Import [{wid}] - Empty Shipped Lines",
+                        payload={
+                            "webshop_order_id": wid,
+                            "order": self._sanitize_order_payload_for_log(ord_dict, max_orders=1),
+                        },
+                        level="error",
+                        category="bun_import",
+                    )
+                    Failure.record_not_created(
+                        webshop_order_id=wid,
+                        error_message=err_msg,
+                        is_bun=is_bun,
+                        eorder_guid=guid,
+                        shipped_at=shipped_dt,
+                    )
+                    return {"outcome": "error", "sale_order": self.env["sale.order"], "picking": self.env["stock.picking"], "had_problem": True, "error": err_msg}
+
+                if is_bun and cfg.bun_booking_mode == "sale_order_per_bun":
+                    so, picking, ok, err = self._import_bun_as_sale_order(cfg, ord_dict, sku_qty, shipped_dt)
+                    created_any = bool(so)
+                else:
+                    so, picking, ok, err = self._import_as_standalone_picking(
+                        cfg, ord_dict, sku_qty, shipped_dt, is_bun=is_bun
+                    )
+                    created_any = bool(picking)
+
+                if not created_any:
+                    Failure.record_not_created(
+                        webshop_order_id=wid,
+                        error_message=err or f"Order {wid}: nothing created.",
+                        is_bun=is_bun,
+                        eorder_guid=guid,
+                        shipped_at=shipped_dt,
+                    )
+                    return {"outcome": "error", "sale_order": self.env["sale.order"], "picking": self.env["stock.picking"], "had_problem": True, "error": err}
+
+                # Successful creation -> clear any monta_allow_reimport flag on old cancelled records
+                self._reset_allow_reimport_flags(cfg, wid, eorder_guid=guid)
+
+                waiting_for_lot = bool(picking and getattr(picking, "monta_waiting_for_lot", False))
+                if not ok or err or waiting_for_lot:
+                    prob_msg = err or (
+                        picking.monta_waiting_lot_message
+                        if waiting_for_lot and getattr(picking, "monta_waiting_lot_message", False)
+                        else f"Order {wid} created but delivery {picking.name if picking else ''} needs attention."
+                    )
+                    Failure.record_created_with_problem(
+                        webshop_order_id=wid,
+                        error_message=prob_msg,
+                        is_bun=is_bun,
+                        eorder_guid=guid,
+                        shipped_at=shipped_dt,
+                        sale_order=so if so else None,
+                        picking=picking if picking else None,
+                    )
+                else:
+                    Failure.mark_resolved(wid, sale_order=so if so else None, picking=picking if picking else None)
+
+                return {
+                    "outcome": "created",
+                    "sale_order": so,
+                    "picking": picking,
+                    "had_problem": bool(not ok or err),
+                    "error": err,
+                }
+        except Exception as exc:
+            _logger.exception("[Monta BUN Import] Failed importing %s", wid)
+            err_txt = str(exc)
+            Log.log_event(
+                name=f"Monta Outbound Import Exception [{wid}]",
+                payload={"webshop_order_id": wid, "error": err_txt},
+                level="error",
+                category="bun_import",
+            )
+            Failure.record_not_created(
+                webshop_order_id=wid,
+                error_message=err_txt,
+                is_bun=is_bun,
+                eorder_guid=guid,
+                shipped_at=shipped_dt,
+            )
+            return {"outcome": "error", "sale_order": self.env["sale.order"], "picking": self.env["stock.picking"], "had_problem": True, "error": err_txt}
+
+    # ------------------------------------------------------------------
+    # Retry failed 'not_created' orders & re-import cancelled orders
+    # ------------------------------------------------------------------
+    @api.model
+    def retry_failed_order(self, failure_rec, wait_on_rate_limit=False):
+        """
+        Retry one 'not_created' monta.outbound.import.failure directly via GET /order/<wid>.
+        Always calls _is_already_imported first. Never duplicates 'created_with_problem'.
+        Returns True if resolved/imported, False otherwise.
+        """
+        if not failure_rec or failure_rec.state == "resolved":
+            return True
+        if failure_rec.failure_kind == "created_with_problem":
+            if failure_rec.picking_id and failure_rec.picking_id.state == "done":
+                failure_rec.sudo().write({
+                    "state": "resolved",
+                    "resolved_at": fields.Datetime.now(),
+                    "next_retry_at": False,
+                })
+                return True
+            return False
+
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if not cfg or not cfg.enabled:
+            return False
+        ok_settings, _missing = self._validate_settings(cfg)
+        if not ok_settings:
+            return False
+
+        wid = (failure_rec.webshop_order_id or "").strip()
+        if not wid:
+            return False
+
+        # ALWAYS call _is_already_imported before every retry
+        if self._is_already_imported(cfg, wid, failure_rec.monta_eorder_guid, is_bun=failure_rec.is_bun):
+            failure_rec.sudo().write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+            })
+            return True
+
+        client = MontaClient(self.env, company=cfg.bun_company_id)
+        st, body, rate_limited = self._request_get_with_429_retry(
+            cfg, client, f"order/{quote(wid, safe='')}", wait_on_rate_limit=wait_on_rate_limit
+        )
+        if rate_limited:
+            return False
+        if not (200 <= st < 300) or not isinstance(body, dict):
+            self.env["monta.outbound.import.failure"].sudo().record_not_created(
+                webshop_order_id=wid,
+                error_message=f"Retry GET /order/{wid} returned HTTP {st}",
+                is_bun=failure_rec.is_bun,
+                eorder_guid=failure_rec.monta_eorder_guid,
+                shipped_at=failure_rec.shipped_at,
+            )
+            return False
+
+        ord_dict = body.get("Order") if isinstance(body.get("Order"), dict) else body
+        if ord_dict.get("Deleted"):
+            failure_rec.sudo().write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+                "last_error": "Order deleted in Monta.",
+            })
+            return True
+
+        tz_name = (cfg.warehouse_tz or "Europe/Amsterdam").strip()
+        start_dt = cfg.bun_start_date or fields.Datetime.from_string(_DEFAULT_BUN_START)
+        shipped_raw = ord_dict.get("Shipped") or ord_dict.get("ShippedDate")
+        shipped_dt = self._parse_monta_dt_to_utc_naive(shipped_raw, tz_name) or failure_rec.shipped_at
+        if not shipped_dt or shipped_dt < start_dt:
+            failure_rec.sudo().write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+                "last_error": "Order not shipped or before BUN start date.",
+            })
+            return True
+
+        res = self._import_single_order_locked(
+            cfg=cfg,
+            client=client,
+            ord_dict=ord_dict,
+            shipped_dt=shipped_dt,
+            is_bun=failure_rec.is_bun,
+            wait_on_rate_limit=wait_on_rate_limit,
+        )
+        return res["outcome"] in ("created", "skipped_existing")
+
+    @api.model
+    def reimport_cancelled_order(self, source_record):
+        """
+        Monta Admins only: re-import a cancelled BUN/Portal order or delivery.
+        Allowed ONLY when the order AND ALL its deliveries are cancelled.
+        If any delivery is done (or open), raises a clear UserError.
+        After successful import, resets monta_allow_reimport back to False.
+        """
+        if not (self.env.is_superuser() or self.env.user.has_group("base.group_system")):
+            raise AccessError(_("Only Monta Administrators can re-import a cancelled BUN/Portal order."))
+
+        if not source_record or len(source_record) != 1:
+            raise UserError(_("Please select a single cancelled BUN/Portal order or delivery."))
+
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        ok_settings, missing = self._validate_settings(cfg, for_dry_run=True)
+        if not ok_settings:
+            raise UserError(_("Missing Monta BUN settings: %s") % ", ".join(missing))
+
+        if not getattr(source_record, "monta_bun_import", False):
+            raise UserError(_("Only Monta-imported (BUN/Portal) orders can be re-imported here."))
+
+        SaleOrder = self.env["sale.order"].sudo()
+        Picking = self.env["stock.picking"].sudo()
+
+        if source_record._name == "sale.order":
+            so = source_record
+            if so.state != "cancel":
+                raise UserError(_("Order %s is not cancelled. Only cancelled orders can be imported again.") % so.name)
+            wid = (so.client_order_ref or so.monta_order_id or "").strip()
+            guid = (so.monta_eorder_guid or "").strip() or False
+            related_pickings = so.picking_ids
+            related_sos = so
+        elif source_record._name == "stock.picking":
+            pk = source_record
+            if pk.state != "cancel":
+                raise UserError(_("Delivery %s is not cancelled. Only cancelled deliveries can be imported again.") % pk.name)
+            wid = (pk.monta_webshop_order_id or "").strip()
+            guid = (pk.monta_eorder_guid or "").strip() or False
+            so = pk.sale_id if (pk.sale_id and pk.sale_id.monta_bun_import) else SaleOrder.browse()
+            related_sos = so
+            related_pickings = (so.picking_ids | pk) if so else pk
+        else:
+            raise UserError(_("Unsupported record type for BUN re-import."))
+
+        if not wid:
+            raise UserError(_("No Monta order number found on this record."))
+
+        # Gather ALL SOs & pickings matching this webshop_order_id / eorder_guid
+        all_sos = related_sos | SaleOrder.search([
+            ("monta_bun_import", "=", True),
+            "|",
+            ("client_order_ref", "=", wid),
+            ("monta_order_id", "=", wid),
+        ])
+        if guid:
+            all_sos |= SaleOrder.search([("monta_bun_import", "=", True), ("monta_eorder_guid", "=", guid)])
+
+        all_picks = related_pickings | all_sos.mapped("picking_ids") | Picking.search([
+            ("monta_bun_import", "=", True),
+            ("monta_webshop_order_id", "=", wid),
+        ])
+        if guid:
+            all_picks |= Picking.search([("monta_bun_import", "=", True), ("monta_eorder_guid", "=", guid)])
+
+        # Strictly require order AND all its deliveries to be cancelled
+        non_cancel_sos = all_sos.filtered(lambda o: o.state != "cancel")
+        if non_cancel_sos:
+            raise UserError(
+                _("Cannot import %(wid)s again: order %(order)s is still %(state)s. Cancel it first.",
+                  wid=wid, order=non_cancel_sos[0].name, state=non_cancel_sos[0].state)
+            )
+        non_cancel_picks = all_picks.filtered(lambda p: p.state != "cancel")
+        if non_cancel_picks:
+            done_picks = non_cancel_picks.filtered(lambda p: p.state == "done")
+            bad = done_picks[0] if done_picks else non_cancel_picks[0]
+            raise UserError(
+                _("Cannot import %(wid)s again: delivery %(pick)s is %(state)s. The order and all its deliveries must be cancelled first.",
+                  wid=wid, pick=bad.name, state=bad.state)
+            )
+
+        # Fetch order from Monta BEFORE unlocking
+        client = MontaClient(self.env, company=cfg.bun_company_id)
+        st, body, rate_limited = self._request_get_with_429_retry(
+            cfg, client, f"order/{quote(wid, safe='')}", wait_on_rate_limit=False
+        )
+        if rate_limited:
+            raise UserError(_("Monta returned HTTP 429 (rate limited). Please try again in a minute."))
+        if not (200 <= st < 300) or not isinstance(body, dict):
+            raise UserError(_("Could not fetch order %(wid)s from Monta (HTTP %(st)s).", wid=wid, st=st))
+
+        ord_dict = body.get("Order") if isinstance(body.get("Order"), dict) else body
+        if not ord_dict.get("WebshopOrderId"):
+            ord_dict = dict(ord_dict, WebshopOrderId=wid)
+
+        tz_name = (cfg.warehouse_tz or "Europe/Amsterdam").strip()
+        shipped_raw = ord_dict.get("Shipped") or ord_dict.get("ShippedDate")
+        shipped_dt = self._parse_monta_dt_to_utc_naive(shipped_raw, tz_name)
+        if not shipped_dt:
+            raise UserError(_("Order %s is not marked as Shipped in Monta.") % wid)
+
+        bun_prefix = (cfg.bun_prefix or "BUN").strip()
+        is_bun = wid.upper().startswith(bun_prefix.upper())
+
+        # Temporarily unlock cancelled records, import, and ALWAYS reset monta_allow_reimport back to False
+        all_sos.with_context(skip_monta_write_hook=True).write({"monta_allow_reimport": True})
+        all_picks.write({"monta_allow_reimport": True})
+        try:
+            res = self._import_single_order_locked(
+                cfg=cfg,
+                client=client,
+                ord_dict=ord_dict,
+                shipped_dt=shipped_dt,
+                is_bun=is_bun,
+                wait_on_rate_limit=False,
+            )
+        finally:
+            all_sos.with_context(skip_monta_write_hook=True).write({"monta_allow_reimport": False})
+            all_picks.write({"monta_allow_reimport": False})
+
+        if res["outcome"] != "created":
+            raise UserError(
+                _("Re-import of %(wid)s did not create a new order: %(err)s",
+                  wid=wid, err=res.get("error") or res["outcome"])
+            )
+
+        actor = self.env.user.name or self.env.user.login
+        new_rec = res["sale_order"] or res["picking"]
+        if hasattr(source_record, "message_post"):
+            source_record.sudo().message_post(
+                body=f"Monta BUN/Portal re-import triggered by {actor}. New record: {new_rec.name}.",
+                subtype_xmlid="mail.mt_note",
+            )
+        return {
+            "type": "ir.actions.act_window",
+            "res_model": new_rec._name,
+            "res_id": new_rec.id,
+            "view_mode": "form",
+            "target": "current",
+        }
+
+    # ------------------------------------------------------------------
+    # C8: Dry Run (read-only preview, works even while bun_import_enable is OFF)
+    # ------------------------------------------------------------------
+    @api.model
+    def _estimate_order_total(self, cfg, company, mapped_items, is_bun=True):
+        """
+        Compute the exact total price (incl. taxes) Odoo would calculate for this order
+        without creating any sale.order or sale.order.line.
+        """
+        total = 0.0
+        currency = company.currency_id
+        partner = cfg.bun_partner_id or company.partner_id
+        pricelist = cfg.bun_pricelist_id if is_bun else False
+
+        def _line_total(prod, qty, tax):
+            unit_price = float(prod.with_company(company).lst_price or 0.0)
+            if pricelist and hasattr(pricelist, "_get_product_price"):
+                try:
+                    unit_price = float(pricelist.with_company(company)._get_product_price(prod, qty, currency=currency))
+                except TypeError:
+                    try:
+                        unit_price = float(pricelist.with_company(company)._get_product_price(prod, qty))
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            if tax:
+                try:
+                    tax_res = tax.with_company(company).compute_all(
+                        unit_price,
+                        currency=currency,
+                        quantity=qty,
+                        product=prod,
+                        partner=partner,
+                    )
+                    return float(tax_res.get("total_included", unit_price * qty))
+                except Exception:
+                    pass
+            return unit_price * qty
+
+        for prod, qty in mapped_items:
+            total += _line_total(prod, qty, cfg.bun_coffee_tax_id if is_bun else False)
+
+        if is_bun and cfg.bun_booking_mode == "sale_order_per_bun" and cfg.bun_transport_product_id:
+            total += _line_total(cfg.bun_transport_product_id, 1.0, cfg.bun_transport_tax_id)
+
+        return currency.round(total) if currency else round(total, 2)
+
+    @api.model
+    def run_outbound_import_dry_run(self, max_pages=_DRY_RUN_MAX_PAGES):
+        """
+        Strictly read-only preview of what BUN/Portal import would create.
+        - Works even while bun_import_enable is OFF.
+        - Scans at most 3 pages (reports has_more=True if more pages exist).
+        - Creates NO sale.order, stock.picking, res.partner, or failure row.
+        - Never modifies bun_last_sync, bun_first_raw_logged, or bun_round_*.
+        - Never commits.
+        - Writes ONE monta.sale.log entry with counts ONLY (zero customer PII).
+        Returns dict with counts + preview lines (no customer name or address).
+        """
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        Log = self.env["monta.sale.log"].sudo()
+        Product = self.env["product.product"].sudo()
+
+        if not cfg or not cfg.enabled:
+            raise UserError(_("Monta Global Sync is disabled in Monta Configuration."))
+
+        ok_settings, missing = self._validate_settings(cfg, for_dry_run=True)
+        if not ok_settings:
+            raise UserError(_("Missing required BUN settings for dry run: %s") % ", ".join(missing))
+
+        company = cfg.bun_company_id
+        tz_name = (cfg.warehouse_tz or "Europe/Amsterdam").strip()
+        start_dt = cfg.bun_start_date or fields.Datetime.from_string(_DEFAULT_BUN_START)
+        since_dt = cfg.bun_last_sync or start_dt
+        if since_dt < start_dt:
+            since_dt = start_dt
+
+        client = MontaClient(self.env, company=company)
+        page_cap = max(1, min(int(max_pages or _DRY_RUN_MAX_PAGES), _DRY_RUN_MAX_PAGES))
+
+        by_wid = {}
+        upd_orders, ok_upd, _rl_u, err_u = self._fetch_updated_since_orders(
+            cfg, client, since_dt, start_dt, wait_on_rate_limit=False, log_first_raw=False
+        )
+        if ok_upd:
+            for o in upd_orders:
+                wid = str(o.get("WebshopOrderId") or "").strip()
+                if wid:
+                    by_wid[wid] = o
+
+        query_since = max(start_dt, since_dt - timedelta(hours=2)) if cfg.bun_last_sync else start_dt
+        created_lookback = min(query_since, since_dt - timedelta(days=14))
+        min_created = start_dt - timedelta(days=14)
+        if created_lookback < min_created:
+            created_lookback = min_created
+
+        pages_scanned = 0
+        has_more = False
+        for page in range(page_cap):
+            rows, ok_p, _rl_p, _err_p = self._fetch_order_page(
+                cfg, client, created_lookback, page, wait_on_rate_limit=False
+            )
+            if not ok_p:
+                has_more = True
+                break
+            pages_scanned += 1
+            if not rows:
+                break
+            for o in rows:
+                wid = str(o.get("WebshopOrderId") or "").strip()
+                if wid and wid not in by_wid:
+                    by_wid[wid] = o
+            if len(rows) < _ORDER_PAGE_SIZE:
+                break
+            if page == page_cap - 1:
+                has_more = True
+
+        bun_prefix = (cfg.bun_prefix or "BUN").strip()
+        preview_lines = []
+        would_create = 0
+        already_imported_count = 0
+        unknown_sku_orders = 0
+
+        for wid, ord_dict in by_wid.items():
+            if ord_dict.get("Deleted"):
+                continue
+            shipped_raw = ord_dict.get("Shipped") or ord_dict.get("ShippedDate")
+            shipped_dt = self._parse_monta_dt_to_utc_naive(shipped_raw, tz_name)
+            if not shipped_dt or shipped_dt < start_dt:
+                continue
+
+            is_bun = wid.upper().startswith(bun_prefix.upper())
+            if not is_bun:
+                if not cfg.portal_import_enable:
+                    continue
+                if self._is_odoo_originated_order(wid, company):
+                    continue
+
+            guid = str(ord_dict.get("MontaEorderGuid") or "").strip() or False
+            already = self._is_already_imported(cfg, wid, guid, is_bun=is_bun)
+            sku_qty = self.extract_shipped_sku_quantities(client, ord_dict, cfg=cfg, wait_on_rate_limit=False)
+
+            mapped_items = []
+            prod_labels = []
+            unknown_skus = []
+            total_qty = 0.0
+            for sku, qty in sorted(sku_qty.items()):
+                total_qty += float(qty or 0.0)
+                prod, _err = Product.resolve_monta_primary_product(
+                    sku=sku,
+                    company=company,
+                    pricelist=cfg.bun_pricelist_id if is_bun else None,
+                    allow_pricelist_fallback=is_bun,
+                    log_errors=False,
+                    notify=False,
+                )
+                if prod:
+                    mapped_items.append((prod, qty))
+                    prod_labels.append(f"{sku} ({prod.display_name}) × {qty:g}")
+                else:
+                    unknown_skus.append(sku)
+                    prod_labels.append(f"{sku} [UNKNOWN] × {qty:g}")
+
+            if is_bun and cfg.bun_booking_mode == "sale_order_per_bun" and cfg.bun_transport_product_id:
+                prod_labels.append(f"{cfg.bun_transport_product_id.display_name} × 1")
+
+            est_total = self._estimate_order_total(cfg, company, mapped_items, is_bun=is_bun)
+
+            if already:
+                already_imported_count += 1
+            else:
+                would_create += 1
+            if unknown_skus:
+                unknown_sku_orders += 1
+
+            preview_lines.append({
+                "webshop_order_id": wid,
+                "shipped_at": shipped_dt,
+                "products_summary": "; ".join(prod_labels) if prod_labels else "(no shipped lines)",
+                "total_qty": total_qty,
+                "unknown_skus": ", ".join(unknown_skus) if unknown_skus else False,
+                "already_imported": already,
+                "estimated_total": est_total,
+            })
+
+        counts = {
+            "checked": len(preview_lines),
+            "would_create": would_create,
+            "already_imported": already_imported_count,
+            "unknown_sku_orders": unknown_sku_orders,
+            "pages_scanned": pages_scanned,
+            "has_more": has_more,
+        }
+        Log.log_event(
+            name=(
+                f"Monta BUN Dry Run — checked={counts['checked']} would_create={counts['would_create']} "
+                f"already_imported={counts['already_imported']} unknown_sku={counts['unknown_sku_orders']} "
+                f"pages={counts['pages_scanned']} has_more={counts['has_more']}"
+            ),
+            payload=counts,
+            level="info",
+            category="bun_dry_run",
+        )
+        return {
+            **counts,
+            "currency_id": company.currency_id.id if company.currency_id else False,
+            "lines": preview_lines,
+        }
+
+    @api.model
+    def action_open_dry_run_wizard(self):
+        result = self.run_outbound_import_dry_run()
+        note = (
+            f"Showing first {_DRY_RUN_MAX_PAGES} pages only. More orders are available in Monta."
+            if result["has_more"]
+            else f"All matching orders fitted within {result['pages_scanned']} page(s)."
+        )
+        wiz = self.env["monta.bun.dry.run.wizard"].sudo().create({
+            "checked_count": result["checked"],
+            "would_create_count": result["would_create"],
+            "already_imported_count": result["already_imported"],
+            "unknown_sku_count": result["unknown_sku_orders"],
+            "pages_scanned": result["pages_scanned"],
+            "has_more": result["has_more"],
+            "note": note,
+            "currency_id": result["currency_id"],
+            "line_ids": [Command.create(line) for line in result["lines"]],
+        })
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("BUN Import Dry Run (Read-Only)"),
+            "res_model": "monta.bun.dry.run.wizard",
+            "res_id": wiz.id,
+            "view_mode": "form",
+            "target": "new",
+        }
+
+    # ------------------------------------------------------------------
+    # Public entry points (cron + manual button)
+    # ------------------------------------------------------------------
+    @api.model
+    def _cron_run_outbound_import(self):
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if not cfg or not cfg.enabled or (not cfg.bun_import_enable and not cfg.portal_import_enable):
+            return {"fetched": 0, "created": 0, "skipped_existing": 0, "errors": 0}
+        if callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta Outbound Cron] Skipping run: shared HTTP 429 cooldown is active.")
+            return {"fetched": 0, "created": 0, "skipped_existing": 0, "errors": 0}
+        try:
+            return self.run_outbound_import(allow_commit=True, wait_on_rate_limit=True)
+        except Exception:
+            _logger.exception("[Monta Outbound Cron] Outbound/BUN import failed")
+            return {"fetched": 0, "created": 0, "skipped_existing": 0, "errors": 1}
+
+    @api.model
+    def run_outbound_import(
+        self,
+        max_pages_per_run=None,
+        max_orders_per_run=None,
+        allow_commit=False,
+        wait_on_rate_limit=False,
+    ):
         """
         Pull shipped Monta-originated orders (BUN + optional Portal orders) and
         book them idempotently in Odoo without pushing back to Monta.
+
+        Resumable round pagination:
+          - Reads up to max_pages_per_run (default 20) pages per run and up to
+            max_orders_per_run (default 100) new orders per run.
+          - Saves round position (bun_round_started_at, bun_round_created_since,
+            bun_round_next_page, bun_round_updated_since_done) with a 1-page overlap.
+          - Advances bun_last_sync ONLY when the entire round finishes, setting it
+            to the START time of the round, and clears the saved position.
+          - Commits after each order's savepoint closes when allow_commit=True
+            (never in tests).
         """
         Log = self.env["monta.sale.log"].sudo()
+        Failure = self.env["monta.outbound.import.failure"].sudo()
         cfg = self.env["monta.config"].sudo().get_singleton()
 
         summary = {
@@ -798,9 +1890,14 @@ class MontaOutboundImportService(models.AbstractModel):
             "created": 0,
             "skipped_existing": 0,
             "errors": 0,
+            "round_complete": False,
         }
 
         if not cfg or not cfg.enabled or (not cfg.bun_import_enable and not cfg.portal_import_enable):
+            return summary
+
+        if allow_commit and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta Outbound] Skipping run: shared HTTP 429 cooldown is active.")
             return summary
 
         ok_settings, missing = self._validate_settings(cfg)
@@ -814,103 +1911,251 @@ class MontaOutboundImportService(models.AbstractModel):
             )
             return summary
 
-        run_started_at = fields.Datetime.now()
+        can_commit = bool(allow_commit) and not self._monta_in_test_mode()
+        page_limit = max(1, int(max_pages_per_run or _MAX_ORDER_PAGES_PER_RUN))
+        order_limit = max(1, int(max_orders_per_run or _MAX_NEW_ORDERS_PER_RUN))
+
         tz_name = (cfg.warehouse_tz or "Europe/Amsterdam").strip()
         start_dt = cfg.bun_start_date or fields.Datetime.from_string(_DEFAULT_BUN_START)
         since_dt = cfg.bun_last_sync or start_dt
         if since_dt < start_dt:
             since_dt = start_dt
 
+        # Auto-resolve any 'created_with_problem' failures whose delivery is now done
+        done_problem_recs = Failure.search([
+            ("failure_kind", "=", "created_with_problem"),
+            ("state", "!=", "resolved"),
+            ("picking_id.state", "=", "done"),
+        ])
+        if done_problem_recs:
+            done_problem_recs.sudo().write({
+                "state": "resolved",
+                "resolved_at": fields.Datetime.now(),
+                "next_retry_at": False,
+            })
+
+        # Retry due 'not_created' failures first (independent of 14-day lookback)
+        now = fields.Datetime.now()
+        due_failures = Failure.search([
+            ("failure_kind", "=", "not_created"),
+            ("state", "=", "pending"),
+            "|",
+            ("next_retry_at", "=", False),
+            ("next_retry_at", "<=", now),
+        ], limit=20, order="next_retry_at asc, id asc")
+        for f_rec in due_failures:
+            if allow_commit and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+                break
+            self.retry_failed_order(f_rec, wait_on_rate_limit=wait_on_rate_limit)
+            if can_commit:
+                self._monta_commit_cursor()
+
+        # Start or resume a pagination round (keeping bun_last_sync unchanged until round completes)
+        if cfg.bun_round_started_at and cfg.bun_round_created_since:
+            round_started_at = cfg.bun_round_started_at
+            round_created_since = cfg.bun_round_created_since
+            next_page = max(0, int(cfg.bun_round_next_page or 0))
+            updated_since_done = bool(cfg.bun_round_updated_since_done)
+        else:
+            round_started_at = fields.Datetime.now()
+            query_since = max(start_dt, since_dt - timedelta(hours=2)) if cfg.bun_last_sync else start_dt
+            round_created_since = min(query_since, since_dt - timedelta(days=14))
+            min_created = start_dt - timedelta(days=14)
+            if round_created_since < min_created:
+                round_created_since = min_created
+            next_page = 0
+            updated_since_done = False
+            cfg.sudo().write({
+                "bun_round_started_at": round_started_at,
+                "bun_round_created_since": round_created_since,
+                "bun_round_next_page": 0,
+                "bun_round_updated_since_done": False,
+            })
+            if can_commit:
+                self._monta_commit_cursor()
+
         client = MontaClient(self.env, company=cfg.bun_company_id)
-        try:
-            raw_orders = self._fetch_shipped_orders_since(cfg, client, since_dt, start_dt)
-        except Exception as exc:
-            summary["errors"] += 1
-            Log.log_event(
-                name="Monta BUN Import Fetch Failed",
-                payload={"error": str(exc), "since": str(since_dt)},
-                level="error",
-                category="bun_import",
-            )
-            return summary
-
         bun_prefix = (cfg.bun_prefix or "BUN").strip()
+        seen_wids = set()
+        new_orders_created_this_run = 0
+        hit_order_limit = False
+        fetch_failed = False
 
-        for ord_dict in raw_orders:
+        def _process_order_candidate(ord_dict):
+            nonlocal new_orders_created_this_run, hit_order_limit
             if ord_dict.get("Deleted"):
-                continue
-
+                return "ignored"
             wid = str(ord_dict.get("WebshopOrderId") or "").strip()
-            if not wid:
-                continue
+            if not wid or wid in seen_wids:
+                return "ignored"
+            seen_wids.add(wid)
 
             shipped_raw = ord_dict.get("Shipped") or ord_dict.get("ShippedDate")
             shipped_dt = self._parse_monta_dt_to_utc_naive(shipped_raw, tz_name)
             if not shipped_dt or shipped_dt < start_dt:
-                # Strictly ignore unshipped orders and orders shipped before 2026-12-01
-                continue
+                return "ignored"
 
             is_bun = wid.upper().startswith(bun_prefix.upper())
             if is_bun and not cfg.bun_import_enable:
-                continue
+                return "ignored"
             if not is_bun:
                 if not cfg.portal_import_enable:
-                    continue
+                    return "ignored"
                 if self._is_odoo_originated_order(wid, cfg.bun_company_id):
-                    continue
+                    return "ignored"
 
-            summary["fetched"] += 1
             guid = str(ord_dict.get("MontaEorderGuid") or "").strip() or False
 
             if self._is_already_imported(cfg, wid, guid, is_bun=is_bun):
+                summary["fetched"] += 1
                 summary["skipped_existing"] += 1
-                continue
+                return "skipped"
 
-            try:
-                with self.env.cr.savepoint():
-                    sku_qty = self.extract_shipped_sku_quantities(client, ord_dict)
-                    if not sku_qty:
-                        summary["errors"] += 1
-                        Log.log_event(
-                            name=f"Monta Outbound Import [{wid}] - Empty Shipped Lines",
-                            payload={"webshop_order_id": wid, "order": ord_dict},
-                            level="error",
-                            category="bun_import",
-                        )
-                        continue
+            # Check per-run new-order cap BEFORE creating so we stay on the current page
+            if new_orders_created_this_run >= order_limit:
+                hit_order_limit = True
+                return "order_limit"
 
-                    if is_bun and cfg.bun_booking_mode == "sale_order_per_bun":
-                        _rec, ok, err = self._import_bun_as_sale_order(cfg, ord_dict, sku_qty, shipped_dt)
-                    else:
-                        _rec, ok, err = self._import_as_standalone_picking(
-                            cfg, ord_dict, sku_qty, shipped_dt, is_bun=is_bun
-                        )
+            summary["fetched"] += 1
 
-                    summary["created"] += 1
-                    if not ok or err:
-                        summary["errors"] += 1
-            except Exception as exc:
+            res = self._import_single_order_locked(
+                cfg=cfg,
+                client=client,
+                ord_dict=ord_dict,
+                shipped_dt=shipped_dt,
+                is_bun=is_bun,
+                wait_on_rate_limit=wait_on_rate_limit,
+            )
+            # Commit strictly AFTER the order's savepoint has closed (never in tests)
+            if can_commit:
+                self._monta_commit_cursor()
+
+            if res["outcome"] == "created":
+                summary["created"] += 1
+                new_orders_created_this_run += 1
+                if res["had_problem"]:
+                    summary["errors"] += 1
+                return "created"
+            if res["outcome"] == "skipped_existing":
+                summary["skipped_existing"] += 1
+                return "skipped"
+            if res["outcome"] == "skipped_locked":
+                return "skipped"
+            summary["errors"] += 1
+            return "error"
+
+        # Phase 1: /order/updated_since (kept on the OLD bun_last_sync until round finishes)
+        if not updated_since_done:
+            upd_orders, ok_upd, rl_upd, err_upd = self._fetch_updated_since_orders(
+                cfg, client, since_dt, start_dt, wait_on_rate_limit=wait_on_rate_limit
+            )
+            if not ok_upd:
+                fetch_failed = True
                 summary["errors"] += 1
-                _logger.exception("[Monta BUN Import] Failed importing %s", wid)
                 Log.log_event(
-                    name=f"Monta Outbound Import Exception [{wid}]",
-                    payload={"webshop_order_id": wid, "error": str(exc)},
+                    name="Monta BUN Import Incomplete Fetch (/order/updated_since)",
+                    payload={"error": err_upd, "rate_limited": rl_upd, "since": str(since_dt)},
                     level="error",
                     category="bun_import",
                 )
+            else:
+                for ord_dict in upd_orders:
+                    if allow_commit and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+                        fetch_failed = True
+                        break
+                    outcome = _process_order_candidate(ord_dict)
+                    if outcome == "order_limit":
+                        break
+                if not hit_order_limit and not fetch_failed:
+                    updated_since_done = True
+                    cfg.sudo().write({"bun_round_updated_since_done": True})
+                    if can_commit:
+                        self._monta_commit_cursor()
 
-        # Advance cursor only after the batch completed without fatal fetch crash
-        cfg.sudo().write({"bun_last_sync": run_started_at})
+        # Phase 2: Paged GET /order?created_since=... starting at next_page
+        round_complete = False
+        if not fetch_failed and not hit_order_limit:
+            pages_fetched = 0
+            page = next_page
+            while pages_fetched < page_limit:
+                if allow_commit and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+                    fetch_failed = True
+                    cfg.sudo().write({"bun_round_next_page": max(0, page - 1) if pages_fetched > 0 else next_page})
+                    break
+
+                rows, ok_page, rl_page, err_page = self._fetch_order_page(
+                    cfg, client, round_created_since, page, wait_on_rate_limit=wait_on_rate_limit
+                )
+                if not ok_page:
+                    fetch_failed = True
+                    summary["errors"] += 1
+                    save_page = max(0, page - 1) if pages_fetched > 0 else next_page
+                    cfg.sudo().write({"bun_round_next_page": save_page})
+                    Log.log_event(
+                        name=f"Monta BUN Import Incomplete Fetch (page {page})",
+                        payload={"error": err_page, "page": page, "saved_next_page": save_page, "rate_limited": rl_page},
+                        level="error",
+                        category="bun_import",
+                    )
+                    break
+
+                if not rows:
+                    round_complete = True
+                    break
+
+                for ord_dict in rows:
+                    if allow_commit and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+                        fetch_failed = True
+                        cfg.sudo().write({"bun_round_next_page": page})
+                        break
+                    outcome = _process_order_candidate(ord_dict)
+                    if outcome == "order_limit":
+                        # Stay on this exact page so unread orders on it are never skipped
+                        cfg.sudo().write({"bun_round_next_page": page})
+                        break
+
+                if fetch_failed or hit_order_limit:
+                    break
+
+                pages_fetched += 1
+                if len(rows) < _ORDER_PAGE_SIZE:
+                    round_complete = True
+                    break
+
+                if pages_fetched >= page_limit:
+                    # Keep 1-page overlap: next run starts on the last page we just read
+                    cfg.sudo().write({"bun_round_next_page": page})
+                    break
+
+                page += 1
+
+        # Move bun_last_sync ONLY when the entire round is complete (to the START time of the round)
+        if round_complete and updated_since_done and not fetch_failed and not hit_order_limit:
+            cfg.sudo().write({
+                "bun_last_sync": round_started_at,
+                "bun_round_started_at": False,
+                "bun_round_created_since": False,
+                "bun_round_next_page": 0,
+                "bun_round_updated_since_done": False,
+            })
+            summary["round_complete"] = True
 
         Log.log_event(
             name=(
                 f"Monta BUN/Outbound Sync Summary — "
                 f"fetched={summary['fetched']} created={summary['created']} "
-                f"skipped={summary['skipped_existing']} errors={summary['errors']}"
+                f"skipped={summary['skipped_existing']} errors={summary['errors']} "
+                f"complete={summary['round_complete']}"
             ),
-            payload={**summary, "since": str(since_dt), "finished_at": str(run_started_at)},
+            payload={
+                **summary,
+                "since": str(since_dt),
+                "round_started_at": str(round_started_at),
+                "next_page": int(cfg.bun_round_next_page or 0),
+            },
             level="error" if summary["errors"] > 0 else "info",
             category="bun_import",
         )
+        if can_commit:
+            self._monta_commit_cursor()
         return summary
-

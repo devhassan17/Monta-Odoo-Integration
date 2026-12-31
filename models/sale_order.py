@@ -43,6 +43,12 @@ class SaleOrder(models.Model):
         index=True,
         help="True for orders imported from Monta after shipping (e.g. Bundles BUN). Must never be pushed back to Monta.",
     )
+    monta_allow_reimport = fields.Boolean(
+        string="Allow Re-Import from Monta",
+        default=False,
+        copy=False,
+        help="Set temporarily by a Monta Admin via 'Import again' on a cancelled BUN/Portal order.",
+    )
     monta_eorder_guid = fields.Char(
         string="Monta Eorder GUID",
         copy=False,
@@ -1706,4 +1712,11 @@ class SaleOrder(models.Model):
 
     def action_manual_send_to_monta(self):
         return self.with_context(force_send_to_monta=True)._action_send_to_monta()
+
+    def action_monta_bun_import_again(self):
+        """Monta Admins only: re-import a cancelled BUN/Portal order when all its deliveries are also cancelled."""
+        self.ensure_one()
+        return self.env["monta.outbound.import.service"].reimport_cancelled_order(
+            source_record=self,
+        )
 

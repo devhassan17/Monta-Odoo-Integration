@@ -24,6 +24,10 @@
         <field name="arch" type="xml">
             <form string="Monta Configuration">
                 <header>
+                    <button name="action_dry_run_bun_import"
+                            type="object"
+                            string="Dry Run BUN Import"
+                            class="btn-secondary"/>
                     <button name="action_run_bun_import_now"
                             type="object"
                             string="Run BUN Import Now"
@@ -162,6 +166,9 @@
                                     <field name="bun_auto_validate_delivery" widget="boolean_toggle"/>
                                     <field name="bun_start_date"/>
                                     <field name="bun_last_sync" readonly="1"/>
+                                    <field name="bun_round_started_at" readonly="1" invisible="not bun_round_started_at"/>
+                                    <field name="bun_round_next_page" readonly="1" invisible="not bun_round_started_at"/>
+                                    <field name="rate_limit_until" readonly="1" invisible="not rate_limit_until"/>
                                 </group>
                             </group>
                             <group string="Other Monta-Originated (Portal) Outbound Orders">

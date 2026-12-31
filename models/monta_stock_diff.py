@@ -117,6 +117,12 @@ class MontaStockDiff(models.Model):
 
         while page < _MAX_PRODUCT_PAGES:
             st, body = client.request(None, "GET", f"products?page={page}&includeSplitStock=true")
+            if st == 429:
+                cfg = self.env["monta.config"].sudo().get_singleton()
+                if cfg and callable(getattr(cfg, "set_rate_limit_until", None)):
+                    retry_after = (getattr(client, "last_response_headers", None) or {}).get("Retry-After")
+                    cfg.set_rate_limit_until(seconds=retry_after)
+                raise RuntimeError(f"GET /products?page={page} rate limited (HTTP 429)")
             if not (200 <= st < 300):
                 raise RuntimeError(f"GET /products?page={page} failed with HTTP {st}: {body}")
 
@@ -560,6 +566,9 @@ class MontaStockDiff(models.Model):
     def _cron_run_nightly_stock_diff(self):
         cfg = self.env["monta.config"].sudo().get_singleton()
         if not cfg or not cfg.enabled or not cfg.stock_diff_enable:
+            return True
+        if callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta Stock Diff] Skipping nightly check: shared HTTP 429 cooldown is active.")
             return True
         try:
             self.run_stock_diff_check()

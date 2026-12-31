@@ -72,6 +72,7 @@ class ProductProduct(models.Model):
     def _trigger_monta_resync_for_open_orders(self):
         domain = [
             ("state", "in", ("sale", "done")),
+            ("monta_bun_import", "=", False),
             ("monta_needs_sync", "=", False),
             ("order_line.product_id", "in", self.ids),
         ]

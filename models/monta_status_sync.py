@@ -353,6 +353,11 @@ class SaleOrder(models.Model):
 
     @api.model
     def cron_monta_sync_status(self, batch_limit=200):
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if cfg and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta] Skipping status sync cron: shared HTTP 429 cooldown is active.")
+            return True
+
         self._monta_backfill_status_groups()
         now = fields.Datetime.now()
         shared_resolvers = {}
@@ -371,12 +376,15 @@ class SaleOrder(models.Model):
         ) or {}
 
         # 2. Sync Pickings (independent queue for base & renewal pickings, 120/80 split)
-        #    Skipped when the order batch already stopped on 401/403/429 (same connection).
+        #    Skipped when the order batch already stopped on 401/403/429 (same connection)
+        #    or another job set the shared HTTP 429 cooldown.
         if so_stats.get("stopped") and so_stats.get("stop_code") in _CONNECTION_HALT_CODES:
             _logger.warning(
                 "[Monta] Skipping picking status batch: order batch stopped on HTTP %s.",
                 so_stats.get("stop_code"),
             )
+        elif cfg and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta] Skipping picking status batch: shared HTTP 429 cooldown is active.")
         else:
             Picking = self.env["stock.picking"]
             pickings = Picking._monta_select_pickings_for_status_sync(
@@ -389,24 +397,6 @@ class SaleOrder(models.Model):
                 resolver_cache=shared_resolvers,
                 wait_on_rate_limit=True,
             )
-
-        # 3. Pull Monta-originated shipped outbound orders (BUN & Portal)
-        try:
-            self.env["monta.outbound.import.service"].sudo().run_outbound_import()
-        except Exception:
-            _logger.exception("[Monta] Outbound/BUN import failed inside cron_monta_sync_status")
-
-        # 4. Pull received Monta /inbounds PO receipts
-        try:
-            self.env["monta.inbound.receipt.service"].sudo().run_inbound_receipt_sync()
-        except Exception:
-            _logger.exception("[Monta] Inbound receipt sync failed inside cron_monta_sync_status")
-
-        # 5. Process due confirmation retries with exponential back-off
-        try:
-            self.env["monta.confirmation.retry"].sudo().process_due_retries()
-        except Exception:
-            _logger.exception("[Monta] Confirmation retry processing failed inside cron_monta_sync_status")
 
         _logger.info("[Monta] Cron sync finished")
         return True
@@ -535,6 +525,15 @@ class SaleOrder(models.Model):
         for so in self:
             now = fields.Datetime.now()
             base_pickings = so._monta_get_base_pickings()
+            if allow_commit and base_pickings:
+                locked_all = True
+                for bp in base_pickings:
+                    if callable(getattr(bp, "_monta_try_lock_picking_skip_locked", None)) and not bp._monta_try_lock_picking_skip_locked():
+                        locked_all = False
+                        break
+                if not locked_all:
+                    _logger.info("[Monta] SO %s skipped: base delivery is locked by another job.", so.name)
+                    continue
             ref = so._monta_candidate_reference()
             if not ref:
                 _logger.warning("[Monta] %s has no reference; skipping", so.display_name)
@@ -577,6 +576,13 @@ class SaleOrder(models.Model):
             except MontaResolverHttpError as http_exc:
                 # Connection-wide errors (401, 403, 429): stop batch immediately, do NOT set check date, write ONE log.
                 if http_exc.status_code in _CONNECTION_HALT_CODES:
+                    if http_exc.status_code == 429:
+                        try:
+                            cfg_rl = self.env["monta.config"].sudo().get_singleton()
+                            if cfg_rl and callable(getattr(cfg_rl, "set_rate_limit_until", None)):
+                                cfg_rl.set_rate_limit_until(seconds=getattr(http_exc, "retry_after", None))
+                        except Exception:
+                            pass
                     stats["stopped"] = True
                     stats["stop_code"] = http_exc.status_code
                     _logger.error("[Monta] Connection-level HTTP %s on %s; halting SO status batch.", http_exc.status_code, ref)
@@ -926,6 +932,10 @@ class StockPicking(models.Model):
 
     @api.model
     def cron_monta_sync_status(self, batch_limit=200):
+        cfg = self.env["monta.config"].sudo().get_singleton()
+        if cfg and callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
+            _logger.info("[Monta] Skipping picking status sync cron: shared HTTP 429 cooldown is active.")
+            return True
         self.env["sale.order"]._monta_backfill_status_groups()
         pickings = self._monta_select_pickings_for_status_sync(
             batch_limit=batch_limit, enforce_age_limits=True, now=fields.Datetime.now()
@@ -953,6 +963,10 @@ class StockPicking(models.Model):
         stats = {"checked": 0, "not_found": 0, "errors": 0, "stopped": False, "stop_code": 0}
 
         for picking in self:
+            if allow_commit and callable(getattr(picking, "_monta_try_lock_picking_skip_locked", None)):
+                if not picking._monta_try_lock_picking_skip_locked():
+                    _logger.info("[Monta] Picking %s skipped: locked by another job.", picking.name)
+                    continue
             now = fields.Datetime.now()
             ref = picking._monta_candidate_reference()
             if not ref:
@@ -993,6 +1007,13 @@ class StockPicking(models.Model):
             except MontaResolverHttpError as http_exc:
                 # Connection-wide errors (401, 403, 429): stop batch immediately, do NOT set check date, write ONE log.
                 if http_exc.status_code in _CONNECTION_HALT_CODES:
+                    if http_exc.status_code == 429:
+                        try:
+                            cfg_rl = self.env["monta.config"].sudo().get_singleton()
+                            if cfg_rl and callable(getattr(cfg_rl, "set_rate_limit_until", None)):
+                                cfg_rl.set_rate_limit_until(seconds=getattr(http_exc, "retry_after", None))
+                        except Exception:
+                            pass
                     stats["stopped"] = True
                     stats["stop_code"] = http_exc.status_code
                     _logger.error("[Monta] Connection-level HTTP %s on %s; halting Picking status batch.", http_exc.status_code, ref)
