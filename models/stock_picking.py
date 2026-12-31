@@ -329,6 +329,14 @@ class StockPicking(models.Model):
         string="Monta Ticket Last Reason",
         copy=False,
     )
+    monta_address_warning_flags = fields.Char(
+        string="Monta Address Warning Flags",
+        copy=False,
+    )
+    monta_address_error_alert_key = fields.Char(
+        string="Monta Address Error Alert Key",
+        copy=False,
+    )
     monta_returned_at = fields.Datetime(
         string="Returned Detected At",
         copy=False,
@@ -3328,10 +3336,110 @@ class StockPicking(models.Model):
         
         return lines
 
+    def _monta_post_address_warnings_once(self, warnings):
+        """
+        Step 7 (Rules 4c & 4g): Post ONE internal warning on the delivery when no house
+        number was found and/or delivery country was empty (defaulted to NL).
+        Deduplicated via monta_address_warning_flags so retries never post duplicates.
+        Never writes customer names or addresses to the server log.
+        """
+        self.ensure_one()
+        if not warnings:
+            return False
+        raw_prev = (getattr(self, "monta_address_warning_flags", "") or "").strip()
+        posted = {w.strip() for w in raw_prev.split(",") if w.strip()}
+        new_flags = [w for w in warnings if w not in posted]
+        if not new_flags:
+            return False
+
+        parts = []
+        if "no_house_number" in new_flags:
+            parts.append(
+                "No house number was found on the delivery address; sent with full street text and fallback house number 1."
+            )
+        if "empty_country" in new_flags:
+            parts.append("Delivery country was empty; defaulted to NL.")
+        if not parts:
+            return False
+
+        msg = f"⚠️ Monta Integration: Delivery {self.name} — {' '.join(parts)}"
+        self._monta_post_internal_note(msg, include_so=False)
+
+        updated = ",".join(sorted(posted.union(new_flags)))
+        if "monta_address_warning_flags" in self._fields:
+            self.sudo().write({"monta_address_warning_flags": updated})
+        return True
+
+    def _monta_handle_missing_delivery_address(
+        self,
+        sale_order,
+        webshop_order_id,
+        is_renewal,
+        missing_fields,
+        cfg,
+        smart_errors,
+    ):
+        """
+        Step 7 (Rule 4d): Stop push BEFORE calling Monta when delivery street, postal code,
+        or city is empty. Sets a clear error naming the missing field(s), clears any retry,
+        and creates ONE Step 5 support ticket (zero customer emails) when Step 5 is ON,
+        or sends the existing internal alert with no ticket when Step 5 is OFF.
+        Never logs customer names or addresses to the server log.
+        """
+        self.ensure_one()
+        fields_str = ", ".join(missing_fields)
+        plain_reason = f"Missing delivery address field(s): {fields_str}."
+        action_hint = (
+            f"Fill in the missing delivery address field(s) ({fields_str}) on the delivery contact, "
+            f"then click 'Push to Monta' on delivery {self.name}."
+        )
+        err_msg = f"{plain_reason} {action_hint}"
+
+        if "monta.confirmation.retry" in self.env:
+            self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+
+        self._monta_record_push_error(
+            sale_order,
+            err_msg,
+            webshop_order_id=webshop_order_id,
+            is_renewal=is_renewal,
+            status_code=0,
+            body={"error": plain_reason, "missing_fields": list(missing_fields)},
+            record_retry=False,
+        )
+        _logger.warning(
+            "[Monta Address] %s: blocked push before API call — missing delivery field(s): %s",
+            self.name,
+            fields_str,
+        )
+
+        if smart_errors:
+            ticket_kind = "push_postcode" if list(missing_fields) == ["postal code"] else "push_street"
+            self._monta_create_support_ticket(
+                kind=ticket_kind,
+                reason=plain_reason,
+                action_hint=action_hint,
+                details=err_msg,
+            )
+        else:
+            alert_key = ",".join(sorted(missing_fields))
+            prev_key = (getattr(self, "monta_address_error_alert_key", "") or "").strip()
+            if prev_key != alert_key:
+                if "monta_address_error_alert_key" in self._fields:
+                    self.sudo().write({"monta_address_error_alert_key": alert_key})
+                if cfg and hasattr(cfg, "notify_alert"):
+                    so_name = sale_order.name if sale_order else "-"
+                    cfg.notify_alert(
+                        subject=f"Missing Delivery Address Field(s): {self.name}",
+                        body_text=f"Order: {so_name} | Delivery: {self.name}\n{err_msg}",
+                        target_record=self,
+                    )
+        return False
+
     def _monta_prepare_payload(self, so, webshop_order_id):
         """Reuse existing sale.order payload generator but overwrite lines with picking contents."""
         self.ensure_one()
-        payload = so._prepare_monta_order_payload()
+        payload = so.with_context(monta_address_log_ref=self.name)._prepare_monta_order_payload()
         
         # Overwrite lines with what's actually in THIS picking
         payload["Lines"] = self._prepare_monta_lines()
@@ -3871,6 +3979,8 @@ class StockPicking(models.Model):
             pick_vals["monta_push_first_failed_at"] = False
         if "monta_push_needs_get_check" in self._fields:
             pick_vals["monta_push_needs_get_check"] = False
+        if "monta_address_error_alert_key" in self._fields:
+            pick_vals["monta_address_error_alert_key"] = False
         self.write(pick_vals)
 
         if cfg and hasattr(cfg, "clear_settings_alert"):
@@ -3948,6 +4058,31 @@ class StockPicking(models.Model):
 
         cfg = self.env["monta.config"].sudo().get_for_company(self.company_id)
         is_renewal = not self._monta_is_base_webshop_id(webshop_order_id, sale_order)
+
+        # Step 7 pre-push validation before queuing (zero HTTP calls; shows error immediately
+        # and prevents pending cron retry loops when delivery street/postcode/city is empty).
+        if (
+            cfg
+            and getattr(cfg, "use_improved_address_split", False)
+            and not getattr(sale_order, "monta_shipper_code", False)
+            and hasattr(sale_order, "_monta_check_address_before_push")
+        ):
+            missing_fields, _addr_warnings = sale_order._monta_check_address_before_push(
+                cfg=cfg, log_ref=self.name
+            )
+            if missing_fields:
+                smart_errors = bool(getattr(cfg, "enable_error_classification_and_tickets", False))
+                self._monta_handle_missing_delivery_address(
+                    sale_order=sale_order,
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    missing_fields=missing_fields,
+                    cfg=cfg,
+                    smart_errors=smart_errors,
+                )
+                return False
+            if "monta_address_error_alert_key" in self._fields and self.monta_address_error_alert_key:
+                self.sudo().write({"monta_address_error_alert_key": False})
 
         if not self.monta_is_extra_delivery:
             blocking = self._monta_find_blocking_other_picking(
@@ -4575,6 +4710,30 @@ class StockPicking(models.Model):
             if "monta_push_needs_get_check" in self._fields:
                 self.sudo().write({"monta_push_needs_get_check": False})
 
+        # Step 7 pre-push delivery address validation (also runs on manual/forced send & retry jobs)
+        addr_warnings = []
+        if (
+            cfg
+            and getattr(cfg, "use_improved_address_split", False)
+            and not getattr(sale_order, "monta_shipper_code", False)
+            and hasattr(sale_order, "_monta_check_address_before_push")
+        ):
+            missing_fields, addr_warnings = sale_order._monta_check_address_before_push(
+                cfg=cfg, log_ref=self.name
+            )
+            if missing_fields:
+                self._monta_handle_missing_delivery_address(
+                    sale_order=sale_order,
+                    webshop_order_id=webshop_order_id,
+                    is_renewal=is_renewal,
+                    missing_fields=missing_fields,
+                    cfg=cfg,
+                    smart_errors=smart_errors,
+                )
+                return False
+            if "monta_address_error_alert_key" in self._fields and self.monta_address_error_alert_key:
+                self.sudo().write({"monta_address_error_alert_key": False})
+
         try:
             payload = self._monta_prepare_payload(sale_order, webshop_order_id)
         except ValidationError as verr:
@@ -4626,6 +4785,9 @@ class StockPicking(models.Model):
                 sku=sku_key,
             )
             return False
+
+        if addr_warnings:
+            self._monta_post_address_warnings_once(addr_warnings)
 
         try:
             status, body = sale_order._monta_request("POST", "/order", payload)

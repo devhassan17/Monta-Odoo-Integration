@@ -9,7 +9,7 @@ from odoo import api, fields, models, _
 from odoo.exceptions import AccessError, ValidationError
 
 from ..services.monta_client import MontaClient
-from ..utils.address import split_street
+from ..utils.address import split_street, split_street_legacy, split_street_safe
 from ..utils.pack import expand_to_leaf_components
 from ..utils.sku import resolve_sku
 
@@ -227,7 +227,171 @@ class SaleOrder(models.Model):
     # Helpers
     # ---------------------------------------------------------
     def _split_street(self, street, street2=""):
-        return split_street(street, street2)
+        return split_street_legacy(street, street2)
+
+    @api.model
+    def _monta_pick_phone(self, partners):
+        """Return first non-empty phone or mobile across partners (for each: phone, then mobile)."""
+        for partner in partners:
+            if not partner:
+                continue
+            phone = (getattr(partner, "phone", "") or "").strip()
+            if phone:
+                return phone
+            mobile = (getattr(partner, "mobile", "") or "").strip()
+            if mobile:
+                return mobile
+        return ""
+
+    @api.model
+    def _monta_pick_email(self, partners):
+        """Return first non-empty email across partners in order."""
+        for partner in partners:
+            if not partner:
+                continue
+            email = (getattr(partner, "email", "") or "").strip()
+            if email:
+                return email
+        return ""
+
+    def _split_partner_street_improved(self, partner, log_ref=""):
+        """Split a partner's street using Odoo structured fields + improved parser with safety fallback."""
+        if not partner:
+            return "", "", ""
+        p_fields = getattr(partner, "_fields", {}) or {}
+        street = (getattr(partner, "street", "") or "")
+        street2 = (getattr(partner, "street2", "") or "")
+        street_name = (getattr(partner, "street_name", "") or "") if ("street_name" in p_fields or hasattr(partner, "street_name")) else ""
+        street_number = (getattr(partner, "street_number", "") or "") if ("street_number" in p_fields or hasattr(partner, "street_number")) else ""
+        street_number2 = (getattr(partner, "street_number2", "") or "") if ("street_number2" in p_fields or hasattr(partner, "street_number2")) else ""
+        return split_street_safe(
+            street=street,
+            street2=street2,
+            street_name=street_name,
+            street_number=street_number,
+            street_number2=street_number2,
+            log_ref=log_ref or self.name or "",
+        )
+
+    def _monta_build_improved_addresses(self, log_ref=""):
+        """
+        Build DeliveryAddress and InvoiceAddress for Step 7 (when use_improved_address_split
+        is ON and this is not a pickup-point order).
+        Never writes to res.partner. Never injects fake defaults (0000AA, TestCity,
+        0000000000, test@example.com). Keeps '1' fallback for missing house number
+        and 'NL' fallback for empty country, returning warning flags for the caller.
+        """
+        self.ensure_one()
+        ref = log_ref or self.name or ""
+        partner_invoice = self.partner_invoice_id or self.partner_id
+        partner_shipping = self.partner_shipping_id or self.partner_id
+
+        # ── Delivery Address ─────────────────────────────────────────────────
+        ship_street, ship_hn, ship_hs = self._split_partner_street_improved(partner_shipping, log_ref=ref)
+        ship_zip = (getattr(partner_shipping, "zip", "") or "").strip() if partner_shipping else ""
+        ship_city = (getattr(partner_shipping, "city", "") or "").strip() if partner_shipping else ""
+
+        missing_fields = []
+        if not ship_street:
+            missing_fields.append("street")
+        if not ship_zip:
+            missing_fields.append("postal code")
+        if not ship_city:
+            missing_fields.append("city")
+
+        ship_country_obj = getattr(partner_shipping, "country_id", False) if partner_shipping else False
+        ship_country = (getattr(ship_country_obj, "code", "") or "").strip() if ship_country_obj else ""
+
+        warnings = []
+        if not missing_fields:
+            if not ship_hn:
+                warnings.append("no_house_number")
+            if not ship_country:
+                warnings.append("empty_country")
+
+        ship_full_name = (getattr(partner_shipping, "name", "") or "") if partner_shipping else ""
+        ship_parts = ship_full_name.split(" ") if ship_full_name else []
+        cust_first_name = ship_parts[0] if ship_parts else ""
+        cust_last_name = " ".join(ship_parts[1:]) if len(ship_parts) > 1 else ""
+
+        addr_delivery = {
+            "Company": (getattr(partner_shipping, "company_name", "") or "") if partner_shipping else "",
+            "FirstName": cust_first_name,
+            "LastName": cust_last_name,
+            "Street": ship_street,
+            "HouseNumber": ship_hn or "1",
+            "HouseNumberAddition": ship_hs or "",
+            "PostalCode": ship_zip,
+            "City": ship_city,
+            "CountryCode": ship_country or "NL",
+        }
+        ship_phone = self._monta_pick_phone([partner_invoice, self.partner_id, partner_shipping])
+        if ship_phone:
+            addr_delivery["PhoneNumber"] = ship_phone
+        ship_email = self._monta_pick_email([partner_invoice, self.partner_id, partner_shipping])
+        if ship_email:
+            addr_delivery["EmailAddress"] = ship_email
+
+        # ── Invoice Address (fallback to complete delivery address in payload only) ──
+        inv_street, inv_hn, inv_hs = self._split_partner_street_improved(partner_invoice, log_ref=ref)
+        inv_zip = (getattr(partner_invoice, "zip", "") or "").strip() if partner_invoice else ""
+        inv_city = (getattr(partner_invoice, "city", "") or "").strip() if partner_invoice else ""
+
+        if not inv_street or not inv_zip or not inv_city:
+            addr_invoice = dict(addr_delivery)
+        else:
+            inv_full_name = (
+                (getattr(partner_invoice, "name", "") or "")
+                or (getattr(self.partner_id, "name", "") or "")
+            )
+            inv_parts = inv_full_name.split(" ") if inv_full_name else []
+            inv_first_name = inv_parts[0] if inv_parts else ""
+            inv_last_name = " ".join(inv_parts[1:]) if len(inv_parts) > 1 else ""
+            inv_country_obj = getattr(partner_invoice, "country_id", False) if partner_invoice else False
+            inv_country = (getattr(inv_country_obj, "code", "") or "").strip() if inv_country_obj else ""
+
+            addr_invoice = {
+                "Company": (getattr(partner_invoice, "company_name", "") or "") if partner_invoice else "",
+                "FirstName": inv_first_name,
+                "LastName": inv_last_name,
+                "Street": inv_street,
+                "HouseNumber": inv_hn or "1",
+                "HouseNumberAddition": inv_hs or "",
+                "PostalCode": inv_zip,
+                "City": inv_city,
+                "CountryCode": inv_country or "NL",
+            }
+            inv_phone = self._monta_pick_phone([partner_invoice, self.partner_id])
+            if inv_phone:
+                addr_invoice["PhoneNumber"] = inv_phone
+            inv_email = self._monta_pick_email([partner_invoice, self.partner_id])
+            if inv_email:
+                addr_invoice["EmailAddress"] = inv_email
+
+        return {
+            "addr_delivery": addr_delivery,
+            "addr_invoice": addr_invoice,
+            "missing_fields": missing_fields,
+            "warnings": warnings,
+        }
+
+    def _monta_check_address_before_push(self, cfg=None, log_ref=""):
+        """
+        Pre-push address check (Step 7).
+        Returns (missing_fields, warnings). When use_improved_address_split is OFF
+        or this is a pickup-point order (monta_shipper_code set), returns ([], []).
+        """
+        self.ensure_one()
+        if cfg is None:
+            cfg = self._monta_config()
+        if (
+            not cfg
+            or not getattr(cfg, "use_improved_address_split", False)
+            or bool(getattr(self, "monta_shipper_code", False))
+        ):
+            return [], []
+        info = self._monta_build_improved_addresses(log_ref=log_ref or self.name or "")
+        return info["missing_fields"], info["warnings"]
 
     def _should_push_now(self, min_gap_seconds=2):
         if not self.monta_last_push:
@@ -477,57 +641,72 @@ class SaleOrder(models.Model):
         if not cfg:
             raise ValidationError("Monta Configuration missing or company not allowed.")
 
-        # Invoice Address (Consumer's own address)
-        partner_invoice = self.partner_invoice_id or self.partner_id
-        inv_street, inv_hn, inv_hs = self._split_street(partner_invoice.street or "", partner_invoice.street2 or "")
-        inv_full_name = partner_invoice.name or self.partner_id.name or ""
-        inv_first_name = inv_full_name.split(" ")[0] if inv_full_name else ""
-        inv_last_name = " ".join(inv_full_name.split(" ")[1:]) if len(inv_full_name.split(" ")) > 1 else ""
+        use_improved_addr = (
+            bool(getattr(cfg, "use_improved_address_split", False))
+            and not bool(getattr(self, "monta_shipper_code", False))
+        )
 
-        addr_invoice = {
-            "Company": partner_invoice.company_name or "",
-            "FirstName": inv_first_name,
-            "LastName": inv_last_name,
-            "Street": inv_street,
-            "HouseNumber": inv_hn or "1",
-            "HouseNumberAddition": inv_hs or "",
-            "PostalCode": partner_invoice.zip or "0000AA",
-            "City": partner_invoice.city or "TestCity",
-            "CountryCode": partner_invoice.country_id.code if partner_invoice.country_id else "NL",
-            "PhoneNumber": partner_invoice.phone or self.partner_id.phone or "0000000000",
-            "EmailAddress": partner_invoice.email or self.partner_id.email or "test@example.com",
-        }
-
-        # Delivery Address
-        # For pickup points: Company = Pickup Point Name, Address = Pickup Point Address,
-        # but First & Last Name = Consumer's Name, Email & Phone = Consumer's Email & Phone.
-        partner_shipping = self.partner_shipping_id or self.partner_id
-        ship_street, ship_hn, ship_hs = self._split_street(partner_shipping.street or "", partner_shipping.street2 or "")
-        
-        if self.monta_shipper_code:
-            # Pickup Point delivery — Name must be Consumer's name, Company = Pickup Point Name
-            cust_first_name = inv_first_name
-            cust_last_name = inv_last_name
-            pickup_company = partner_shipping.company_name or partner_shipping.name or ""
+        if use_improved_addr:
+            log_ref = self.env.context.get("monta_address_log_ref") or self.name or ""
+            addr_info = self._monta_build_improved_addresses(log_ref=log_ref)
+            if addr_info["missing_fields"]:
+                raise ValidationError(
+                    "Missing delivery address field(s): " + ", ".join(addr_info["missing_fields"]) + "."
+                )
+            addr_delivery = addr_info["addr_delivery"]
+            addr_invoice = addr_info["addr_invoice"]
         else:
-            ship_full_name = partner_shipping.name or ""
-            cust_first_name = ship_full_name.split(" ")[0] if ship_full_name else ""
-            cust_last_name = " ".join(ship_full_name.split(" ")[1:]) if len(ship_full_name.split(" ")) > 1 else ""
-            pickup_company = partner_shipping.company_name or ""
+            # Legacy path (switch OFF or pickup point order — kept identical to pre-Step-7)
+            partner_invoice = self.partner_invoice_id or self.partner_id
+            inv_street, inv_hn, inv_hs = self._split_street(partner_invoice.street or "", partner_invoice.street2 or "")
+            inv_full_name = partner_invoice.name or self.partner_id.name or ""
+            inv_first_name = inv_full_name.split(" ")[0] if inv_full_name else ""
+            inv_last_name = " ".join(inv_full_name.split(" ")[1:]) if len(inv_full_name.split(" ")) > 1 else ""
 
-        addr_delivery = {
-            "Company": pickup_company,
-            "FirstName": cust_first_name,
-            "LastName": cust_last_name,
-            "Street": ship_street,
-            "HouseNumber": ship_hn or "1",
-            "HouseNumberAddition": ship_hs or "",
-            "PostalCode": partner_shipping.zip or "0000AA",
-            "City": partner_shipping.city or "TestCity",
-            "CountryCode": partner_shipping.country_id.code if partner_shipping.country_id else "NL",
-            "PhoneNumber": partner_invoice.phone or self.partner_id.phone or partner_shipping.phone or "0000000000",
-            "EmailAddress": partner_invoice.email or self.partner_id.email or partner_shipping.email or "test@example.com",
-        }
+            addr_invoice = {
+                "Company": partner_invoice.company_name or "",
+                "FirstName": inv_first_name,
+                "LastName": inv_last_name,
+                "Street": inv_street,
+                "HouseNumber": inv_hn or "1",
+                "HouseNumberAddition": inv_hs or "",
+                "PostalCode": partner_invoice.zip or "0000AA",
+                "City": partner_invoice.city or "TestCity",
+                "CountryCode": partner_invoice.country_id.code if partner_invoice.country_id else "NL",
+                "PhoneNumber": partner_invoice.phone or self.partner_id.phone or "0000000000",
+                "EmailAddress": partner_invoice.email or self.partner_id.email or "test@example.com",
+            }
+
+            # Delivery Address
+            # For pickup points: Company = Pickup Point Name, Address = Pickup Point Address,
+            # but First & Last Name = Consumer's Name, Email & Phone = Consumer's Email & Phone.
+            partner_shipping = self.partner_shipping_id or self.partner_id
+            ship_street, ship_hn, ship_hs = self._split_street(partner_shipping.street or "", partner_shipping.street2 or "")
+
+            if self.monta_shipper_code:
+                # Pickup Point delivery — Name must be Consumer's name, Company = Pickup Point Name
+                cust_first_name = inv_first_name
+                cust_last_name = inv_last_name
+                pickup_company = partner_shipping.company_name or partner_shipping.name or ""
+            else:
+                ship_full_name = partner_shipping.name or ""
+                cust_first_name = ship_full_name.split(" ")[0] if ship_full_name else ""
+                cust_last_name = " ".join(ship_full_name.split(" ")[1:]) if len(ship_full_name.split(" ")) > 1 else ""
+                pickup_company = partner_shipping.company_name or ""
+
+            addr_delivery = {
+                "Company": pickup_company,
+                "FirstName": cust_first_name,
+                "LastName": cust_last_name,
+                "Street": ship_street,
+                "HouseNumber": ship_hn or "1",
+                "HouseNumberAddition": ship_hs or "",
+                "PostalCode": partner_shipping.zip or "0000AA",
+                "City": partner_shipping.city or "TestCity",
+                "CountryCode": partner_shipping.country_id.code if partner_shipping.country_id else "NL",
+                "PhoneNumber": partner_invoice.phone or self.partner_id.phone or partner_shipping.phone or "0000000000",
+                "EmailAddress": partner_invoice.email or self.partner_id.email or partner_shipping.email or "test@example.com",
+            }
 
         lines = self._prepare_monta_lines()
 

@@ -191,6 +191,15 @@ class MontaConfig(models.Model):
              "Parcels sent before this date that are already returned at their first status check "
              "go only on the list without a ticket.",
     )
+    use_improved_address_split = fields.Boolean(
+        string="Improved Address Split & Pre-Push Validation",
+        default=False,
+        help="When ON: splits street, house number (digits only) and addition using Odoo address fields "
+             "and improved parsing, stops before calling Monta when delivery street/postcode/city is empty, "
+             "uses delivery address as invoice address when invoice address is incomplete, omits empty "
+             "phone/email instead of fake placeholders, and posts one internal warning when house number "
+             "or country is missing. When OFF: sends the exact legacy payload.",
+    )
     # Delivery Options Visibility
     enable_next_day_delivery = fields.Boolean(
         string="Enable Next Day Delivery",
