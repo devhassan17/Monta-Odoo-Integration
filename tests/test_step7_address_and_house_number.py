@@ -532,15 +532,68 @@ if not HAS_ODOO:
                 (("Kerkstraat 38 1", "", "Kerkstraat", "38", "1"), ("Kerkstraat", "38", "1")),
                 (("Kerkstraat 5 2 hoog", "", "", "", ""), ("Kerkstraat", "5", "2 hoog")),
                 (("Kerkstraat 5 2 hoog", "", "Kerkstraat", "5", "2 hoog"), ("Kerkstraat", "5", "2 hoog")),
-                # Correction 2: year at end + leading bis
+                # Correction 2 / Staging Point 2: year rule (1900-2099 is street text ONLY when another number exists)
                 (("Plein 1944", "12", "", "", ""), ("Plein 1944", "12", "")),
                 (("Plein 1944", "12", "Plein", "1944", ""), ("Plein 1944", "12", "")),
                 (("3 Place du 8 mai 1945", "", "", "", ""), ("Place du 8 mai 1945", "3", "")),
                 (("3 Place du 8 mai 1945", "", "3 Place du 8 mai", "1945", ""), ("Place du 8 mai 1945", "3", "")),
                 (("12 bis Rue de Rivoli", "", "", "", ""), ("Rue de Rivoli", "12", "bis")),
                 (("12 bis Rue de Rivoli", "", "Rue de Rivoli", "12", "bis"), ("Rue de Rivoli", "12", "bis")),
-                (("Plein 1944", "", "", "", ""), ("Plein 1944", "", "")),
-                (("Plein 1944", "", "Plein", "1944", ""), ("Plein 1944", "", "")),
+                (("Kerkstraat 1948", "", "", "", ""), ("Kerkstraat", "1948", "")),
+                (("Kerkstraat 1948", "", "Kerkstraat", "1948", ""), ("Kerkstraat", "1948", "")),
+                (("Plein 1944", "", "", "", ""), ("Plein", "1944", "")),
+                (("Plein 1944", "", "Plein", "1944", ""), ("Plein", "1944", "")),
+                # Staging Point 3: phone (>5 digits), Dutch postcode, date street with Dutch month
+                (("015100000000", "Teststraße 27", "", "", ""), ("Teststraße", "27", "")),
+                (("015100000000", "Teststraße 27", "015100000000", "999", ""), ("Teststraße", "27", "")),
+                (("Teststraße 27", "015100000000", "", "", ""), ("Teststraße", "27", "")),
+                (("Kerkstraat 1015pj", "204", "", "", ""), ("Kerkstraat", "204", "")),
+                (("Kerkstraat 1015pj", "204", "Kerkstraat", "1015", ""), ("Kerkstraat", "204", "")),
+                (("Kerkstraat 1015 PJ", "204", "", "", ""), ("Kerkstraat", "204", "")),
+                (("18 Septemberplein", "3", "", "", ""), ("18 Septemberplein", "3", "")),
+                (("18 Septemberplein", "3", "Septemberplein", "18", ""), ("18 Septemberplein", "3", "")),
+                (("18 Septemberplein 3", "", "", "", ""), ("18 Septemberplein", "3", "")),
+                (("18 Septemberplein 3", "", "Septemberplein", "18", ""), ("18 Septemberplein", "3", "")),
+                (("5 Meistraat 7", "", "", "", ""), ("5 Meistraat", "7", "")),
+                (("5 Meistraat 7", "", "Meistraat", "5", ""), ("5 Meistraat", "7", "")),
+                # Staging Point 4: number followed by digit+word
+                (("Kerkstraat 12 3hoog", "", "", "", ""), ("Kerkstraat", "12", "3hoog")),
+                (("Kerkstraat 12 3hoog", "", "Kerkstraat 12", "3", "hoog"), ("Kerkstraat", "12", "3hoog")),
+                # Staging Point 5: trailing comma + duplicate addition
+                (("Kerkstraat12a,", "A", "", "", ""), ("Kerkstraat", "12", "a")),
+                (("Kerkstraat12a,", "A", "Kerkstraat", "999", ""), ("Kerkstraat", "12", "a")),
+                # Staging Point 6: every case with Odoo fields empty AND with a WRONG Odoo number
+                (("Kerkstraat", "300 PBA", "", "", ""), ("Kerkstraat", "300", "PBA")),
+                (("Kerkstraat", "300 PBA", "Kerkstraat", "999", ""), ("Kerkstraat", "300", "PBA")),
+                (("Kerkstraat 15 winkel", "", "", "", ""), ("Kerkstraat", "15", "winkel")),
+                (("Kerkstraat 15 winkel", "", "Kerkstraat", "999", ""), ("Kerkstraat", "15", "winkel")),
+                (("Kerkstraat 12 boven", "", "", "", ""), ("Kerkstraat", "12", "boven")),
+                (("Kerkstraat 12 boven", "", "Kerkstraat", "999", ""), ("Kerkstraat", "12", "boven")),
+                (("Kerkstraat 32 Zoetermeer", "", "", "", ""), ("Kerkstraat", "32", "Zoetermeer")),
+                (("Kerkstraat 32 Zoetermeer", "", "Kerkstraat", "999", ""), ("Kerkstraat", "32", "Zoetermeer")),
+                (("Kerkstraat", "12 Bakkerij", "", "", ""), ("Kerkstraat", "12", "Bakkerij")),
+                (("Kerkstraat", "12 Bakkerij", "Kerkstraat", "999", ""), ("Kerkstraat", "12", "Bakkerij")),
+                (("Kerkstraat 12abc", "", "", "", ""), ("Kerkstraat", "12", "abc")),
+                (("Kerkstraat 12abc", "", "Kerkstraat", "999", ""), ("Kerkstraat", "12", "abc")),
+                (("1e Kerkstraat", "24", "", "", ""), ("1e Kerkstraat", "24", "")),
+                (("1e Kerkstraat", "24", "1e Kerkstraat", "1e", ""), ("1e Kerkstraat", "24", "")),
+                (("2e Kerkstraat 195BIS", "", "", "", ""), ("2e Kerkstraat", "195", "BIS")),
+                (("2e Kerkstraat 195BIS", "", "Kerkstraat", "2e", ""), ("2e Kerkstraat", "195", "BIS")),
+                (("1e Kerkstraat 91b", "", "", "", ""), ("1e Kerkstraat", "91", "b")),
+                (("1e Kerkstraat 91b", "", "Kerkstraat", "1e", ""), ("1e Kerkstraat", "91", "b")),
+                (("Kerkstraat 15 C13", "", "", "", ""), ("Kerkstraat", "15", "C13")),
+                (("Kerkstraat 15 C13", "", "Kerkstraat 15 C", "13", ""), ("Kerkstraat", "15", "C13")),
+                (("Kerkstraat 10 304", "", "", "", ""), ("Kerkstraat", "10", "304")),
+                (("Kerkstraat 10 304", "", "Kerkstraat 10", "304", ""), ("Kerkstraat", "10", "304")),
+                (("Kerkstraat 80", "80", "", "", ""), ("Kerkstraat", "80", "")),
+                (("Kerkstraat 80", "80", "Kerkstraat", "80", ""), ("Kerkstraat", "80", "")),
+                (("Kerkstraat 5 Bus 601", "", "", "", ""), ("Kerkstraat", "5", "Bus 601")),
+                (("Kerkstraat 5 Bus 601", "", "Kerkstraat 5 Bus", "601", ""), ("Kerkstraat", "5", "Bus 601")),
+                # Staging Point 1 step (c): Odoo fields used ONLY when street+street2 have no number
+                (("Kerkstraat", "", "Kerkstraat", "38-1", ""), ("Kerkstraat", "38", "1")),
+                (("Kerkstraat", "", "Kerkstraat", "181-G", ""), ("Kerkstraat", "181", "G")),
+                (("Kerkstraat", "", "Kerkstraat", "12A", ""), ("Kerkstraat", "12", "A")),
+                (("Kerkstraat", "", "Kerkstraat", "9a9", ""), ("Kerkstraat", "9", "a9")),
                 # Correction 3: street2 with only a number (filled & empty Odoo fields)
                 (("Kerkstraat", "12", "", "", ""), ("Kerkstraat", "12", "")),
                 (("Kerkstraat", "12", "Kerkstraat", "", ""), ("Kerkstraat", "12", "")),
@@ -556,9 +609,32 @@ if not HAS_ODOO:
                 # Long street2 (150 chars) -> no truncation
                 (("Kerkstraat 5", "B" * 150, "Kerkstraat", "5", ""), ("Kerkstraat", "5", "B" * 150)),
             ]
+            split_legacy = RealAddressMod.split_street_legacy
             for inp, expected in cases:
                 with self.subTest(inp=inp):
-                    self.assertEqual(split_street(*inp), expected)
+                    got = split_street(*inp)
+                    self.assertEqual(got, expected)
+                    # General invariant: if split_street_legacy finds a number > 0,
+                    # the new splitter MUST also find a number > 0.
+                    _ls, leg_num, _la = split_legacy(inp[0], inp[1])
+                    if leg_num.isdigit() and int(leg_num) > 0:
+                        self.assertTrue(
+                            got[1].isdigit() and int(got[1]) > 0,
+                            f"Legacy found {leg_num} for {inp!r} but new returned {got!r}",
+                        )
+
+            # Staging Point 6: "Kerkstraat 17, Antwerpen 2018" -> number 17 (empty & wrong Odoo number)
+            for ant_inp in (
+                ("Kerkstraat 17, Antwerpen 2018", "", "", "", ""),
+                ("Kerkstraat 17, Antwerpen 2018", "", "Kerkstraat 17, Antwerpen", "2018", ""),
+            ):
+                with self.subTest(inp=ant_inp):
+                    got_ant = split_street(*ant_inp)
+                    self.assertEqual(got_ant[0], "Kerkstraat")
+                    self.assertEqual(got_ant[1], "17")
+                    _ls, leg_num, _la = split_legacy(ant_inp[0], ant_inp[1])
+                    if leg_num.isdigit() and int(leg_num) > 0:
+                        self.assertTrue(got_ant[1].isdigit() and int(got_ant[1]) > 0)
 
         # ------------------------------------------------------------------
         # 2. Switch default OFF gives exact old payload + pickup point unchanged
@@ -765,15 +841,15 @@ if not HAS_ODOO:
             self.assertNotIn("PhoneNumber", pl_ord3["ConsumerDetails"]["InvoiceAddress"])
 
         # ------------------------------------------------------------------
-        # 6. No house number (incl. "Plein 1944" and "0") + empty country:
+        # 6. No house number (incl. "0" and street without number) + empty country:
         #    keeps "1" and "NL", sends order, posts ONE warning (even after retries)
         # ------------------------------------------------------------------
         def test_06_no_house_number_and_empty_country_one_warning_across_retries(self):
             self.cfg.write({"use_improved_address_split": True})
             p_nonum = self._make_partner(
-                street="Plein 1944",
-                street_name="Plein",
-                street_number="1944",
+                street="Kerkstraat",
+                street_name="Kerkstraat",
+                street_number="",
                 zip="6511JE",
                 city="Nijmegen",
                 country_id=False,
@@ -791,13 +867,30 @@ if not HAS_ODOO:
             post_calls = [c for c in self.reg.http_calls if c[0] == "POST"]
             self.assertEqual(len(post_calls), 2)
             sent = post_calls[1][2]["ConsumerDetails"]["DeliveryAddress"]
-            self.assertEqual(sent["Street"], "Plein 1944")
+            self.assertEqual(sent["Street"], "Kerkstraat")
             self.assertEqual(sent["HouseNumber"], "1")
             self.assertEqual(sent["CountryCode"], "NL")
 
             warn_notes = [m for m in pk._raw().get("_messages", []) if "No house number" in m]
             self.assertEqual(len(warn_notes), 1, "Warning MUST be posted ONLY ONCE even after retry")
             self.assertIn("defaulted to NL", warn_notes[0])
+
+            # House number "0" also triggers fallback "1" + 1 warning (never sends "0")
+            p_zero = self._make_partner(
+                street="Kerkstraat 0",
+                street_name="Kerkstraat",
+                street_number="0",
+                zip="6511JE",
+                city="Nijmegen",
+                country_id=self.nl.id,
+            )
+            _so_z, pk_z = self._make_order_and_picking("S7-ZERO", partner=p_zero)
+            self.reg.http_responses.append((200, {"OrderId": "M-ZERO"}))
+            self.assertIs(pk_z.with_context(monta_create_delivery=True).action_push_to_monta(), True)
+            sent_z = self.reg.http_calls[-1][2]["ConsumerDetails"]["DeliveryAddress"]
+            self.assertEqual(sent_z["Street"], "Kerkstraat 0")
+            self.assertEqual(sent_z["HouseNumber"], "1")
+            self.assertEqual(len([m for m in pk_z._raw().get("_messages", []) if "No house number" in m]), 1)
 
         # ------------------------------------------------------------------
         # 7. Correction 5: First delivery sent -> address changed ->
@@ -1021,7 +1114,7 @@ if HAS_ODOO:
             self.nl = self.env.ref("base.nl")
             self.ie = self.env.ref("base.ie")
 
-            self.agent_user = self.env["res.users"].sudo().create({
+            self.agent_user = self.env["res.users"].sudo().with_context(no_reset_password=True).create({
                 "name": "QA Step7 Support Agent",
                 "login": "qa_step7_agent",
                 "email": "qa.step7.agent@moyeecoffee.com",
@@ -1078,6 +1171,7 @@ if HAS_ODOO:
                 "username": "qa_user",
                 "password": "qa_password",
                 "is_staging_mode": False,
+                "enable_route_filter": False,
                 "use_fixed_renewal_order_id": False,
                 "validate_only_on_monta_shipped": True,
                 "enable_error_classification_and_tickets": True,
