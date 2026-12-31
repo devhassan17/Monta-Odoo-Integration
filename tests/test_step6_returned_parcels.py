@@ -1351,9 +1351,25 @@ if HAS_ODOO:
                 vals_prod["recurring_invoice"] = True
             self.product = self.env["product.product"].sudo().create(vals_prod)
 
+            vals_normal = {
+                "name": "QA Step6 Coffee (One-Time)",
+                "default_code": "QA-S6-COF-NORM",
+                "list_price": 25.0,
+            }
+            if "is_storable" in self.env["product.product"]._fields:
+                vals_normal.update({"type": "consu", "is_storable": True})
+            else:
+                vals_normal["type"] = "product"
+            if "recurring_invoice" in self.env["product.product"]._fields:
+                vals_normal["recurring_invoice"] = False
+            self.normal_product = self.env["product.product"].sudo().create(vals_normal)
+
             # Put plenty of stock on hand at self.stock_loc so Step 1 closing succeeds
             self.env["stock.quant"].sudo()._update_available_quantity(
                 self.product, self.stock_loc, 100.0
+            )
+            self.env["stock.quant"].sudo()._update_available_quantity(
+                self.normal_product, self.stock_loc, 100.0
             )
 
             self.sub_plan = False
@@ -1448,13 +1464,14 @@ if HAS_ODOO:
             self.addCleanup(p3.stop)
 
         def _make_sub_so_and_picking(self, name, wid=None, is_sub=True, sent_at=None, state_done=False):
+            prod = self.product if is_sub else self.normal_product
             vals = {
                 "name": name,
                 "partner_id": self.partner.id,
                 "company_id": self.company.id,
                 "warehouse_id": self.warehouse.id,
                 "order_line": [Command.create({
-                    "product_id": self.product.id,
+                    "product_id": prod.id,
                     "product_uom_qty": 1.0,
                     "price_unit": 25.0,
                 })],
@@ -1488,10 +1505,10 @@ if HAS_ODOO:
                 "monta_webshop_order_id": ref,
                 "monta_last_push": sent_at or odoo_fields.Datetime.now(),
                 "move_ids": [Command.create({
-                    "name": self.product.name,
-                    "product_id": self.product.id,
+                    "name": prod.name,
+                    "product_id": prod.id,
                     "product_uom_qty": 1.0,
-                    "product_uom": self.product.uom_id.id,
+                    "product_uom": prod.uom_id.id,
                     "location_id": self.stock_loc.id,
                     "location_dest_id": self.customer_loc.id,
                     "group_id": group.id,
