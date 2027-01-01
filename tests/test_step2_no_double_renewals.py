@@ -2179,8 +2179,8 @@ class TestStep2NoDoubleRenewalsUnit(unittest.TestCase):
         self.assertEqual(len(self.registry.http_calls), 1)
         sent_wid = self.registry.http_calls[0][2]["WebshopOrderId"]
         self.assertTrue(sent_wid.startswith("C95001-PICK"))
-        # No savepoint used in _post() (the only savepoint is inside _monta_acquire_picking_row_lock)
-        self.assertEqual(self.db.savepoint_count, sp_before + 1)
+        # No savepoint used in _post() (only 1 in _monta_acquire_picking_row_lock + 2 for non-blocking sudo internal notes)
+        self.assertEqual(self.db.savepoint_count, sp_before + 3)
         tx.cr.commit()
 
     # ------------------------------------------------------------------

@@ -1,8 +1,34 @@
 # -*- coding: utf-8 -*-
 import hashlib
 import json
+import logging
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
+
+_logger = logging.getLogger(__name__)
+
+
+def _monta_post_note_sudo(record, body, subtype_xmlid=None):
+    """Post an internal chatter note with sudo(), preserving the calling user as author, without aborting the tx."""
+    if not record:
+        return
+    user = getattr(record.env, "user", None)
+    user_sudo = user.sudo() if user and hasattr(user, "sudo") else user
+    partner = getattr(user_sudo, "partner_id", False) if user_sudo else False
+    kwargs = {"body": body}
+    if subtype_xmlid:
+        kwargs["subtype_xmlid"] = subtype_xmlid
+    if partner and getattr(partner, "id", False):
+        kwargs["author_id"] = partner.id
+    try:
+        with record.env.cr.savepoint():
+            record.sudo().message_post(**kwargs)
+    except Exception:
+        _logger.exception(
+            "[Monta] Failed posting internal note on %s(%s)",
+            getattr(record, "_name", "record"),
+            getattr(record, "id", "?"),
+        )
 
 
 def _hash_account(base: str, user: str) -> str:
@@ -237,23 +263,23 @@ class MontaOrderStatus(models.Model):
                         sale_order=sale_order
                     )
                     if res is True:
-                        sale_order.message_post(body="✅ Renewal delivery sent to Monta manually from Monta Order Status.")
+                        _monta_post_note_sudo(sale_order, "✅ Renewal delivery sent to Monta manually from Monta Order Status.")
                     elif res == "queued":
-                        sale_order.message_post(body="⏳ Renewal delivery queued to send to Monta after save.")
+                        _monta_post_note_sudo(sale_order, "⏳ Renewal delivery queued to send to Monta after save.")
                     else:
-                        sale_order.message_post(body="❌ Renewal delivery was not sent to Monta (check delivery error/chatter).")
+                        _monta_post_note_sudo(sale_order, "❌ Renewal delivery was not sent to Monta (check delivery error/chatter).")
                 else:
                     # normal sale order send
                     res = sale_order.with_context(force_send_to_monta=True)._action_send_to_monta()
                     if res is True:
-                        sale_order.message_post(body="✅ Order sent to Monta manually from Monta Order Status.")
+                        _monta_post_note_sudo(sale_order, "✅ Order sent to Monta manually from Monta Order Status.")
                     elif res == "queued":
-                        sale_order.message_post(body="⏳ Order queued to send to Monta after save.")
+                        _monta_post_note_sudo(sale_order, "⏳ Order queued to send to Monta after save.")
                     else:
-                        sale_order.message_post(body="❌ Order was not sent to Monta (check delivery error/chatter).")
+                        _monta_post_note_sudo(sale_order, "❌ Order was not sent to Monta (check delivery error/chatter).")
 
             except Exception as e:
-                sale_order.message_post(body=f"❌ Failed to send to Monta manually: {e}")
+                _monta_post_note_sudo(sale_order, f"❌ Failed to send to Monta manually: {e}")
 
         return True
 

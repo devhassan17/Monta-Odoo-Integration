@@ -3216,6 +3216,8 @@ if HAS_ODOO:
                     self.assertEqual(pk1.monta_webshop_order_id, so1.name)
 
                     # Increase 1 -> 3
+                    if getattr(so1, "locked", False):
+                        so1.action_unlock()
                     so1.order_line[:1].write({"product_uom_qty": 3.0})
                     self.assertEqual(len(posts_1), 2, f"1->3 ({tag}) must send extra exactly once, no double send")
                     out1 = so1.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing").sorted("id")
@@ -3248,6 +3250,8 @@ if HAS_ODOO:
                     so2.action_confirm()
                     self.assertEqual(len(posts_2), 1)
 
+                    if getattr(so2, "locked", False):
+                        so2.action_unlock()
                     self.env["sale.order.line"].sudo().create({
                         "order_id": so2.id,
                         "product_id": prod_b.id,
@@ -3287,6 +3291,8 @@ if HAS_ODOO:
                     self.assertEqual(len(posts_3), 1)
                     pk3 = so3.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
 
+                    if getattr(so3, "locked", False):
+                        so3.action_unlock()
                     so3.order_line[:1].write({"product_uom_qty": 1.0})
                     self.assertEqual(len(posts_3), 1, f"3->1 ({tag}) must never send again")
                     self.assertFalse(
@@ -3335,6 +3341,8 @@ if HAS_ODOO:
                     self.assertEqual(len(posts_4), 1)
                     pk4 = so4.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
 
+                    if getattr(so4, "locked", False):
+                        so4.action_unlock()
                     line_b = so4.order_line.filtered(lambda l: l.product_id.id == prod_b.id)[:1]
                     if switch_on:
                         line_b.unlink()
@@ -3390,6 +3398,15 @@ if HAS_ODOO:
 
         def test_34_qa6_config_credentials_admin_only_users_can_still_push(self):
             from odoo.exceptions import AccessError
+            other_sales = self.env["res.users"].sudo().create({
+                "name": "QA6 Other Salesperson",
+                "login": "qa6_other_sales",
+                "email": "qa6.other@example.com",
+                "groups_id": [Command.set([
+                    self.env.ref("base.group_user").id,
+                    self.env.ref("sales_team.group_sale_salesman").id,
+                ])],
+            })
             stock_user = self.env["res.users"].sudo().create({
                 "name": "QA6 Stock User",
                 "login": "qa6_stock_user",
@@ -3421,6 +3438,7 @@ if HAS_ODOO:
                 so = self.env["sale.order"].sudo().create({
                     "name": f"QA6-PUSH-{idx}",
                     "partner_id": self.bun_partner.id,
+                    "user_id": other_sales.id,
                     "company_id": self.company.id,
                     "warehouse_id": self.warehouse.id,
                     "order_line": [Command.create({
@@ -3430,6 +3448,7 @@ if HAS_ODOO:
                 })
                 so.with_context(monta_skip_push=True).action_confirm()
                 pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                self.assertNotEqual(so.user_id, u)
                 with patch.object(
                     MontaClient, "request", autospec=True,
                     return_value=(200, {"OrderId": 86000 + idx}),
@@ -3437,6 +3456,15 @@ if HAS_ODOO:
                     ok = pk.with_user(u).action_push_to_monta()
                 self.assertTrue(ok)
                 self.assertTrue(pk.sudo().monta_pushed)
+                so_notes = so.sudo().message_ids.filtered(
+                    lambda m: "sent to Monta" in (m.body or "")
+                )
+                self.assertTrue(so_notes, f"Internal note must be posted on SO for {u.login}")
+                self.assertEqual(
+                    so_notes[0].author_id,
+                    u.partner_id,
+                    f"Internal note author must remain {u.login}",
+                )
 
         def test_35_qa7_surcharge_creation_dutch_lang_and_controller_savepoint(self):
             from ..controllers import monta_pickup as mp_mod
@@ -4013,6 +4041,8 @@ if HAS_ODOO:
                     self.assertEqual(len(ok_posts_qty), 1)
                     self.assertTrue(pk_q1.monta_pushed)
 
+                    if getattr(so_qty, "locked", False):
+                        so_qty.action_unlock()
                     so_qty.order_line[:1].write({"product_uom_qty": 3.0})
                     out_q = so_qty.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing").sorted("id")
                     self.assertEqual(len(out_q), 2)
@@ -4050,6 +4080,8 @@ if HAS_ODOO:
                     self.assertEqual(len(ok_posts_new), 1)
                     self.assertTrue(pk_n1.monta_pushed)
 
+                    if getattr(so_np, "locked", False):
+                        so_np.action_unlock()
                     self.env["sale.order.line"].sudo().create({
                         "order_id": so_np.id,
                         "product_id": prod_b.id,
@@ -4091,10 +4123,25 @@ if HAS_ODOO:
                 "flush_all",
                 side_effect=_SimulatedSerializationError("could not serialize access due to concurrent update"),
             ):
-                with self.assertRaises(_SimulatedSerializationError):
+                raised_acquire = False
+                try:
                     pk._monta_acquire_picking_row_lock()
-                with self.assertRaises(_SimulatedSerializationError):
+                except _SimulatedSerializationError:
+                    raised_acquire = True
+                self.assertTrue(
+                    raised_acquire,
+                    "_monta_acquire_picking_row_lock must raise flush_all errors instead of returning locked",
+                )
+
+                raised_skip = False
+                try:
                     pk._monta_try_lock_picking_skip_locked()
+                except _SimulatedSerializationError:
+                    raised_skip = True
+                self.assertTrue(
+                    raised_skip,
+                    "_monta_try_lock_picking_skip_locked must raise flush_all errors instead of returning locked",
+                )
 
             # 2. Error from the lock query itself MUST be caught as "locked"
             orig_execute = self.env.cr.execute

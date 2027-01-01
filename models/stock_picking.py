@@ -32,6 +32,29 @@ from ..utils.html_markup import Markup
 
 _logger = logging.getLogger(__name__)
 
+
+def _monta_post_note_sudo(record, body, subtype_xmlid="mail.mt_note"):
+    """Post an internal chatter note with sudo(), preserving the calling user as author, without aborting the tx."""
+    if not record:
+        return
+    user = getattr(record.env, "user", None)
+    user_sudo = user.sudo() if user and hasattr(user, "sudo") else user
+    partner = getattr(user_sudo, "partner_id", False) if user_sudo else False
+    kwargs = {"body": body}
+    if subtype_xmlid:
+        kwargs["subtype_xmlid"] = subtype_xmlid
+    if partner and getattr(partner, "id", False):
+        kwargs["author_id"] = partner.id
+    try:
+        with record.env.cr.savepoint():
+            record.sudo().message_post(**kwargs)
+    except Exception:
+        _logger.exception(
+            "[Monta] Failed posting internal note on %s(%s)",
+            getattr(record, "_name", "record"),
+            getattr(record, "id", "?"),
+        )
+
 _EXTRA_SUFFIX_RE = re.compile(r"-EXTRA(\d+)$", re.IGNORECASE)
 _COPY_EXTRA_HINT = "Mark this as an extra delivery to send it again."
 _DAILY_UNSHIPPED_ACTIVITY_SUMMARY = "Monta: Sent deliveries not shipped after 2 business days"
@@ -1123,9 +1146,9 @@ class StockPicking(models.Model):
             return
         label = self._monta_delivery_label()
         msg = f"⚠️ Monta Integration: {label} {self.name} is not sent to Monta due to: {reason}"
-        self.message_post(body=msg, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(self, msg, subtype_xmlid="mail.mt_note")
         if self.sale_id:
-            self.sale_id.message_post(body=msg, subtype_xmlid="mail.mt_note")
+            _monta_post_note_sudo(self.sale_id, msg, subtype_xmlid="mail.mt_note")
 
     def _is_monta_push_eligible(self):
         """Check if this picking should be pushed to Monta."""
@@ -1521,9 +1544,9 @@ class StockPicking(models.Model):
 
         label = self._monta_delivery_label()
         msg = f"❌ Monta Integration: {label} {self.name} not sent to Monta: {error_msg}"
-        self.message_post(body=msg, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(self, msg, subtype_xmlid="mail.mt_note")
         if sale_order:
-            sale_order.message_post(body=msg, subtype_xmlid="mail.mt_note")
+            _monta_post_note_sudo(sale_order, msg, subtype_xmlid="mail.mt_note")
 
         if "monta.sale.log" in self.env:
             try:
@@ -3441,9 +3464,9 @@ class StockPicking(models.Model):
         if should_post_note:
             label = self._monta_delivery_label()
             msg = f"⏳ Monta Integration: {label} {self.name} ({webshop_order_id or 'no ref'}) stays pending and will be retried: {pending_msg}"
-            self.message_post(body=msg, subtype_xmlid="mail.mt_note")
+            _monta_post_note_sudo(self, msg, subtype_xmlid="mail.mt_note")
             if sale_order:
-                sale_order.message_post(body=msg, subtype_xmlid="mail.mt_note")
+                _monta_post_note_sudo(sale_order, msg, subtype_xmlid="mail.mt_note")
 
     def _monta_make_webshop_order_id(self, so, invoice=None):
         self.ensure_one()
@@ -3472,9 +3495,9 @@ class StockPicking(models.Model):
                     f"ℹ️ Monta Integration: {label} {self.name} marked as extra delivery after error — "
                     f"changed Monta order number from {old_wid} to {new_wid}."
                 )
-                self.message_post(body=note, subtype_xmlid="mail.mt_note")
+                _monta_post_note_sudo(self, note, subtype_xmlid="mail.mt_note")
                 if so:
-                    so.message_post(body=note, subtype_xmlid="mail.mt_note")
+                    _monta_post_note_sudo(so, note, subtype_xmlid="mail.mt_note")
                 return new_wid
             return self.monta_webshop_order_id
 
@@ -5856,9 +5879,9 @@ class StockPicking(models.Model):
                 f"with {speed_str}."
             )
 
-        self.message_post(body=msg_success, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(self, msg_success, subtype_xmlid="mail.mt_note")
         if sale_order:
-            sale_order.message_post(body=msg_success, subtype_xmlid="mail.mt_note")
+            _monta_post_note_sudo(sale_order, msg_success, subtype_xmlid="mail.mt_note")
 
         # Write solved note on any linked support ticket without closing it (non-blocking)
         self._monta_notify_ticket_resolved(
@@ -6983,9 +7006,9 @@ class StockPicking(models.Model):
             f"❌ Monta Integration: {label} {self.name} is not sent to Monta "
             f"due to API error: {sanitized_err}"
         )
-        self.message_post(body=msg_err_post, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(self, msg_err_post, subtype_xmlid="mail.mt_note")
         if sale_order:
-            sale_order.message_post(body=msg_err_post, subtype_xmlid="mail.mt_note")
+            _monta_post_note_sudo(sale_order, msg_err_post, subtype_xmlid="mail.mt_note")
 
         if "monta.confirmation.retry" in self.env:
             self.env["monta.confirmation.retry"].sudo().record_failure(
@@ -7141,17 +7164,9 @@ class StockPicking(models.Model):
     def _monta_post_internal_note(self, body, include_so=True):
         """Post an internal-only Log Note (subtype_xmlid='mail.mt_note') — never emails customers."""
         self.ensure_one()
-        try:
-            with self.env.cr.savepoint():
-                self.message_post(body=body, subtype_xmlid="mail.mt_note")
-        except Exception:
-            _logger.exception("[Monta] Failed posting internal note on picking %s", self.name)
+        _monta_post_note_sudo(self, body, subtype_xmlid="mail.mt_note")
         if include_so and self.sale_id:
-            try:
-                with self.env.cr.savepoint():
-                    self.sale_id.message_post(body=body, subtype_xmlid="mail.mt_note")
-            except Exception:
-                _logger.exception("[Monta] Failed posting internal note on SO %s", self.sale_id.name)
+            _monta_post_note_sudo(self.sale_id, body, subtype_xmlid="mail.mt_note")
 
     def _monta_had_timeout_push(self, db_pushed=False, db_push_state=None):
         self.ensure_one()
@@ -7220,15 +7235,12 @@ class StockPicking(models.Model):
                     )
             except Exception:
                 pass
-        if self.sale_id and self.sale_id.state == "cancel":
-            try:
-                with self.env.cr.savepoint():
-                    self.sale_id.message_post(
-                        body=f"⏳ Monta Integration: Order is cancelled, but delivery {self.name} waits for cancel in Monta.",
-                        subtype_xmlid="mail.mt_note",
-                    )
-            except Exception:
-                pass
+        if self.sale_id and self.sale_id.sudo().state == "cancel":
+            _monta_post_note_sudo(
+                self.sale_id,
+                f"⏳ Monta Integration: Order is cancelled, but delivery {self.name} waits for cancel in Monta.",
+                subtype_xmlid="mail.mt_note",
+            )
 
     def _monta_send_cancel_request(self, webshop_id, note="Delivery Cancelled in Odoo"):
         self.ensure_one()

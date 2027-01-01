@@ -48,6 +48,29 @@ from .stock_picking import _monta_lock_key_int64
 
 _logger = logging.getLogger(__name__)
 
+
+def _monta_post_note_sudo(record, body, subtype_xmlid=None):
+    """Post an internal chatter note with sudo(), preserving the calling user as author, without aborting the tx."""
+    if not record:
+        return
+    user = getattr(record.env, "user", None)
+    user_sudo = user.sudo() if user and hasattr(user, "sudo") else user
+    partner = getattr(user_sudo, "partner_id", False) if user_sudo else False
+    kwargs = {"body": body}
+    if subtype_xmlid:
+        kwargs["subtype_xmlid"] = subtype_xmlid
+    if partner and getattr(partner, "id", False):
+        kwargs["author_id"] = partner.id
+    try:
+        with record.env.cr.savepoint():
+            record.sudo().message_post(**kwargs)
+    except Exception:
+        _logger.exception(
+            "[Monta] Failed posting internal note on %s(%s)",
+            getattr(record, "_name", "record"),
+            getattr(record, "id", "?"),
+        )
+
 # Renewal invoices older than this many days are treated as historical backlog
 # and will NOT trigger a new delivery.
 RENEWAL_LOOKBACK_DAYS = 7
@@ -594,9 +617,9 @@ class MontaSubscriptionSync(models.Model):
                         f"was created. Please check if the customer was charged twice."
                     )
                     _logger.warning("[Monta Sub Sync] %s", warn_msg)
-                    so.message_post(body=warn_msg, subtype_xmlid="mail.mt_note")
+                    _monta_post_note_sudo(so, warn_msg, subtype_xmlid="mail.mt_note")
                     if invoice:
-                        invoice.message_post(body=warn_msg, subtype_xmlid="mail.mt_note")
+                        _monta_post_note_sudo(invoice, warn_msg, subtype_xmlid="mail.mt_note")
                     if "monta.sale.log" in self.env:
                         try:
                             self.env["monta.sale.log"].sudo().log_event(
@@ -753,12 +776,13 @@ class MontaSubscriptionSync(models.Model):
             picking.action_cancel()
             
             # Post a chatter note on the SO for cancellation visibility
-            so.message_post(
-                body=(
+            _monta_post_note_sudo(
+                so,
+                (
                     f"🚫 Monta Integration: Subscription renewal delivery {picking.name} "
                     f"was cancelled automatically because Route Filter: Skip Subscriptions? "
                     f"is disabled/blocking subscription renewals from being sent."
-                )
+                ),
             )
         else:
             _logger.info(

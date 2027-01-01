@@ -27,6 +27,29 @@ from odoo.exceptions import AccessError, UserError
 
 _logger = logging.getLogger(__name__)
 
+
+def _monta_post_note_sudo(record, body, subtype_xmlid="mail.mt_note"):
+    """Post an internal chatter note with sudo(), preserving the calling user as author, without aborting the tx."""
+    if not record:
+        return
+    user = getattr(record.env, "user", None)
+    user_sudo = user.sudo() if user and hasattr(user, "sudo") else user
+    partner = getattr(user_sudo, "partner_id", False) if user_sudo else False
+    kwargs = {"body": body}
+    if subtype_xmlid:
+        kwargs["subtype_xmlid"] = subtype_xmlid
+    if partner and getattr(partner, "id", False):
+        kwargs["author_id"] = partner.id
+    try:
+        with record.env.cr.savepoint():
+            record.sudo().message_post(**kwargs)
+    except Exception:
+        _logger.exception(
+            "[Monta] Failed posting internal note on %s(%s)",
+            getattr(record, "_name", "record"),
+            getattr(record, "id", "?"),
+        )
+
 _ACCEPTED_MOLLIE_RENEWAL_STATUSES = ("open", "pending", "authorized", "paid")
 _ACCEPTED_CHECKOUT_TX_STATES = ("done", "authorized")
 _ACCEPTED_INVOICE_PAYMENT_STATES = ("paid", "in_payment")
@@ -513,8 +536,8 @@ class AccountMove(models.Model):
             f"☕ Monta Integration: Coffee delivery {picking.name}{wid_info} created manually{extra_tag} "
             f"for invoice {move.name} by {user_name}."
         )
-        move.message_post(body=note_body, subtype_xmlid="mail.mt_note")
-        so.message_post(body=note_body, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(move, note_body, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(so, note_body, subtype_xmlid="mail.mt_note")
 
         return {
             "type": "ir.actions.client",
@@ -1015,8 +1038,8 @@ class AccountMove(models.Model):
             move.name, so.name, reason,
         )
         note_body = f"ℹ️ Monta Integration: No coffee delivery created for invoice {move.name}. {reason}"
-        move.message_post(body=note_body, subtype_xmlid="mail.mt_note")
-        so.message_post(body=note_body, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(move, note_body, subtype_xmlid="mail.mt_note")
+        _monta_post_note_sudo(so, note_body, subtype_xmlid="mail.mt_note")
 
         # Keep historical pre-Step-4 invoices off the list even if Finance resets one to draft later
         baseline = cfg.require_accepted_payment_since if cfg else False
