@@ -1106,6 +1106,7 @@ class SaleOrder(models.Model):
         for l in self.order_line:
             if (
                 l.product_id
+                and getattr(l.product_id, "type", False) != "service"
                 and l.product_uom_qty > 0
                 and not l.is_delivery
                 and not getattr(l, "is_monta_surcharge", False)

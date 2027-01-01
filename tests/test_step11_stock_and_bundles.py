@@ -136,6 +136,21 @@ class _Step11StaticMixin:
         ):
             self.assertNotIn(forbidden, src)
 
+    def test_static_04_qa11_prepare_monta_lines_skips_service_not_reward_flag(self):
+        with open(os.path.join(ROOT_DIR, "models/sale_order.py"), "r", encoding="utf-8") as fh:
+            src = fh.read()
+        start = src.find("def _prepare_monta_lines(self):")
+        self.assertGreater(start, 0)
+        end = src.find("def _prepare_monta_lines_from_components", start)
+        self.assertGreater(end, start)
+        method_src = src[start:end]
+        self.assertIn('!= "service"', method_src)
+        self.assertIn("l.product_uom_qty > 0", method_src)
+        self.assertIn("not l.is_delivery", method_src)
+        self.assertIn("is_monta_surcharge", method_src)
+        self.assertIn("is_monta_delivery_surcharge", method_src)
+        self.assertNotIn("is_reward_line", method_src)
+
 
 # ==============================================================================
 # Local Unit Tests (no real Odoo required)
@@ -457,6 +472,68 @@ if not HAS_ODOO:
             self.assertEqual(highest_seen, 94002)
             self.assertEqual(before_count, 1)
             self.assertEqual(booked_ids, [94002])
+
+        def test_local_qa11_service_filter_keeps_physical_rewards(self):
+            def filter_lines(order_lines):
+                return [
+                    (l.product_id, l.product_uom_qty)
+                    for l in order_lines
+                    if (
+                        l.product_id
+                        and getattr(l.product_id, "type", False) != "service"
+                        and l.product_uom_qty > 0
+                        and not l.is_delivery
+                        and not getattr(l, "is_monta_surcharge", False)
+                        and not getattr(l, "is_monta_delivery_surcharge", False)
+                    )
+                ]
+
+            coffee = SimpleNamespace(name="Coffee", type="consu", default_code="COFFEE-1KG")
+            free_coffee = SimpleNamespace(name="Free Coffee", type="consu", default_code="FREE-COFFEE")
+            disc_no_sku = SimpleNamespace(name="Discount", type="service", default_code=False)
+            disc_sku = SimpleNamespace(name="Discount DISC", type="service", default_code="DISC")
+            gift_card = SimpleNamespace(name="Gift Card", type="service", default_code=False)
+            delivery = SimpleNamespace(name="Delivery", type="service", default_code=False)
+            phys_no_sku = SimpleNamespace(name="Physical No SKU", type="consu", default_code=False)
+
+            def mk_line(prod, qty=1.0, is_delivery=False, is_reward_line=False, price_unit=10.0):
+                return SimpleNamespace(
+                    product_id=prod,
+                    product_uom_qty=qty,
+                    is_delivery=is_delivery,
+                    is_reward_line=is_reward_line,
+                    is_monta_surcharge=False,
+                    is_monta_delivery_surcharge=False,
+                    price_unit=price_unit,
+                )
+
+            # 1. Coffee + discount without SKU + delivery (+ gift card): only coffee kept
+            res1 = filter_lines([
+                mk_line(coffee, 1.0, price_unit=25.0),
+                mk_line(disc_no_sku, 1.0, is_reward_line=True, price_unit=-5.0),
+                mk_line(gift_card, 1.0, price_unit=-10.0),
+                mk_line(delivery, 1.0, is_delivery=True, price_unit=4.95),
+            ])
+            self.assertEqual(res1, [(coffee, 1.0)])
+
+            # 2. Same with discount product that has SKU DISC: identical
+            res2 = filter_lines([
+                mk_line(coffee, 1.0, price_unit=25.0),
+                mk_line(disc_sku, 1.0, is_reward_line=True, price_unit=-5.0),
+                mk_line(delivery, 1.0, is_delivery=True, price_unit=4.95),
+            ])
+            self.assertEqual(res2, [(coffee, 1.0)])
+
+            # 3. Coffee + free coffee reward (physical, price 0, is_reward_line=True): both kept
+            res3 = filter_lines([
+                mk_line(coffee, 1.0, price_unit=25.0),
+                mk_line(free_coffee, 1.0, is_reward_line=True, price_unit=0.0),
+            ])
+            self.assertEqual(res3, [(coffee, 1.0), (free_coffee, 1.0)])
+
+            # 4. Physical product without SKU is NOT skipped (so Fix 2 still applies)
+            res4 = filter_lines([mk_line(phys_no_sku, 1.0, price_unit=15.0)])
+            self.assertEqual(res4, [(phys_no_sku, 1.0)])
 
 
 # ==============================================================================
@@ -3565,4 +3642,269 @@ if HAS_ODOO:
                 self.assertIn(sales_grp, menu.groups_id)
                 self.assertFalse(bool(menu.groups_id & stock_only.groups_id))
                 self.assertTrue(bool(menu.groups_id & sales_user.groups_id))
+
+        def test_38_qa11_service_lines_skipped_free_physical_rewards_sent(self):
+            import json as _json
+
+            def _make_phys(name, sku=False, price=25.0):
+                vals = {
+                    "name": name,
+                    "default_code": sku,
+                    "monta_sku": sku,
+                    "barcode": False,
+                    "list_price": price,
+                    "company_id": self.company.id,
+                }
+                if "is_storable" in self.env["product.product"]._fields:
+                    vals.update({"type": "consu", "is_storable": True})
+                else:
+                    vals["type"] = "product"
+                return self.env["product.product"].sudo().create(vals)
+
+            free_coffee = _make_phys("Test Free Coffee Reward QA11", sku="TEST-FREE-COFFEE", price=0.0)
+            phys_no_sku = _make_phys("Test Physical Without SKU QA11", sku=False, price=15.0)
+            disc_no_sku = self.env["product.product"].sudo().create({
+                "name": "Test Discount Without SKU QA11",
+                "type": "service",
+                "default_code": False,
+                "monta_sku": False,
+                "barcode": False,
+                "list_price": -5.0,
+                "company_id": self.company.id,
+            })
+            disc_with_sku = self.env["product.product"].sudo().create({
+                "name": "Test Discount DISC QA11",
+                "type": "service",
+                "default_code": "DISC",
+                "monta_sku": "DISC",
+                "barcode": False,
+                "list_price": -5.0,
+                "company_id": self.company.id,
+            })
+            delivery_prod = self.env["product.product"].sudo().create({
+                "name": "Test Delivery Service QA11",
+                "type": "service",
+                "default_code": False,
+                "monta_sku": False,
+                "barcode": False,
+                "list_price": 4.95,
+                "company_id": self.company.id,
+            })
+
+            # Seed stock in warehouse stock location so immediate validation works with switches OFF
+            for prod in (self.coffee, free_coffee):
+                q = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                    "product_id": prod.id,
+                    "location_id": self.warehouse.lot_stock_id.id,
+                    "inventory_quantity": 500.0,
+                })
+                q.action_apply_inventory()
+
+            has_tax_id = "tax_id" in self.env["sale.order.line"]._fields
+            has_reward_field = "is_reward_line" in self.env["sale.order.line"]._fields
+
+            def _line(prod, qty=1.0, price=None, is_delivery=False):
+                vals = {
+                    "product_id": prod.id,
+                    "product_uom_qty": qty,
+                    "is_delivery": is_delivery,
+                }
+                if price is not None:
+                    vals["price_unit"] = price
+                if has_tax_id:
+                    vals["tax_id"] = [Command.clear()]
+                return Command.create(vals)
+
+            def _normalize_payload(payload):
+                out = _json.loads(_json.dumps(payload))
+                out.pop("WebshopOrderId", None)
+                out.pop("Reference", None)
+                if isinstance(out.get("Invoice"), dict):
+                    out["Invoice"].pop("WebshopFactuurID", None)
+                return out
+
+            def _confirm_and_push(so, switches_on):
+                posts = []
+
+                def fake_post(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        posts.append(payload)
+                    return 200, {"OrderId": 88000 + len(posts)}
+
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_post):
+                    so.action_confirm()
+                    self.assertEqual(so.state, "sale")
+                    pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                    self.assertTrue(pk)
+                    if switches_on:
+                        self.assertEqual(pk.monta_push_state, "pending")
+                        pk.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+                return pk, posts
+
+            expected_coffee_only = [{
+                "Sku": "TEST-BUN-1KG",
+                "OrderedQuantity": 1,
+                "Description": "TEST-BUN-1KG",
+            }]
+
+            for switches_on in (False, True):
+                tag = "ON" if switches_on else "OFF"
+                self.cfg.write({
+                    "enabled": True,
+                    "enable_route_filter": False,
+                    "home_delivery_only": switches_on,
+                    "use_improved_address_split": switches_on,
+                    "convert_uom_and_check_whole_qty": switches_on,
+                    "use_fixed_renewal_order_id": switches_on,
+                    "enable_error_classification_and_tickets": switches_on,
+                    "enable_returned_parcel_tickets": switches_on,
+                    "validate_only_on_monta_shipped": switches_on,
+                    "require_accepted_payment": switches_on,
+                    "inbound_receipt_sync_enable": switches_on,
+                    "inbound_restrict_manual_edit": switches_on,
+                    "bun_import_enable": switches_on,
+                    "portal_import_enable": switches_on,
+                    "stock_diff_enable": switches_on,
+                })
+
+                # 1. Coffee + discount without SKU + delivery line:
+                #    order confirms AND is sent, payload has only the coffee.
+                so1 = self.env["sale.order"].sudo().create({
+                    "name": f"QA11-DISC-NOSKU-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [
+                        _line(self.coffee, qty=1.0, price=25.0),
+                        _line(disc_no_sku, qty=1.0, price=-5.0),
+                        _line(delivery_prod, qty=1.0, price=4.95, is_delivery=True),
+                    ],
+                })
+                pk1, posts1 = _confirm_and_push(so1, switches_on)
+                self.assertTrue(pk1.monta_pushed, f"Case 1 ({tag}): order must be sent to Monta")
+                self.assertFalse(pk1.monta_push_error, f"Case 1 ({tag}): no push error expected")
+                self.assertEqual(len(posts1), 1, f"Case 1 ({tag}): expected 1 POST /order")
+                self.assertEqual(posts1[0]["Lines"], expected_coffee_only)
+                self.assertEqual(so1._prepare_monta_lines(), expected_coffee_only)
+                self.assertFalse(disc_no_sku.default_code)
+                self.assertFalse(disc_no_sku.monta_sku)
+                self.assertFalse(disc_no_sku.barcode)
+
+                # 2. Same with a discount product that has SKU DISC: same payload.
+                so2 = self.env["sale.order"].sudo().create({
+                    "name": f"QA11-DISC-SKU-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [
+                        _line(self.coffee, qty=1.0, price=25.0),
+                        _line(disc_with_sku, qty=1.0, price=-5.0),
+                        _line(delivery_prod, qty=1.0, price=4.95, is_delivery=True),
+                    ],
+                })
+                pk2, posts2 = _confirm_and_push(so2, switches_on)
+                self.assertTrue(pk2.monta_pushed, f"Case 2 ({tag}): order must be sent to Monta")
+                self.assertFalse(pk2.monta_push_error, f"Case 2 ({tag}): no push error expected")
+                self.assertEqual(len(posts2), 1, f"Case 2 ({tag}): expected 1 POST /order")
+                self.assertEqual(posts2[0]["Lines"], expected_coffee_only)
+                self.assertEqual(so2._prepare_monta_lines(), expected_coffee_only)
+                self.assertEqual(
+                    _normalize_payload(posts2[0]),
+                    _normalize_payload(posts1[0]),
+                    f"Case 2 ({tag}): payload with SKU DISC must match Case 1",
+                )
+
+                # 3. Coffee + free coffee reward (physical, price 0): both are in the payload.
+                so3 = self.env["sale.order"].sudo().create({
+                    "name": f"QA11-FREE-REWARD-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [
+                        _line(self.coffee, qty=1.0, price=25.0),
+                        _line(free_coffee, qty=1.0, price=0.0),
+                    ],
+                })
+                pk3, posts3 = _confirm_and_push(so3, switches_on)
+                self.assertTrue(pk3.monta_pushed, f"Case 3 ({tag}): order must be sent to Monta")
+                self.assertFalse(pk3.monta_push_error, f"Case 3 ({tag}): no push error expected")
+                self.assertEqual(len(posts3), 1, f"Case 3 ({tag}): expected 1 POST /order")
+                sent_by_sku = {row["Sku"]: row["OrderedQuantity"] for row in posts3[0]["Lines"]}
+                self.assertEqual(
+                    sent_by_sku,
+                    {"TEST-BUN-1KG": 1, "TEST-FREE-COFFEE": 1},
+                    f"Case 3 ({tag}): both coffee and free coffee reward must be in payload",
+                )
+                so3_by_sku = {row["Sku"]: row["OrderedQuantity"] for row in so3._prepare_monta_lines()}
+                self.assertEqual(so3_by_sku, {"TEST-BUN-1KG": 1, "TEST-FREE-COFFEE": 1})
+
+                if has_reward_field:
+                    free_line = so3.order_line.filtered(lambda l: l.product_id.id == free_coffee.id)[:1]
+                    _ = free_line.is_reward_line
+                    self.env.cache.set(free_line, free_line._fields["is_reward_line"], True)
+                    self.assertTrue(free_line.is_reward_line)
+                    so3_reward_by_sku = {
+                        row["Sku"]: row["OrderedQuantity"] for row in so3._prepare_monta_lines()
+                    }
+                    self.assertEqual(
+                        so3_reward_by_sku,
+                        {"TEST-BUN-1KG": 1, "TEST-FREE-COFFEE": 1},
+                        f"Case 3 ({tag}): physical line with is_reward_line=True must still be sent",
+                    )
+
+                # 4. Coffee without discount: payload same as before.
+                so4 = self.env["sale.order"].sudo().create({
+                    "name": f"QA11-COFFEE-ONLY-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [
+                        _line(self.coffee, qty=1.0, price=25.0),
+                    ],
+                })
+                pk4, posts4 = _confirm_and_push(so4, switches_on)
+                self.assertTrue(pk4.monta_pushed, f"Case 4 ({tag}): order must be sent to Monta")
+                self.assertFalse(pk4.monta_push_error, f"Case 4 ({tag}): no push error expected")
+                self.assertEqual(len(posts4), 1, f"Case 4 ({tag}): expected 1 POST /order")
+                p4 = posts4[0]
+                self.assertEqual(p4["WebshopOrderId"], so4.name)
+                self.assertEqual(p4["Reference"], pk4.name)
+                self.assertEqual(p4["Lines"], expected_coffee_only)
+                self.assertEqual(p4["Lines"], posts1[0]["Lines"])
+                self.assertEqual(p4["Lines"], posts2[0]["Lines"])
+                self.assertEqual(p4["ConsumerDetails"], posts1[0]["ConsumerDetails"])
+                self.assertEqual(p4["Invoice"]["PaymentMethodDescription"], "Odoo Order")
+                self.assertAlmostEqual(p4["Invoice"]["AmountInclTax"], float(so4.amount_total), places=2)
+                self.assertAlmostEqual(p4["Invoice"]["TotalTax"], 0.0, places=2)
+                self.assertEqual(p4["Invoice"]["WebshopFactuurID"], pk4.id)
+                self.assertEqual(p4["Invoice"]["Currency"], so4.currency_id.name or "EUR")
+                if switches_on:
+                    self.assertNotIn("PhoneNumber", p4["ConsumerDetails"]["DeliveryAddress"])
+                    self.assertNotIn("EmailAddress", p4["ConsumerDetails"]["DeliveryAddress"])
+                else:
+                    self.assertEqual(p4["ConsumerDetails"]["DeliveryAddress"]["PhoneNumber"], "0000000000")
+                    self.assertEqual(p4["ConsumerDetails"]["DeliveryAddress"]["EmailAddress"], "test@example.com")
+
+                # Fix 2 guard: physical product without SKU still confirms without calling Monta
+                so_phys = self.env["sale.order"].sudo().create({
+                    "name": f"QA11-PHYS-NOSKU-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [
+                        _line(phys_no_sku, qty=1.0, price=15.0),
+                    ],
+                })
+                with patch.object(
+                    MontaClient, "request", autospec=True,
+                    side_effect=AssertionError("Must not call Monta for physical product without SKU"),
+                ):
+                    so_phys.action_confirm()
+                    self.assertEqual(so_phys.state, "sale")
+                    pk_phys = so_phys.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                    self.assertTrue(pk_phys)
+                    if switches_on:
+                        pk_phys.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+                self.assertFalse(pk_phys.monta_pushed, f"Fix 2 ({tag}): physical product without SKU must not send")
+                self.assertTrue(pk_phys.monta_push_error, f"Fix 2 ({tag}): missing SKU error must be recorded")
 
