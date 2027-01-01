@@ -320,7 +320,7 @@ class MontaStockDiff(models.Model):
                 ("inbound_type", "=", "Inbound"),
                 ("quarantaine", "=", False),
                 ("quantity", ">", 0.0),
-                ("state", "in", ("draft_unforecasted", "needs_review", "error")),
+                ("state", "in", ("to_book", "draft_unforecasted", "needs_review", "error")),
             ])
             for ev in events:
                 pick = ev.picking_id

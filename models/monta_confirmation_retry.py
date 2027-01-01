@@ -393,11 +393,11 @@ class MontaConfirmationRetry(models.Model):
                                 "qty": float(it.get("qty") or 0.0),
                                 "received_dt": rec_dt,
                             })
-                    # Also include any additional needs_review events linked to this picking
+                    # Also include any additional needs_review / to_book events linked to this picking
                     if "monta.inbound.event" in self.env:
                         extra_evs = self.env["monta.inbound.event"].sudo().search([
                             ("picking_id", "=", picking.id),
-                            ("state", "=", "needs_review"),
+                            ("state", "in", ("needs_review", "to_book")),
                             ("product_id", "!=", False),
                             ("id", "not in", list(seen_ev_ids)),
                         ], order="monta_inbound_id asc")

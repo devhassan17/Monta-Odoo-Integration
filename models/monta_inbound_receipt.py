@@ -38,6 +38,7 @@ class MontaInboundEvent(models.Model):
 
     state = fields.Selection(
         selection=[
+            ("to_book", "Waiting to be booked"),
             ("booked", "Booked & Validated"),
             ("draft_unforecasted", "Draft Receipt Created (No Forecast)"),
             ("needs_review", "Needs Human Review"),
@@ -45,7 +46,7 @@ class MontaInboundEvent(models.Model):
             ("error", "Error"),
         ],
         string="Status",
-        default="booked",
+        default="to_book",
         required=True,
         index=True,
     )
@@ -625,6 +626,38 @@ class MontaInboundReceiptService(models.AbstractModel):
         picking_po_map = {}
         highest_seen_id = cfg.inbound_last_id
 
+        # 0. Resume any existing 'to_book' events from an earlier interrupted run
+        pending_to_book = Event.search([
+            ("state", "=", "to_book"),
+        ], order="monta_inbound_id asc")
+        for pev in pending_to_book:
+            pick = pev.picking_id
+            if not pick:
+                continue
+            if pick.state == "done":
+                with self.env.cr.savepoint():
+                    pev.sudo().write({
+                        "state": "needs_review",
+                        "note": (
+                            f"Event was waiting to be booked, but receipt {pick.name} is already done. "
+                            f"Stock was not changed; please review manually."
+                        ),
+                    })
+                if can_commit:
+                    self._monta_commit_cursor()
+                continue
+            if pick.state == "cancel" or not pev.product_id:
+                continue
+            po_rec = pev.purchase_order_id or pick.purchase_id
+            grouped_for_picking[pick.id].append({
+                "event": pev,
+                "row": {},
+                "product": pev.product_id,
+                "qty": float(pev.quantity or 0.0),
+                "received_dt": pev.received_at or fields.Datetime.now(),
+            })
+            picking_po_map[pick.id] = (pick, po_rec)
+
         for row in rows:
             inb_id = int(row.get("Id") or 0)
             if inb_id <= 0:
@@ -738,7 +771,7 @@ class MontaInboundReceiptService(models.AbstractModel):
                     "product_id": prod.id,
                     "purchase_order_id": po.id if po else False,
                     "picking_id": open_picking.id,
-                    "state": "booked",
+                    "state": "to_book",
                     "raw_json": json.dumps(row, ensure_ascii=False),
                 })
                 grouped_for_picking[open_picking.id].append({
@@ -777,6 +810,29 @@ class MontaInboundReceiptService(models.AbstractModel):
                         self._monta_commit_cursor()
                 except Exception as exc:
                     summary["errors"] += 1
+                    err_txt = f"Draft receipt creation failed: {exc}"
+                    try:
+                        with self.env.cr.savepoint():
+                            if not Event.search([("monta_inbound_id", "=", inb_id)], limit=1):
+                                Event.create({
+                                    "monta_inbound_id": inb_id,
+                                    "inbound_type": inb_type,
+                                    "sku": sku,
+                                    "quantity": qty,
+                                    "received_at": received_dt,
+                                    "forecast_reference": forecast_ref,
+                                    "inbound_reference": inb_ref,
+                                    "quarantaine": quarantaine,
+                                    "product_id": prod.id,
+                                    "purchase_order_id": po.id if po else False,
+                                    "state": "error",
+                                    "note": err_txt,
+                                    "raw_json": json.dumps(row, ensure_ascii=False),
+                                })
+                        if can_commit:
+                            self._monta_commit_cursor()
+                    except Exception:
+                        _logger.exception("[Monta Inbound] Failed recording draft-error event #%s", inb_id)
                     Log.log_event(
                         name=f"Unforecasted Draft Receipt Creation Failed #{inb_id}",
                         payload={"inbound": row, "error": str(exc)},
@@ -788,12 +844,12 @@ class MontaInboundReceiptService(models.AbstractModel):
         # 5. Apply grouped receipts per open Monta/IN picking (savepoint per picking)
         for pick_id, items in grouped_for_picking.items():
             open_picking, po = picking_po_map[pick_id]
-            # Adjustment 6: Merge any prior unbooked (needs_review) inbound events on this same
+            # Adjustment 6: Merge any prior unbooked (needs_review / to_book) inbound events on this same
             # waiting receipt so a second batch adds to the first without ever double-counting.
             new_ev_ids = {it["event"].id for it in items if it.get("event")}
             prior_events = Event.search([
                 ("picking_id", "=", open_picking.id),
-                ("state", "=", "needs_review"),
+                ("state", "in", ("needs_review", "to_book")),
                 ("product_id", "!=", False),
                 ("id", "not in", list(new_ev_ids)),
             ], order="monta_inbound_id asc")
@@ -874,7 +930,7 @@ class MontaInboundReceiptService(models.AbstractModel):
         if highest_seen_id > cfg.inbound_last_id:
             cfg._monta_write_config_safe({"inbound_last_id": highest_seen_id}, allow_commit=can_commit)
 
-        if summary["fetched"] or summary["errors"]:
+        if summary["fetched"] or summary["booked"] or summary["errors"]:
             Log.log_event(
                 name=(
                     f"Monta Inbound Receipt Sync Summary — "

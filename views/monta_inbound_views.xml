@@ -7,7 +7,7 @@
         <field name="arch" type="xml">
             <list string="Monta Inbound Receipts" create="0" edit="0" default_order="monta_inbound_id desc"
                   decoration-success="state == 'booked'"
-                  decoration-warning="state in ('draft_unforecasted', 'needs_review')"
+                  decoration-warning="state in ('to_book', 'draft_unforecasted', 'needs_review')"
                   decoration-danger="state == 'error'"
                   decoration-muted="state == 'ignored_return'">
                 <field name="monta_inbound_id"/>
@@ -21,7 +21,7 @@
                 <field name="purchase_order_id"/>
                 <field name="state" widget="badge"
                        decoration-success="state == 'booked'"
-                       decoration-warning="state in ('draft_unforecasted', 'needs_review')"
+                       decoration-warning="state in ('to_book', 'draft_unforecasted', 'needs_review')"
                        decoration-danger="state == 'error'"
                        decoration-info="state == 'ignored_return'"/>
                 <field name="note" optional="show"/>

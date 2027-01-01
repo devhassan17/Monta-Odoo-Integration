@@ -3905,7 +3905,7 @@ class StockPicking(models.Model):
             if p.picking_type_code == "incoming" and "monta.inbound.event" in p.env:
                 pending_evs = p.env["monta.inbound.event"].sudo().search([
                     ("picking_id", "=", p.id),
-                    ("state", "in", ("needs_review", "error")),
+                    ("state", "in", ("to_book", "needs_review", "error")),
                 ])
                 if pending_evs:
                     pending_evs.write({"state": "booked", "note": "Validated with lot number(s)."})

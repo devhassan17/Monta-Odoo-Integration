@@ -1070,7 +1070,7 @@ if HAS_ODOO:
                 so2.picking_ids.with_context(monta_skip_cancel_api=True).action_cancel()
                 if getattr(so2, "locked", False):
                     so2.action_unlock()
-                so2.with_context(skip_monta_write_hook=True).action_cancel()
+                so2.with_context(disable_cancel_warning=True, skip_monta_write_hook=True).action_cancel()
                 self.assertEqual(so2.state, "cancel")
                 self.assertTrue(all(p.state == "cancel" for p in so2.picking_ids))
 
@@ -1916,4 +1916,232 @@ if HAS_ODOO:
             self.assertTrue(pk)
             self.assertTrue(ok_pk)
             self.assertIsNone(err_pk)
+
+        # ------------------------------------------------------------------
+        # Staging Follow-up: to_book receipt recovery, merge with new event,
+        #                    done-receipt needs_review, and draft-failure event
+        # ------------------------------------------------------------------
+        def _make_open_po_receipt(self, qty):
+            po = self.env["purchase.order"].sudo().create({
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "picking_type_id": self.warehouse.in_type_id.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "name": self.coffee.name,
+                    "product_qty": qty,
+                    "product_uom": self.coffee.uom_id.id,
+                    "price_unit": 8.0,
+                })],
+            })
+            po.button_confirm()
+            pick = po.picking_ids[:1]
+            pick.sudo().with_context(monta_automated_inbound=True).write({
+                "location_dest_id": self.monta_loc.id,
+            })
+            return po, pick
+
+        def test_20_two_receipts_stopped_at_second_resumes_and_books_once(self):
+            self.cfg.write({
+                "inbound_receipt_sync_enable": True,
+                "inbound_picking_type_id": self.warehouse.in_type_id.id,
+                "inbound_last_id": 0,
+            })
+            po1, pick1 = self._make_open_po_receipt(10.0)
+            po2, pick2 = self._make_open_po_receipt(15.0)
+            OutboundSvc = self.env["monta.outbound.import.service"].sudo()
+            InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
+            Event = self.env["monta.inbound.event"].sudo()
+            on_hand_before = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+
+            inbounds_run1 = [
+                {
+                    "Id": 91001,
+                    "Sku": "TEST-BUN-1KG",
+                    "Quantity": 10,
+                    "Created": "2026-12-11T09:00:00+01:00",
+                    "Type": "Inbound",
+                    "Quarantaine": False,
+                    "InboundForecastReference": po1.name,
+                },
+                {
+                    "Id": 91002,
+                    "Sku": "TEST-BUN-1KG",
+                    "Quantity": 15,
+                    "Created": "2026-12-11T09:05:00+01:00",
+                    "Type": "Inbound",
+                    "Quarantaine": False,
+                    "InboundForecastReference": po2.name,
+                },
+            ]
+
+            def fake_run1(self_client, order, method, path, payload=None, headers=None):
+                if path == "inbounds?sinceid=0":
+                    return 200, inbounds_run1
+                return 200, []
+
+            orig_apply = type(InboundSvc)._apply_grouped_picking_receipt
+
+            class _SimulatedWorkerKill(BaseException):
+                pass
+
+            def stop_on_second(svc_self, cfg, company, dest_loc, po, picking, items):
+                if picking.id == pick2.id:
+                    raise _SimulatedWorkerKill("Job stopped at receipt 2")
+                return orig_apply(svc_self, cfg, company, dest_loc, po, picking, items)
+
+            # Run 1: receipt 1 is booked, job stops before receipt 2 -> event 2 stays 'to_book'
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_run1), \
+                 patch.object(type(InboundSvc), "_apply_grouped_picking_receipt", stop_on_second):
+                with self.assertRaises(_SimulatedWorkerKill):
+                    InboundSvc.run_inbound_receipt_sync()
+
+            ev1 = Event.search([("monta_inbound_id", "=", 91001)], limit=1)
+            ev2 = Event.search([("monta_inbound_id", "=", 91002)], limit=1)
+            self.assertEqual(pick1.state, "done")
+            self.assertEqual(ev1.state, "booked")
+            self.assertNotEqual(pick2.state, "done")
+            self.assertEqual(ev2.state, "to_book", "Event 2 must stay to_book when job stopped before booking it")
+
+            # Advance cursor past 91002 to prove Run 2 resumes from to_book even when Monta returns []
+            self.cfg.write({"inbound_last_id": 91002})
+
+            # Nightly stock check counts ev2 ('to_book') as an unbooked receipt (-15)
+            explained = self.env["monta.stock.diff"].sudo()._compute_explained_stock_by_product(
+                company=self.company,
+                location=self.monta_loc,
+                primary_by_sku={"TEST-BUN-1KG": self.coffee},
+            )
+            self.assertAlmostEqual(explained.get(self.coffee.id, {}).get("unbooked_in", 0.0), 15.0, places=2)
+
+            # Run 2: Monta returns [], picks up ev2 ('to_book') and books pick2 exactly once
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, [])):
+                res2 = InboundSvc.run_inbound_receipt_sync()
+            self.assertEqual(res2["booked"], 1)
+            self.assertEqual(pick2.state, "done")
+            self.assertEqual(ev2.state, "booked")
+            on_hand_after = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+            self.assertAlmostEqual(on_hand_after - on_hand_before, 25.0, places=2)
+
+            # Run 3: idempotent — nothing booked again
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, [])):
+                res3 = InboundSvc.run_inbound_receipt_sync()
+            self.assertEqual(res3["booked"], 0)
+            self.assertAlmostEqual(
+                OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc) - on_hand_before,
+                25.0,
+                places=2,
+            )
+
+        def test_21_to_book_merged_with_new_event_and_done_receipt_needs_review(self):
+            self.cfg.write({
+                "inbound_receipt_sync_enable": True,
+                "inbound_picking_type_id": self.warehouse.in_type_id.id,
+                "inbound_last_id": 92001,
+            })
+            po3, pick3 = self._make_open_po_receipt(10.0)
+            OutboundSvc = self.env["monta.outbound.import.service"].sudo()
+            InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
+            Event = self.env["monta.inbound.event"].sudo()
+            on_hand_before = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+
+            # Existing 'to_book' event (qty 4) + new event in Monta (qty 6) for the same receipt -> total 10
+            ev_old = Event.create({
+                "monta_inbound_id": 92001,
+                "inbound_type": "Inbound",
+                "sku": "TEST-BUN-1KG",
+                "quantity": 4.0,
+                "received_at": datetime(2026, 12, 12, 8, 0, 0),
+                "forecast_reference": po3.name,
+                "product_id": self.coffee.id,
+                "purchase_order_id": po3.id,
+                "picking_id": pick3.id,
+                "state": "to_book",
+            })
+
+            inbounds_new = [{
+                "Id": 92002,
+                "Sku": "TEST-BUN-1KG",
+                "Quantity": 6,
+                "Created": "2026-12-12T09:00:00+01:00",
+                "Type": "Inbound",
+                "Quarantaine": False,
+                "InboundForecastReference": po3.name,
+            }]
+
+            def fake_merge(self_client, order, method, path, payload=None, headers=None):
+                if path == "inbounds?sinceid=92001":
+                    return 200, inbounds_new
+                return 200, []
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_merge):
+                InboundSvc.run_inbound_receipt_sync()
+
+            ev_new = Event.search([("monta_inbound_id", "=", 92002)], limit=1)
+            self.assertEqual(pick3.state, "done")
+            self.assertEqual(ev_old.state, "booked")
+            self.assertEqual(ev_new.state, "booked")
+            on_hand_after = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+            self.assertAlmostEqual(on_hand_after - on_hand_before, 10.0, places=2)
+
+            # A 'to_book' event whose receipt is ALREADY done -> moved to needs_review with note, no stock change
+            ev_done_pick = Event.create({
+                "monta_inbound_id": 92003,
+                "inbound_type": "Inbound",
+                "sku": "TEST-BUN-1KG",
+                "quantity": 5.0,
+                "received_at": datetime(2026, 12, 12, 10, 0, 0),
+                "forecast_reference": po3.name,
+                "product_id": self.coffee.id,
+                "purchase_order_id": po3.id,
+                "picking_id": pick3.id,
+                "state": "to_book",
+            })
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, [])):
+                InboundSvc.run_inbound_receipt_sync()
+            self.assertEqual(ev_done_pick.state, "needs_review")
+            self.assertTrue(ev_done_pick.note)
+            self.assertAlmostEqual(
+                OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc),
+                on_hand_after,
+                places=2,
+            )
+
+        def test_22_draft_receipt_creation_failure_saves_error_event(self):
+            self.cfg.write({
+                "inbound_receipt_sync_enable": True,
+                "inbound_picking_type_id": self.warehouse.in_type_id.id,
+                "inbound_last_id": 93000,
+            })
+            InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
+            Event = self.env["monta.inbound.event"].sudo()
+
+            unforecasted = [{
+                "Id": 93001,
+                "Sku": "TEST-BUN-1KG",
+                "Quantity": 7,
+                "Created": "2026-12-13T10:00:00+01:00",
+                "Type": "Inbound",
+                "Quarantaine": False,
+                "InboundForecastReference": "PO-DOES-NOT-EXIST",
+            }]
+
+            def fake_unforecasted(self_client, order, method, path, payload=None, headers=None):
+                if path == "inbounds?sinceid=93000":
+                    return 200, unforecasted
+                return 200, []
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_unforecasted), \
+                 patch.object(
+                     type(InboundSvc),
+                     "_create_unforecasted_draft_receipt",
+                     side_effect=RuntimeError("Simulated draft receipt failure"),
+                 ):
+                res = InboundSvc.run_inbound_receipt_sync()
+
+            self.assertEqual(res["errors"], 1)
+            ev_err = Event.search([("monta_inbound_id", "=", 93001)], limit=1)
+            self.assertTrue(ev_err, "Failed draft receipt creation must still save an inbound event")
+            self.assertEqual(ev_err.state, "error")
+            self.assertIn("Simulated draft receipt failure", ev_err.note or "")
 
