@@ -5471,9 +5471,14 @@ class StockPicking(models.Model):
         Using FOR NO KEY UPDATE preserves full mutual exclusion against concurrent
         push/cancel/updates on stock_picking without blocking FK inserts into
         monta.confirmation.retry or monta.sale.log.
+        Flushes pending ORM writes BEFORE the try block so flush/serialization errors
+        propagate to Odoo (allowing transaction retry) instead of being misclassified
+        as "locked by another job".
         Returns (acquired_bool, fresh_state, fresh_pushed, fresh_push_state, fresh_cancel_state, fresh_wid).
         """
         self.ensure_one()
+        if callable(getattr(self.env, "flush_all", None)):
+            self.env.flush_all()
         try:
             with self.env.cr.savepoint():
                 self.env.cr.execute(
@@ -5501,12 +5506,16 @@ class StockPicking(models.Model):
         Lock this delivery row with FOR NO KEY UPDATE SKIP LOCKED inside a savepoint
         (so child rows with a foreign key to stock_picking, such as monta.confirmation.retry,
         can still be inserted while this row is locked).
+        Flushes pending ORM writes BEFORE the try block so flush/serialization errors
+        propagate to Odoo instead of being misclassified as "locked".
         Returns True if this transaction acquired the lock, False if another job
         already holds it (caller skips the delivery and lets the next run handle it).
         """
         self.ensure_one()
         if not callable(getattr(self.env.cr, "execute", None)):
             return True
+        if callable(getattr(self.env, "flush_all", None)):
+            self.env.flush_all()
         try:
             with self.env.cr.savepoint():
                 self.env.cr.execute(

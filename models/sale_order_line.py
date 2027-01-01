@@ -233,24 +233,7 @@ class SaleOrderLine(models.Model):
             )
 
         if normal_lines:
-            tracked_orders = normal_lines.mapped("order_id").filtered(
-                lambda o: o.state in ("sale", "done") and not getattr(o, "monta_bun_import", False)
-            )
-            before_pick_ids = set(tracked_orders.mapped("picking_ids").ids) if tracked_orders else set()
-            res = super(SaleOrderLine, normal_lines)._action_launch_stock_rule(*args, **kwargs)
-            if tracked_orders and not self.env.context.get("monta_skip_push"):
-                new_picks = tracked_orders.mapped("picking_ids").filtered(
-                    lambda p: p.id not in before_pick_ids
-                    and p.picking_type_code == "outgoing"
-                    and p.state not in ("done", "cancel")
-                    and not p.monta_pushed
-                    and p.monta_push_state not in ("pending", "sent", "error")
-                )
-                for p in new_picks:
-                    p_ctx = p.with_context(monta_from_action_confirm=True)
-                    if p_ctx._is_monta_push_eligible():
-                        p_ctx.action_push_to_monta()
-            return res
+            return super(SaleOrderLine, normal_lines)._action_launch_stock_rule(*args, **kwargs)
 
         return True
 

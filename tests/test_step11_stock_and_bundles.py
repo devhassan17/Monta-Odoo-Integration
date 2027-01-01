@@ -596,6 +596,7 @@ if HAS_ODOO:
             # Reset config to safe defaults + route filter OFF
             self.cfg.write({
                 "enabled": True,
+                "is_staging_mode": False,
                 "base_url": "https://api-v6.monta.nl",
                 "username": "test_user",
                 "password": "test_password",
@@ -1070,6 +1071,7 @@ if HAS_ODOO:
 
             self.cfg.write({
                 "enabled": True,
+                "is_staging_mode": False,
                 "base_url": "https://api-v6.monta.nl",
                 "username": "test_user",
                 "password": "test_password",
@@ -3182,6 +3184,7 @@ if HAS_ODOO:
             for switch_on in (True, False):
                 tag = "ON" if switch_on else "OFF"
                 self.cfg.write({
+                    "is_staging_mode": False,
                     "validate_only_on_monta_shipped": switch_on,
                     "use_fixed_renewal_order_id": False,
                     "enable_error_classification_and_tickets": False,
@@ -3390,6 +3393,7 @@ if HAS_ODOO:
             stock_user = self.env["res.users"].sudo().create({
                 "name": "QA6 Stock User",
                 "login": "qa6_stock_user",
+                "email": "qa6.stock@example.com",
                 "groups_id": [Command.set([
                     self.env.ref("base.group_user").id,
                     self.env.ref("stock.group_stock_user").id,
@@ -3398,6 +3402,7 @@ if HAS_ODOO:
             sales_user = self.env["res.users"].sudo().create({
                 "name": "QA6 Sales User",
                 "login": "qa6_sales_user",
+                "email": "qa6.sales@example.com",
                 "groups_id": [Command.set([
                     self.env.ref("base.group_user").id,
                     self.env.ref("sales_team.group_sale_salesman").id,
@@ -3623,6 +3628,7 @@ if HAS_ODOO:
             stock_only = self.env["res.users"].sudo().create({
                 "name": "QA9 Stock Only",
                 "login": "qa9_stock_only",
+                "email": "qa9.stock@example.com",
                 "groups_id": [Command.set([
                     base_user_grp.id,
                     self.env.ref("stock.group_stock_user").id,
@@ -3631,11 +3637,20 @@ if HAS_ODOO:
             sales_user = self.env["res.users"].sudo().create({
                 "name": "QA9 Sales User",
                 "login": "qa9_sales_user",
+                "email": "qa9.sales@example.com",
                 "groups_id": [Command.set([
                     base_user_grp.id,
                     sales_grp.id,
                 ])],
             })
+
+            with open(os.path.join(ROOT_DIR, "views/sale_order_monta_sync_button.xml"), "r", encoding="utf-8") as fh:
+                menu_xml = fh.read()
+            self.assertEqual(
+                menu_xml.count('groups="-base.group_user,sales_team.group_sale_salesman'),
+                2,
+                "Both menus must start groups with -base.group_user, so module updates unlink base.group_user",
+            )
 
             for menu in (menu_mandate, menu_pickup):
                 self.assertNotIn(base_user_grp, menu.groups_id)
@@ -3907,4 +3922,210 @@ if HAS_ODOO:
                         pk_phys.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
                 self.assertFalse(pk_phys.monta_pushed, f"Fix 2 ({tag}): physical product without SKU must not send")
                 self.assertTrue(pk_phys.monta_push_error, f"Fix 2 ({tag}): missing SKU error must be recorded")
+
+        # ------------------------------------------------------------------
+        # Last Fixes A & B — real Odoo tests tagged monta_step11
+        # ------------------------------------------------------------------
+        def test_39_last_a_timeout_at_confirm_one_post_and_extra_once(self):
+            prod2_vals = {
+                "name": "Test Coffee B LastA",
+                "default_code": "TEST-LASTA-B",
+                "monta_primary": True,
+                "list_price": 18.0,
+                "standard_price": 9.0,
+                "company_id": self.company.id,
+            }
+            if "is_storable" in self.env["product.product"]._fields:
+                prod2_vals.update({"type": "consu", "is_storable": True})
+            else:
+                prod2_vals["type"] = "product"
+            prod_b = self.env["product.product"].sudo().create(prod2_vals)
+            for prod in (self.coffee, prod_b):
+                q = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                    "product_id": prod.id,
+                    "location_id": self.warehouse.lot_stock_id.id,
+                    "inventory_quantity": 500.0,
+                })
+                q.action_apply_inventory()
+
+            for switches_on in (False, True):
+                tag = "ON" if switches_on else "OFF"
+                self.cfg.write({
+                    "is_staging_mode": False,
+                    "use_fixed_renewal_order_id": switches_on,
+                    "validate_only_on_monta_shipped": switches_on,
+                    "enable_error_classification_and_tickets": switches_on,
+                })
+
+                # 1. POST times out at order confirmation -> exactly ONE POST (no duplicate POST!)
+                timeout_posts = []
+
+                def fake_timeout(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        timeout_posts.append(payload)
+                        return 0, {"error": "Read timed out"}
+                    return 404, {}
+
+                so_to = self.env["sale.order"].sudo().create({
+                    "name": f"LASTA-TIMEOUT-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [Command.create({
+                        "product_id": self.coffee.id,
+                        "product_uom_qty": 1.0,
+                    })],
+                })
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_timeout):
+                    so_to.action_confirm()
+                    pk_to = so_to.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                    self.assertTrue(pk_to)
+                    if switches_on:
+                        self.assertEqual(len(timeout_posts), 0, "Step 2 ON must queue post-commit without POST during confirm")
+                        self.assertEqual(pk_to.monta_push_state, "pending")
+                        pk_to.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+                    self.assertEqual(len(timeout_posts), 1, f"Timeout at confirm ({tag}) must produce exactly 1 POST")
+                    self.assertFalse(pk_to.monta_pushed)
+
+                # 2. Extra quantity (1 -> 3) after sending is still sent exactly once
+                ok_posts_qty = []
+
+                def fake_ok_qty(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        ok_posts_qty.append(payload)
+                    return 200, {"OrderId": 91100 + len(ok_posts_qty)}
+
+                so_qty = self.env["sale.order"].sudo().create({
+                    "name": f"LASTA-QTY-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [Command.create({
+                        "product_id": self.coffee.id,
+                        "product_uom_qty": 1.0,
+                    })],
+                })
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_ok_qty):
+                    so_qty.action_confirm()
+                    pk_q1 = so_qty.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                    if switches_on:
+                        pk_q1.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+                    self.assertEqual(len(ok_posts_qty), 1)
+                    self.assertTrue(pk_q1.monta_pushed)
+
+                    so_qty.order_line[:1].write({"product_uom_qty": 3.0})
+                    out_q = so_qty.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing").sorted("id")
+                    self.assertEqual(len(out_q), 2)
+                    pk_q2 = out_q[1]
+                    if switches_on:
+                        self.assertEqual(pk_q2.monta_push_state, "pending")
+                        pk_q2.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+                    self.assertEqual(len(ok_posts_qty), 2, f"Extra qty ({tag}) must send exactly once")
+                    self.assertEqual(pk_q2.monta_webshop_order_id, f"{so_qty.name}-PICK{pk_q2.id}")
+                    self.assertTrue(pk_q2.monta_pushed)
+
+                # 3. New product after sending is still sent exactly once
+                ok_posts_new = []
+
+                def fake_ok_new(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        ok_posts_new.append(payload)
+                    return 200, {"OrderId": 91200 + len(ok_posts_new)}
+
+                so_np = self.env["sale.order"].sudo().create({
+                    "name": f"LASTA-NEWP-{tag}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [Command.create({
+                        "product_id": self.coffee.id,
+                        "product_uom_qty": 1.0,
+                    })],
+                })
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_ok_new):
+                    so_np.action_confirm()
+                    pk_n1 = so_np.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                    if switches_on:
+                        pk_n1.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+                    self.assertEqual(len(ok_posts_new), 1)
+                    self.assertTrue(pk_n1.monta_pushed)
+
+                    self.env["sale.order.line"].sudo().create({
+                        "order_id": so_np.id,
+                        "product_id": prod_b.id,
+                        "product_uom_qty": 1.0,
+                    })
+                    out_n = so_np.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing").sorted("id")
+                    self.assertEqual(len(out_n), 2)
+                    pk_n2 = out_n[1]
+                    if switches_on:
+                        self.assertEqual(pk_n2.monta_push_state, "pending")
+                        pk_n2.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+                    self.assertEqual(len(ok_posts_new), 2, f"New product ({tag}) must send exactly once")
+                    self.assertEqual(pk_n2.monta_webshop_order_id, f"{so_np.name}-PICK{pk_n2.id}")
+                    self.assertTrue(pk_n2.monta_pushed)
+
+        def test_40_last_b_lock_flush_error_raises_lock_query_error_returns_false(self):
+            class _SimulatedSerializationError(Exception):
+                pgcode = "40001"
+
+            class _SimulatedLockNotAvailable(Exception):
+                pgcode = "55P03"
+
+            so = self.env["sale.order"].sudo().create({
+                "name": "LASTB-LOCK-FLUSH",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so.with_context(monta_skip_push=True).action_confirm()
+            pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+
+            # 1. Error from env.flush_all() MUST be raised (NOT caught as "locked")
+            with patch.object(
+                type(self.env),
+                "flush_all",
+                side_effect=_SimulatedSerializationError("could not serialize access due to concurrent update"),
+            ):
+                with self.assertRaises(_SimulatedSerializationError):
+                    pk._monta_acquire_picking_row_lock()
+                with self.assertRaises(_SimulatedSerializationError):
+                    pk._monta_try_lock_picking_skip_locked()
+
+            # 2. Error from the lock query itself MUST be caught as "locked"
+            orig_execute = self.env.cr.execute
+
+            def fail_only_on_lock_sql(query, params=None, *args, **kwargs):
+                if isinstance(query, str) and "FOR NO KEY UPDATE" in query:
+                    raise _SimulatedLockNotAvailable("could not obtain lock on row in relation stock_picking")
+                return orig_execute(query, params, *args, **kwargs)
+
+            with patch.object(self.env.cr, "execute", side_effect=fail_only_on_lock_sql):
+                acq_res = pk._monta_acquire_picking_row_lock()
+                self.assertEqual(acq_res, (False, None, None, None, None, None))
+                self.assertFalse(pk._monta_try_lock_picking_skip_locked())
+
+            # 3. Normal path: flush_all() runs BEFORE the lock query and lock succeeds
+            events = []
+            orig_flush = type(self.env).flush_all
+
+            def track_flush(env_self):
+                events.append("flush")
+                return orig_flush(env_self)
+
+            def track_exec(query, params=None, *args, **kwargs):
+                if isinstance(query, str) and "FOR NO KEY UPDATE" in query:
+                    events.append("lock_sql")
+                return orig_execute(query, params, *args, **kwargs)
+
+            with patch.object(type(self.env), "flush_all", track_flush), \
+                 patch.object(self.env.cr, "execute", side_effect=track_exec):
+                acq_ok = pk._monta_acquire_picking_row_lock()
+                self.assertTrue(acq_ok[0])
+                self.assertTrue(pk._monta_try_lock_picking_skip_locked())
+            self.assertEqual(events[:4], ["flush", "lock_sql", "flush", "lock_sql"])
 
