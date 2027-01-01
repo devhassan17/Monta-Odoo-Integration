@@ -42,6 +42,7 @@ class _Step11StaticMixin:
         self.assertIn("Stock sync and delivery booking are both ON. Stock can be counted twice.", cfg_xml)
         self.assertNotIn("stock_sync_enabled", cfg_xml, "Must never reference stock_sync_enabled in XML view")
         self.assertIn("stock_diff_enable", cfg_xml)
+        self.assertIn("inbound_start_date", cfg_xml)
 
         with open(os.path.join(ROOT_DIR, "models/monta_config.py"), "r", encoding="utf-8") as fh:
             cfg_py = fh.read()
@@ -412,6 +413,39 @@ if not HAS_ODOO:
             self.assertEqual(state["rollbacks"], 2)
             self.assertEqual(state["commits"], 2)
             self.assertEqual(state["saved"], {"bun_round_next_page": 19})
+
+        def test_local_inbound_start_date_filter_and_autofill(self):
+            from datetime import timezone
+            # Verify static wiring in monta_config.py and monta_inbound_receipt.py
+            with open(os.path.join(ROOT_DIR, "models/monta_config.py"), "r", encoding="utf-8") as fh:
+                cfg_py = fh.read()
+            self.assertIn("inbound_start_date = fields.Datetime", cfg_py)
+            self.assertIn('vals.get("inbound_receipt_sync_enable") and "inbound_start_date" not in vals', cfg_py)
+
+            with open(os.path.join(ROOT_DIR, "models/monta_inbound_receipt.py"), "r", encoding="utf-8") as fh:
+                inb_py = fh.read()
+            self.assertIn("before_start_date", inb_py)
+            self.assertIn("before start date=", inb_py)
+
+            # Pure-Python check of start-date comparison & cursor advance
+            start_dt = datetime(2026, 12, 15, 10, 0, 0)
+            rows = [
+                {"Id": 94001, "Created": "2026-12-15T09:30:00+00:00"},
+                {"Id": 94002, "Created": "2026-12-15T10:30:00+00:00"},
+            ]
+            highest_seen = 94000
+            before_count = 0
+            booked_ids = []
+            for r in rows:
+                highest_seen = max(highest_seen, r["Id"])
+                parsed = datetime.fromisoformat(r["Created"]).astimezone(timezone.utc).replace(tzinfo=None)
+                if parsed < start_dt:
+                    before_count += 1
+                    continue
+                booked_ids.append(r["Id"])
+            self.assertEqual(highest_seen, 94002)
+            self.assertEqual(before_count, 1)
+            self.assertEqual(booked_ids, [94002])
 
 
 # ==============================================================================
@@ -1771,6 +1805,7 @@ if HAS_ODOO:
         def test_17_fix4_locked_receipt_queues_retry_5m_no_alert_no_attempt(self):
             self.cfg.write({
                 "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
                 "inbound_picking_type_id": self.warehouse.in_type_id.id,
                 "inbound_last_id": 0,
             })
@@ -1944,6 +1979,7 @@ if HAS_ODOO:
         def test_20_two_receipts_stopped_at_second_resumes_and_books_once(self):
             self.cfg.write({
                 "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
                 "inbound_picking_type_id": self.warehouse.in_type_id.id,
                 "inbound_last_id": 0,
             })
@@ -1991,10 +2027,15 @@ if HAS_ODOO:
                 return orig_apply(svc_self, cfg, company, dest_loc, po, picking, items)
 
             # Run 1: receipt 1 is booked, job stops before receipt 2 -> event 2 stays 'to_book'
+            # Use try/except + flag (not assertRaises, which rolls back Odoo's savepoint on exception).
+            stopped = False
             with patch.object(MontaClient, "request", autospec=True, side_effect=fake_run1), \
                  patch.object(type(InboundSvc), "_apply_grouped_picking_receipt", stop_on_second):
-                with self.assertRaises(_SimulatedWorkerKill):
+                try:
                     InboundSvc.run_inbound_receipt_sync()
+                except _SimulatedWorkerKill:
+                    stopped = True
+            self.assertTrue(stopped, "Run 1 must have raised _SimulatedWorkerKill on receipt 2")
 
             ev1 = Event.search([("monta_inbound_id", "=", 91001)], limit=1)
             ev2 = Event.search([("monta_inbound_id", "=", 91002)], limit=1)
@@ -2036,6 +2077,7 @@ if HAS_ODOO:
         def test_21_to_book_merged_with_new_event_and_done_receipt_needs_review(self):
             self.cfg.write({
                 "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
                 "inbound_picking_type_id": self.warehouse.in_type_id.id,
                 "inbound_last_id": 92001,
             })
@@ -2110,6 +2152,7 @@ if HAS_ODOO:
         def test_22_draft_receipt_creation_failure_saves_error_event(self):
             self.cfg.write({
                 "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
                 "inbound_picking_type_id": self.warehouse.in_type_id.id,
                 "inbound_last_id": 93000,
             })
@@ -2144,4 +2187,89 @@ if HAS_ODOO:
             self.assertTrue(ev_err, "Failed draft receipt creation must still save an inbound event")
             self.assertEqual(ev_err.state, "error")
             self.assertIn("Simulated draft receipt failure", ev_err.note or "")
+
+        # ------------------------------------------------------------------
+        # Step 12: inbound_start_date auto-fill and filtering
+        # ------------------------------------------------------------------
+        def test_23_inbound_start_date_skips_older_rows_and_books_newer(self):
+            InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
+            Event = self.env["monta.inbound.event"].sudo()
+            Picking = self.env["stock.picking"].sudo()
+            Log = self.env["monta.sale.log"].sudo()
+
+            # Turning receipt sync ON while inbound_start_date is empty fills it with current time
+            self.cfg.write({
+                "inbound_receipt_sync_enable": False,
+                "inbound_start_date": False,
+            })
+            self.assertFalse(self.cfg.inbound_start_date)
+            before_on = fields.Datetime.now() - timedelta(seconds=5)
+            self.cfg.write({"inbound_receipt_sync_enable": True})
+            after_on = fields.Datetime.now() + timedelta(seconds=5)
+            self.assertTrue(self.cfg.inbound_start_date)
+            self.assertGreaterEqual(self.cfg.inbound_start_date, before_on)
+            self.assertLessEqual(self.cfg.inbound_start_date, after_on)
+
+            # Explicit start date: 2026-12-15 10:00:00 UTC
+            self.cfg.write({
+                "inbound_start_date": datetime(2026, 12, 15, 10, 0, 0),
+                "inbound_picking_type_id": self.warehouse.in_type_id.id,
+                "inbound_last_id": 94000,
+            })
+            po_after, pick_after = self._make_open_po_receipt(8.0)
+            pickings_before = Picking.search_count([])
+
+            inbounds_payload = [
+                # Before start date (even with unknown PO -> must NOT create event or draft receipt)
+                {
+                    "Id": 94001,
+                    "Sku": "TEST-BUN-1KG",
+                    "Quantity": 5,
+                    "Created": "2026-12-15T09:30:00+00:00",
+                    "Type": "Inbound",
+                    "Quarantaine": False,
+                    "InboundForecastReference": "PO-HAND-BOOKED-OLD",
+                },
+                # After start date -> must be booked normally
+                {
+                    "Id": 94002,
+                    "Sku": "TEST-BUN-1KG",
+                    "Quantity": 8,
+                    "Created": "2026-12-15T10:30:00+00:00",
+                    "Type": "Inbound",
+                    "Quarantaine": False,
+                    "InboundForecastReference": po_after.name,
+                },
+            ]
+
+            def fake_start_date(self_client, order, method, path, payload=None, headers=None):
+                if path == "inbounds?sinceid=94000":
+                    return 200, inbounds_payload
+                return 200, []
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_start_date):
+                res = InboundSvc.run_inbound_receipt_sync()
+
+            self.assertEqual(res["before_start_date"], 1)
+            self.assertEqual(res["fetched"], 1)
+            self.assertEqual(res["booked"], 1)
+            self.assertEqual(res["draft_unforecasted"], 0)
+            self.assertEqual(self.cfg.inbound_last_id, 94002)
+
+            # Row before start date: no event, no draft receipt created
+            self.assertFalse(Event.search([("monta_inbound_id", "=", 94001)]))
+            self.assertEqual(Picking.search_count([]), pickings_before)
+
+            # Row after start date: event booked, receipt done
+            ev_after = Event.search([("monta_inbound_id", "=", 94002)], limit=1)
+            self.assertTrue(ev_after)
+            self.assertEqual(ev_after.state, "booked")
+            self.assertEqual(pick_after.state, "done")
+
+            # Summary log counts "before start date=1"
+            summary_log = Log.search([
+                ("category", "=", "inbound_receipt"),
+                ("name", "ilike", "before start date=1"),
+            ], limit=1)
+            self.assertTrue(summary_log)
 

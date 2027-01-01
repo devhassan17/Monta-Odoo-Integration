@@ -56,6 +56,12 @@ class MontaConfig(models.Model):
         default=False,
         help="Automatically pull received goods from Monta GET /inbounds?sinceid= and validate open Monta/IN receipts.",
     )
+    inbound_start_date = fields.Datetime(
+        string="Inbound Receipt Start Date",
+        help="Only Monta /inbounds rows with Created on or after this timestamp are processed. "
+             "Filled automatically with the current time when Inbound Receipt Pull is turned ON while empty, "
+             "so older receipts already booked by hand do not get duplicate draft receipts.",
+    )
     inbound_last_id = fields.Integer(
         string="Last Processed Monta Inbound ID",
         default=0,
@@ -527,6 +533,11 @@ class MontaConfig(models.Model):
             for rec in self:
                 if not rec.returned_parcel_tickets_since:
                     super(MontaConfig, rec).write({"returned_parcel_tickets_since": now})
+        if vals.get("inbound_receipt_sync_enable") and "inbound_start_date" not in vals:
+            now = now or fields.Datetime.now()
+            for rec in self:
+                if not rec.inbound_start_date:
+                    super(MontaConfig, rec).write({"inbound_start_date": now})
         return super(MontaConfig, self).write(vals)
 
     @api.model
@@ -1041,7 +1052,7 @@ class MontaConfig(models.Model):
             "params": {
                 "title": _("Monta Inbound Receipt Sync"),
                 "message": _(
-                    "Fetched: %(fetched)d | Booked: %(booked)d | Draft Unforecasted: %(draft_unforecasted)d | Ignored Returns: %(ignored)d | Errors: %(errors)d",
+                    "Fetched: %(fetched)d | Booked: %(booked)d | Draft Unforecasted: %(draft_unforecasted)d | Ignored Returns: %(ignored)d | Before Start Date: %(before_start_date)d | Errors: %(errors)d",
                     **summary,
                 ),
                 "type": "warning" if has_err else "success",

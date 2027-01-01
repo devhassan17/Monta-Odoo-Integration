@@ -119,6 +119,7 @@
                         <group string="Inbound Settings">
                             <field name="inbound_enable" widget="boolean_toggle"/>
                             <field name="inbound_receipt_sync_enable" widget="boolean_toggle"/>
+                            <field name="inbound_start_date"/>
                             <field name="inbound_picking_type_id"/>
                             <field name="inbound_restrict_manual_edit" widget="boolean_toggle"/>
                             <field name="inbound_last_id"/>

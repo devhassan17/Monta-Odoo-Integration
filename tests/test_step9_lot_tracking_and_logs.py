@@ -454,6 +454,7 @@ if not HAS_ODOO:
         _fields = {
             **_Step3Config._fields,
             "inbound_receipt_sync_enable": True,
+            "inbound_start_date": True,
             "inbound_last_id": True,
             "inbound_restrict_manual_edit": True,
             "inbound_picking_type_id": True,
@@ -468,6 +469,7 @@ if not HAS_ODOO:
             d = super()._defaults()
             d.update({
                 "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
                 "inbound_last_id": 0,
                 "inbound_restrict_manual_edit": False,
                 "inbound_picking_type_id": False,
@@ -780,6 +782,7 @@ if not HAS_ODOO:
                 "use_fixed_renewal_order_id": False,
                 "enable_route_filter": False,
                 "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
                 "inbound_restrict_manual_edit": False,
                 "bun_location_id": self.stock_loc.id,
                 "bun_company_id": self.company.id,
@@ -1449,6 +1452,7 @@ if HAS_ODOO:
                 "validate_only_on_monta_shipped": True,
                 "use_fixed_renewal_order_id": False,
                 "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
                 "inbound_restrict_manual_edit": False,
                 "inbound_picking_type_id": self.warehouse.in_type_id.id,
                 "bun_location_id": self.stock_loc.id,

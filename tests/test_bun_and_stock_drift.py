@@ -126,6 +126,7 @@ class TestMontaBunAndStockDrift(TransactionCase):
             "bun_warehouse_id": self.warehouse.id,
             "bun_start_date": "2026-12-01 00:00:00",
             "inbound_receipt_sync_enable": True,
+            "inbound_start_date": False,
             "inbound_picking_type_id": self.warehouse.in_type_id.id,
             "inbound_restrict_manual_edit": True,
         })

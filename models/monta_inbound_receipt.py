@@ -591,7 +591,7 @@ class MontaInboundReceiptService(models.AbstractModel):
         OutboundSvc = self.env["monta.outbound.import.service"].sudo()
         Product = self.env["product.product"].sudo()
 
-        summary = {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 0}
+        summary = {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "before_start_date": 0, "errors": 0}
         if not cfg or not cfg.enabled or not cfg.inbound_receipt_sync_enable:
             return summary
 
@@ -622,6 +622,9 @@ class MontaInboundReceiptService(models.AbstractModel):
             return summary
 
         tz_name = (cfg.warehouse_tz or "Europe/Amsterdam").strip()
+        start_dt = getattr(cfg, "inbound_start_date", False) or False
+        if isinstance(start_dt, str):
+            start_dt = fields.Datetime.from_string(start_dt)
         grouped_for_picking = defaultdict(list)  # picking.id -> list of item dicts
         picking_po_map = {}
         highest_seen_id = cfg.inbound_last_id
@@ -668,6 +671,11 @@ class MontaInboundReceiptService(models.AbstractModel):
             if Event.search([("monta_inbound_id", "=", inb_id)], limit=1):
                 continue
 
+            parsed_created_dt = OutboundSvc._parse_monta_dt_to_utc_naive(row.get("Created"), tz_name)
+            if start_dt and parsed_created_dt and parsed_created_dt < start_dt:
+                summary["before_start_date"] += 1
+                continue
+
             summary["fetched"] += 1
             inb_type = str(row.get("Type") or "Inbound").strip()
             sku = str(row.get("Sku") or "").strip()
@@ -675,7 +683,7 @@ class MontaInboundReceiptService(models.AbstractModel):
                 qty = float(row.get("Quantity") or 0.0)
             except (TypeError, ValueError):
                 qty = 0.0
-            received_dt = OutboundSvc._parse_monta_dt_to_utc_naive(row.get("Created"), tz_name) or fields.Datetime.now()
+            received_dt = parsed_created_dt or fields.Datetime.now()
             forecast_ref = str(row.get("InboundForecastReference") or "").strip()
             inb_ref = str(row.get("InboundReference") or row.get("Reference") or "").strip()
             quarantaine = bool(row.get("Quarantaine"))
@@ -930,12 +938,13 @@ class MontaInboundReceiptService(models.AbstractModel):
         if highest_seen_id > cfg.inbound_last_id:
             cfg._monta_write_config_safe({"inbound_last_id": highest_seen_id}, allow_commit=can_commit)
 
-        if summary["fetched"] or summary["booked"] or summary["errors"]:
+        if summary["fetched"] or summary["booked"] or summary["before_start_date"] or summary["errors"]:
             Log.log_event(
                 name=(
                     f"Monta Inbound Receipt Sync Summary — "
                     f"fetched={summary['fetched']} booked={summary['booked']} "
-                    f"draft={summary['draft_unforecasted']} ignored={summary['ignored']} errors={summary['errors']}"
+                    f"draft={summary['draft_unforecasted']} ignored={summary['ignored']} "
+                    f"before start date={summary['before_start_date']} errors={summary['errors']}"
                 ),
                 payload={**summary, "last_id": highest_seen_id},
                 level="error" if summary["errors"] > 0 else "info",
@@ -949,15 +958,15 @@ class MontaInboundReceiptService(models.AbstractModel):
     def _cron_run_inbound_receipt_sync(self):
         cfg = self.env["monta.config"].sudo().get_singleton()
         if not cfg or not cfg.enabled or not cfg.inbound_receipt_sync_enable:
-            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 0}
+            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "before_start_date": 0, "errors": 0}
         if callable(getattr(cfg, "is_rate_limited", None)) and cfg.is_rate_limited():
             _logger.info("[Monta Inbound Cron] Skipping run: shared HTTP 429 cooldown is active.")
-            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 0}
+            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "before_start_date": 0, "errors": 0}
         try:
             return self.run_inbound_receipt_sync(allow_commit=True)
         except Exception:
             _logger.exception("[Monta Inbound Cron] Inbound receipt sync failed")
-            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "errors": 1}
+            return {"fetched": 0, "booked": 0, "draft_unforecasted": 0, "ignored": 0, "before_start_date": 0, "errors": 1}
 
 
 class StockMoveMontaInboundGuard(models.Model):
