@@ -427,6 +427,16 @@ if not HAS_ODOO:
             self.assertIn("before_start_date", inb_py)
             self.assertIn("before start date=", inb_py)
 
+            # Fix 1 static check: partner.name removed from Mollie mandate server logs
+            with open(os.path.join(ROOT_DIR, "models/account_move.py"), "r", encoding="utf-8") as fh:
+                am_py = fh.read()
+            self.assertNotIn("SO %s [%s]: No Mollie", am_py)
+            self.assertNotIn("SO %s [%s]: Mandate status", am_py)
+            with open(os.path.join(ROOT_DIR, "models/monta_subscription_sync.py"), "r", encoding="utf-8") as fh:
+                sub_py = fh.read()
+            self.assertNotIn("SO %s [%s]: ⛔ No Mollie", sub_py)
+            self.assertNotIn("SO %s [%s]: ⛔ Mollie mandate", sub_py)
+
             # Pure-Python check of start-date comparison & cursor advance
             start_dt = datetime(2026, 12, 15, 10, 0, 0)
             rows = [
@@ -2272,4 +2282,509 @@ if HAS_ODOO:
                 ("name", "ilike", "before start date=1"),
             ], limit=1)
             self.assertTrue(summary_log)
+
+        # ------------------------------------------------------------------
+        # Step 12 Audit Fixes (Points 1-5) — tagged monta_step11
+        # ------------------------------------------------------------------
+        def _make_sub_so_s12(self, name, partner=None, sub_state="3_progress", with_plan=True):
+            partner = partner or self.bun_partner
+            so_vals = {
+                "name": name,
+                "partner_id": partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                    "price_unit": 20.0,
+                })],
+            }
+            if with_plan and "plan_id" in self.env["sale.order"]._fields and "sale.subscription.plan" in self.env:
+                plan = self.env["sale.subscription.plan"].sudo().search([], limit=1)
+                if not plan:
+                    plan = self.env["sale.subscription.plan"].sudo().create({
+                        "name": "Step12 Monthly Plan",
+                        "billing_period_value": 1,
+                        "billing_period_unit": "month",
+                    })
+                so_vals["plan_id"] = plan.id
+            so = self.env["sale.order"].sudo().create(so_vals)
+            wvals = {"state": "sale"}
+            if "subscription_state" in so._fields:
+                wvals["subscription_state"] = sub_state
+            if "is_subscription" in so._fields:
+                wvals["is_subscription"] = bool(with_plan)
+            so.sudo().with_context(monta_skip_push=True).write(wvals)
+            return so
+
+        def _make_invoice_s12(self, so, post=False, ctx=None, deferred_start=None):
+            sale_journal = self.env["account.journal"].sudo().search(
+                [("type", "=", "sale"), ("company_id", "=", self.company.id)], limit=1
+            )
+            line_vals = {
+                "product_id": self.coffee.id,
+                "name": self.coffee.name,
+                "quantity": 1.0,
+                "price_unit": 20.0,
+                "sale_line_ids": [Command.set(so.order_line[:1].ids)],
+            }
+            if deferred_start and "deferred_start_date" in self.env["account.move.line"]._fields:
+                line_vals["deferred_start_date"] = deferred_start
+                if "deferred_end_date" in self.env["account.move.line"]._fields:
+                    line_vals["deferred_end_date"] = deferred_start + timedelta(days=30)
+            inv = self.env["account.move"].sudo().create({
+                "move_type": "out_invoice",
+                "partner_id": so.partner_id.id,
+                "company_id": self.company.id,
+                "journal_id": sale_journal.id,
+                "invoice_origin": so.name,
+                "invoice_date": fields.Date.today(),
+                "invoice_line_ids": [Command.create(line_vals)],
+            })
+            if post:
+                inv.with_context(**(ctx or {})).action_post()
+            return inv
+
+        def test_24_fix1_mollie_mandate_off_and_inactive_sub_log(self):
+            partner_vals = {
+                "name": "No Mandate Customer S12",
+                "street": "Keizersgracht 12",
+                "zip": "1015CR",
+                "city": "Amsterdam",
+                "country_id": self.env.ref("base.nl").id,
+                "company_id": self.company.id,
+            }
+            for mf in ("mollie_customer_id", "mollie_mandate_id", "mollie_mandate_status"):
+                if mf in self.env["res.partner"]._fields:
+                    partner_vals[mf] = False
+            no_mandate_partner = self.env["res.partner"].sudo().create(partner_vals)
+
+            self.cfg.write({
+                "require_accepted_payment": False,
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+            })
+
+            post_calls = []
+
+            def fake_ok_post(self_client, order, method, path, payload=None, headers=None):
+                if method == "POST":
+                    post_calls.append((path, payload))
+                return 200, {"OrderId": 55500 + len(post_calls)}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_ok_post):
+                # 1. Switch OFF + first invoice of a new subscription without mandate -> 1 delivery made & sent
+                so_first = self._make_sub_so_s12("S12-OFF-FIRST", partner=no_mandate_partner)
+                inv_first = self._make_invoice_s12(so_first, post=True)
+                p_first = so_first.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")
+                self.assertEqual(len(p_first), 1)
+                self.assertTrue(p_first[0].monta_pushed)
+                self.assertEqual(len(post_calls), 1)
+                self.assertFalse(inv_first.monta_coffee_skipped)
+
+                # 2. Switch OFF + renewal invoice without mandate -> 1 delivery made & sent
+                inv_ren = self._make_invoice_s12(so_first, post=True, deferred_start=date(2027, 2, 15))
+                p_all = so_first.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")
+                self.assertEqual(len(p_all), 2)
+                self.assertTrue(all(p.monta_pushed for p in p_all))
+                self.assertEqual(len(post_calls), 2)
+                self.assertFalse(inv_ren.monta_coffee_skipped)
+
+                # 3. Switch ON + no mandate -> skipped with a reason
+                self.cfg.write({"require_accepted_payment": True, "require_accepted_payment_since": False})
+                inv_on = self._make_invoice_s12(
+                    so_first,
+                    post=True,
+                    ctx={"monta_renewal_run": True},
+                    deferred_start=date(2027, 3, 15),
+                )
+                self.assertEqual(len(so_first.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")), 2)
+                self.assertTrue(inv_on.monta_coffee_skipped)
+                self.assertTrue(inv_on.monta_coffee_skip_reason)
+                if "mollie_customer_id" in self.env["res.partner"]._fields:
+                    self.assertIn("mandate", (inv_on.monta_coffee_skip_reason or "").lower())
+
+                # 4. Subscription with plan & physical product skipped for state != '3_progress' -> 1 Monta log line
+                if "subscription_state" in self.env["sale.order"]._fields and "plan_id" in self.env["sale.order"]._fields:
+                    Log = self.env["monta.sale.log"].sudo()
+                    so_paused = self._make_sub_so_s12(
+                        "S12-PAUSED-SUB", partner=no_mandate_partner, sub_state="4_paused", with_plan=True
+                    )
+                    inv_paused = self._make_invoice_s12(so_paused, post=True)
+                    paused_logs = Log.search([
+                        ("category", "=", "subscription_renewal"),
+                        ("sale_order_id", "=", so_paused.id),
+                    ])
+                    self.assertEqual(len(paused_logs), 1)
+                    self.assertIn(so_paused.name, paused_logs.name)
+                    self.assertIn(inv_paused.name, paused_logs.name)
+                    self.assertIn("4_paused", paused_logs.name)
+
+                    # 5. Order WITHOUT a subscription plan -> 0 Monta log lines
+                    so_normal = self._make_sub_so_s12(
+                        "S12-NO-PLAN", partner=no_mandate_partner, sub_state=False, with_plan=False
+                    )
+                    self._make_invoice_s12(so_normal, post=True)
+                    normal_logs = Log.search([
+                        ("category", "=", "subscription_renewal"),
+                        ("sale_order_id", "=", so_normal.id),
+                    ])
+                    self.assertEqual(len(normal_logs), 0)
+
+        def test_25_fix2_locked_push_queues_5m_retry_no_write_and_resolves_when_sent(self):
+            Retry = self.env["monta.confirmation.retry"].sudo()
+            Mail = self.env["mail.mail"].sudo()
+            self.cfg.write({
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+            })
+
+            so = self.env["sale.order"].sudo().create({
+                "name": "S12-LOCK-1",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so.with_context(monta_skip_push=True).action_confirm()
+            pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            self.assertTrue(pk)
+
+            # 1. Row lock busy -> no write on picking, queues +5m retry, attempt_count=0, no alert
+            mail_before = Mail.search_count([])
+            with patch.object(
+                type(pk),
+                "_monta_acquire_picking_row_lock",
+                return_value=(False, None, False, None, None, None),
+            ), patch.object(
+                type(pk),
+                "write",
+                side_effect=AssertionError("Must never write on a locked delivery row"),
+            ):
+                res_lock = pk.action_push_to_monta()
+            self.assertFalse(res_lock)
+            self.assertEqual(Mail.search_count([]), mail_before)
+            retry_row = Retry.search([
+                ("picking_id", "=", pk.id),
+                ("operation_type", "=", "outbound_push"),
+                ("state", "=", "pending"),
+            ], limit=1)
+            self.assertTrue(retry_row)
+            self.assertEqual(retry_row.attempt_count, 0)
+            delta_s = (retry_row.next_retry_at - fields.Datetime.now()).total_seconds()
+            self.assertGreater(delta_s, 180)
+            self.assertLess(delta_s, 420)
+            retry_row.unlink()
+
+            # 2. monta_push_wid advisory lock busy -> queues +5m retry, attempt_count=0, no alert
+            with patch.object(type(pk), "_monta_try_advisory_xact_lock", return_value=False):
+                res_wid = pk.action_push_to_monta()
+            self.assertFalse(res_wid)
+            self.assertEqual(Mail.search_count([]), mail_before)
+            retry_wid = Retry.search([
+                ("picking_id", "=", pk.id),
+                ("operation_type", "=", "outbound_push"),
+                ("state", "=", "pending"),
+            ], limit=1)
+            self.assertTrue(retry_wid)
+            self.assertEqual(retry_wid.attempt_count, 0)
+            delta_wid = (retry_wid.next_retry_at - fields.Datetime.now()).total_seconds()
+            self.assertGreater(delta_wid, 180)
+            self.assertLess(delta_wid, 420)
+
+            # 3. Delivery already sent when retry runs -> resolves retry, sends NOTHING
+            pk.sudo().write({"monta_pushed": True})
+            with patch.object(
+                MontaClient,
+                "request",
+                autospec=True,
+                side_effect=AssertionError("Must not call Monta when delivery is already sent"),
+            ):
+                ok_res = retry_wid._execute_single_retry()
+            self.assertTrue(ok_res)
+            self.assertEqual(retry_wid.state, "resolved")
+
+        def test_26_fix3_retry_no_endless_loop_permanent_stops_and_changed_in_monta_resolves(self):
+            Retry = self.env["monta.confirmation.retry"].sudo()
+            self.cfg.write({
+                "use_fixed_renewal_order_id": False,
+                "enable_error_classification_and_tickets": False,
+                "validate_only_on_monta_shipped": True,
+                "alert_emails": "ops-test-s12@moyeecoffee.com",
+            })
+
+            so = self.env["sale.order"].sudo().create({
+                "name": "S12-RETRY-1",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so.with_context(monta_skip_push=True).action_confirm()
+            pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+
+            # 1. outbound_push returning False without updating retry row -> counts attempts -> failed_permanent + alert
+            pk.sudo().write({"monta_block_auto_push_backorder": True})
+            past = fields.Datetime.now() - timedelta(minutes=20)
+            r_push = Retry.create({
+                "picking_id": pk.id,
+                "operation_type": "outbound_push",
+                "monta_ref": so.name,
+                "state": "pending",
+                "attempt_count": 1,
+                "max_attempts": 3,
+                "next_retry_at": past,
+                "last_error": "Blocked",
+            })
+            alerts = []
+            with patch.object(type(self.cfg), "notify_alert", side_effect=lambda *a, **kw: alerts.append(a) or True):
+                r_push._execute_single_retry()
+                self.assertEqual(r_push.attempt_count, 2)
+                self.assertEqual(r_push.state, "pending")
+                self.assertGreater(r_push.next_retry_at, fields.Datetime.now())
+                self.assertEqual(len(alerts), 0)
+
+                r_push.write({"next_retry_at": past})
+                r_push._execute_single_retry()
+                self.assertEqual(r_push.attempt_count, 3)
+                self.assertEqual(r_push.state, "failed_permanent")
+                self.assertFalse(r_push.next_retry_at)
+                self.assertEqual(len(alerts), 1)
+            r_push.unlink()
+
+            # 2. shipment_confirm returning False without updating retry row -> counts attempts -> failed_permanent + alert
+            r_ship = Retry.create({
+                "picking_id": pk.id,
+                "operation_type": "shipment_confirm",
+                "monta_ref": so.name,
+                "state": "pending",
+                "attempt_count": 1,
+                "max_attempts": 3,
+                "next_retry_at": past,
+                "last_error": "Could not validate",
+                "waiting_for_lot": False,
+            })
+            alerts_ship = []
+            with patch.object(type(pk), "_monta_validate_on_shipped_confirmation", return_value=False), \
+                 patch.object(type(self.cfg), "notify_alert", side_effect=lambda *a, **kw: alerts_ship.append(a) or True):
+                r_ship._execute_single_retry()
+                self.assertEqual(r_ship.attempt_count, 2)
+                self.assertEqual(r_ship.state, "pending")
+                self.assertGreater(r_ship.next_retry_at, fields.Datetime.now())
+                self.assertEqual(len(alerts_ship), 0)
+
+                r_ship.write({"next_retry_at": past})
+                r_ship._execute_single_retry()
+                self.assertEqual(r_ship.attempt_count, 3)
+                self.assertEqual(r_ship.state, "failed_permanent")
+                self.assertEqual(len(alerts_ship), 1)
+            r_ship.unlink()
+
+            # 3. Permanent error (missing address with improved split ON) -> stops trying immediately
+            bad_addr_partner = self.env["res.partner"].sudo().create({
+                "name": "Missing Zip S12",
+                "street": "Keizersgracht 12",
+                "zip": False,
+                "city": "Amsterdam",
+                "company_id": self.company.id,
+            })
+            so_perm = self.env["sale.order"].sudo().create({
+                "name": "S12-PERM-ADDR",
+                "partner_id": bad_addr_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so_perm.with_context(monta_skip_push=True).action_confirm()
+            pk_perm = so_perm.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            self.cfg.write({"use_improved_address_split": True})
+            r_perm = Retry.create({
+                "picking_id": pk_perm.id,
+                "operation_type": "outbound_push",
+                "monta_ref": so_perm.name,
+                "state": "pending",
+                "attempt_count": 1,
+                "max_attempts": 6,
+                "next_retry_at": past,
+            })
+            with patch.object(
+                MontaClient,
+                "request",
+                autospec=True,
+                side_effect=AssertionError("Must not call Monta on missing delivery postcode"),
+            ):
+                r_perm._execute_single_retry()
+            self.assertEqual(r_perm.state, "resolved")
+
+            # 4. "Changed in Monta" -> resolves shipment_confirm retry, delivery stays in Changed in Monta
+            pk.sudo().write({"monta_block_auto_push_backorder": False, "monta_order_changed": True})
+            r_chg = Retry.create({
+                "picking_id": pk.id,
+                "operation_type": "shipment_confirm",
+                "monta_ref": so.name,
+                "state": "pending",
+                "attempt_count": 1,
+                "next_retry_at": past,
+                "waiting_for_lot": False,
+            })
+            ok_chg = r_chg._execute_single_retry()
+            self.assertTrue(ok_chg)
+            self.assertEqual(r_chg.state, "resolved")
+            self.assertTrue(pk.monta_order_changed)
+            self.assertNotEqual(pk.state, "done")
+
+        def test_27_fix4_cancel_after_timeout_sends_delete_and_unsent_sends_none(self):
+            Retry = self.env["monta.confirmation.retry"].sudo()
+            self.cfg.write({
+                "use_fixed_renewal_order_id": False,
+                "enable_error_classification_and_tickets": False,
+                "validate_only_on_monta_shipped": True,
+            })
+
+            # 1. Timeout on push -> monta_pushed is False -> cancel sends ONE DELETE; 404 cancels in Odoo
+            so_t = self.env["sale.order"].sudo().create({
+                "name": "S12-TIMEOUT-CANCEL",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so_t.with_context(monta_skip_push=True).action_confirm()
+            pk_t = so_t.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                return_value=(0, {"error": "Read timed out"}),
+            ):
+                pushed = pk_t.action_push_to_monta()
+            self.assertFalse(pushed)
+            self.assertFalse(pk_t.monta_pushed)
+            self.assertTrue(Retry.search([
+                ("picking_id", "=", pk_t.id),
+                ("operation_type", "=", "outbound_push"),
+                ("state", "=", "pending"),
+            ], limit=1))
+
+            delete_calls = []
+
+            def fake_delete_404(self_client, order, method, path, payload=None, headers=None):
+                if method == "DELETE":
+                    delete_calls.append(path)
+                    return 404, {"Message": "Order not found"}
+                return 200, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_delete_404):
+                pk_t.action_cancel()
+            self.assertEqual(len(delete_calls), 1, "Cancel after timeout must send exactly one DELETE")
+            self.assertEqual(pk_t.state, "cancel")
+            self.assertFalse(Retry.search([
+                ("picking_id", "=", pk_t.id),
+                ("operation_type", "=", "outbound_push"),
+                ("state", "=", "pending"),
+            ]))
+
+            # 2. Order that was NEVER sent -> cancel sends ZERO DELETE calls
+            so_u = self.env["sale.order"].sudo().create({
+                "name": "S12-NEVER-SENT",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so_u.with_context(monta_skip_push=True).action_confirm()
+            pk_u = so_u.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            self.assertFalse(pk_u.monta_pushed)
+
+            delete_calls_u = []
+
+            def fake_delete_unsent(self_client, order, method, path, payload=None, headers=None):
+                if method == "DELETE":
+                    delete_calls_u.append(path)
+                return 200, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_delete_unsent):
+                pk_u.action_cancel()
+            self.assertEqual(len(delete_calls_u), 0, "Never-sent order must make 0 DELETE calls on cancel")
+            self.assertEqual(pk_u.state, "cancel")
+
+        def test_28_fix5_send_coffee_first_invoice_unlinked_delivery_guard(self):
+            self.cfg.write({
+                "require_accepted_payment": True,
+                "require_accepted_payment_since": False,
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+            })
+
+            so = self._make_sub_so_s12("S12-SEND-COFFEE-1", partner=self.bun_partner)
+            # Create one native-style outgoing delivery WITHOUT monta_renewal_invoice_id
+            pk_first = self.env["stock.picking"].sudo().with_context(monta_skip_push=True).create({
+                "picking_type_id": self.warehouse.out_type_id.id,
+                "sale_id": so.id,
+                "partner_id": self.bun_partner.id,
+                "location_id": self.monta_loc.id,
+                "location_dest_id": self.cust_loc.id,
+                "company_id": self.company.id,
+                "origin": so.name,
+                "move_ids": [Command.create({
+                    "name": self.coffee.name,
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                    "product_uom": self.coffee.uom_id.id,
+                    "location_id": self.monta_loc.id,
+                    "location_dest_id": self.cust_loc.id,
+                    "company_id": self.company.id,
+                })],
+            })
+            pk_first.with_context(monta_skip_push=True).action_confirm()
+            self.assertFalse(pk_first.monta_renewal_invoice_id)
+
+            # First posted invoice (not paid, so _post does not create a second picking)
+            inv1 = self._make_invoice_s12(so, post=True, deferred_start=date(2027, 1, 15))
+
+            # 1a. Unlinked delivery is SENT -> hide button + refuse with delivery number
+            pk_first.sudo().write({"monta_pushed": True, "monta_push_state": "sent"})
+            inv1.invalidate_recordset(["monta_can_send_coffee"])
+            self.assertFalse(inv1.monta_can_send_coffee)
+            with self.assertRaises(UserError) as cm_sent:
+                inv1.action_monta_send_coffee()
+            self.assertIn(pk_first.name, str(cm_sent.exception))
+
+            # 1b. Unlinked delivery is PENDING -> hide button + refuse with delivery number
+            pk_first.sudo().write({"monta_pushed": False, "monta_push_state": "pending"})
+            inv1.invalidate_recordset(["monta_can_send_coffee"])
+            self.assertFalse(inv1.monta_can_send_coffee)
+            with self.assertRaises(UserError) as cm_pend:
+                inv1.action_monta_send_coffee()
+            self.assertIn(pk_first.name, str(cm_pend.exception))
+
+            # 1c. Unlinked delivery is DONE -> hide button + refuse with delivery number
+            pk_first.sudo().write({"monta_pushed": False, "monta_push_state": "none"})
+            pk_first.move_ids.sudo().write({"quantity": 1.0})
+            pk_first.with_context(skip_backorder=True, monta_skip_push=True).button_validate()
+            self.assertEqual(pk_first.state, "done")
+            inv1.invalidate_recordset(["monta_can_send_coffee"])
+            self.assertFalse(inv1.monta_can_send_coffee)
+            with self.assertRaises(UserError) as cm_done:
+                inv1.action_monta_send_coffee()
+            self.assertIn(pk_first.name, str(cm_done.exception))
+
+            # 2. Second (later) posted invoice -> NOT blocked by the first unlinked delivery
+            inv2 = self._make_invoice_s12(so, post=True, deferred_start=date(2027, 2, 15))
+            inv2.invalidate_recordset(["monta_can_send_coffee"])
+            self.assertTrue(inv2.monta_can_send_coffee)
 

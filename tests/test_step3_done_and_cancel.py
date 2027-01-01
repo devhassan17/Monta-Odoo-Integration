@@ -677,6 +677,7 @@ if not HAS_ODOO:
         _monta_queue_push_after_commit = RealStockPicking._monta_queue_push_after_commit
         _monta_dispatch_postcommit_ids = RealStockPicking._monta_dispatch_postcommit_ids
         _cron_monta_process_pending_pushes = RealStockPicking._cron_monta_process_pending_pushes
+        _monta_queue_locked_push_retry = RealStockPicking._monta_queue_locked_push_retry
         _monta_execute_push_locked = RealStockPicking._monta_execute_push_locked
         action_push_to_monta = RealStockPicking.action_push_to_monta
         _monta_is_duplicate_exists_error = RealStockPicking._monta_is_duplicate_exists_error
@@ -692,6 +693,7 @@ if not HAS_ODOO:
         _monta_execute_cancel_verify_after_timeout = RealStockPicking._monta_execute_cancel_verify_after_timeout
         _monta_handle_status_cancelled_in_monta = RealStockPicking._monta_handle_status_cancelled_in_monta
         _monta_handle_cancel_refused_already_shipped = RealStockPicking._monta_handle_cancel_refused_already_shipped
+        _monta_needs_cancel_after_uncertain_push = RealStockPicking._monta_needs_cancel_after_uncertain_push
         action_cancel = RealStockPicking.action_cancel
         action_send_renewal_to_monta = RealStockPicking.action_send_renewal_to_monta
         _monta_is_base_picking_of_so = RealStatusSyncPicking._monta_is_base_picking_of_so

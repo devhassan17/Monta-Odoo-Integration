@@ -1542,6 +1542,8 @@ class StockPicking(models.Model):
                 monta_ref=webshop_order_id or self.monta_webshop_order_id or self.name,
                 error_message=error_msg,
             )
+        elif not record_retry and "monta.confirmation.retry" in self.env:
+            self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
 
     @api.model
     def _monta_parse_error_items(cls, body):
@@ -5115,6 +5117,8 @@ class StockPicking(models.Model):
                 and self._monta_classify_line_diff(sent_map_chk, ord_lines_chk, is_shipped_source=False) == "match"
             )
             if not reverted_in_order:
+                if "monta.confirmation.retry" in self.env:
+                    self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "shipment_confirm")
                 return False
 
         # Reuse cached shipped quantities when closing a waiting-for-lot delivery so we avoid unnecessary GET /colli
@@ -5156,6 +5160,8 @@ class StockPicking(models.Model):
             )
             if change_res.get("outcome") == "changed":
                 # Option A: keep delivery open for a person to review/close; NEVER create a backorder
+                if "monta.confirmation.retry" in self.env:
+                    self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "shipment_confirm")
                 return False
 
             # Filter IsFlyer & DISC out of shipped_by_sku before allocating to moves
@@ -6200,6 +6206,52 @@ class StockPicking(models.Model):
             get_status,
         )
 
+    def _monta_queue_locked_push_retry(self, webshop_order_id=False, reason="lock_busy"):
+        """
+        Queue (or defer) an outbound_push retry 5 minutes later when the picking row lock
+        or monta_push_wid advisory lock is busy and use_fixed_renewal_order_id is OFF.
+        NEVER writes on self (stock_picking), never alerts, and never increments attempt_count.
+        """
+        self.ensure_one()
+        if "monta.confirmation.retry" not in self.env:
+            return False
+        Retry = self.env["monta.confirmation.retry"].sudo()
+        now = fields.Datetime.now()
+        next_dt = now + timedelta(minutes=5)
+        ref = webshop_order_id or self.monta_webshop_order_id or self.name
+        msg = f"Deferred: delivery push lock was busy ({reason}); will retry in 5 minutes."
+        try:
+            with self.env.cr.savepoint():
+                existing = Retry.search([
+                    ("picking_id", "=", self.id),
+                    ("operation_type", "=", "outbound_push"),
+                    ("state", "in", ("pending", "failed_permanent")),
+                ], limit=1)
+                if existing:
+                    existing.write({
+                        "state": "pending",
+                        "next_retry_at": next_dt,
+                        "monta_ref": ref or existing.monta_ref,
+                        "last_error": msg,
+                    })
+                    return existing
+                return Retry.create({
+                    "picking_id": self.id,
+                    "operation_type": "outbound_push",
+                    "monta_ref": ref,
+                    "state": "pending",
+                    "attempt_count": 0,
+                    "first_failed_at": now,
+                    "last_attempt_at": now,
+                    "next_retry_at": next_dt,
+                    "last_error": msg,
+                    "payload_json": json.dumps({"deferred_lock": reason}),
+                    "waiting_for_lot": False,
+                })
+        except Exception:
+            _logger.exception("[Monta Push Lock] Failed queuing locked outbound_push retry for %s", self.name)
+            return False
+
     def _monta_execute_push_locked(self, sale_order=None):
         """
         Execute the actual HTTP POST /order to Monta under row + advisory locks.
@@ -6221,6 +6273,11 @@ class StockPicking(models.Model):
         # Acquire non-blocking row lock on this picking before any HTTP call
         acquired, db_state, db_pushed, db_push_state, db_cancel_state, _db_wid = self._monta_acquire_picking_row_lock()
         if not acquired:
+            if not use_step2_rules:
+                self._monta_queue_locked_push_retry(
+                    webshop_order_id=self.monta_webshop_order_id or False,
+                    reason="row_lock_busy",
+                )
             return False
         if db_pushed:
             return True
@@ -6272,6 +6329,11 @@ class StockPicking(models.Model):
                 "[Monta Push Lock] WebshopOrderId %s is currently being pushed by another job — skipping %s.",
                 webshop_order_id, self.name,
             )
+            if not use_step2_rules:
+                self._monta_queue_locked_push_retry(
+                    webshop_order_id=webshop_order_id,
+                    reason="monta_push_wid_busy",
+                )
             return False
 
         is_renewal = not self._monta_is_base_webshop_id(webshop_order_id, sale_order)
@@ -6554,8 +6616,13 @@ class StockPicking(models.Model):
                 )
                 return False
             if smart_errors:
+                uncertain_vals = {}
                 if "monta_push_needs_get_check" in self._fields:
-                    self.sudo().write({"monta_push_needs_get_check": True})
+                    uncertain_vals["monta_push_needs_get_check"] = True
+                if "monta_push_last_error_kind" in self._fields:
+                    uncertain_vals["monta_push_last_error_kind"] = "timeout_or_network"
+                if uncertain_vals:
+                    self.sudo().write(uncertain_vals)
                 if "monta.confirmation.retry" in self.env:
                     self.env["monta.confirmation.retry"].sudo().record_failure(
                         picking=self,
@@ -6702,8 +6769,6 @@ class StockPicking(models.Model):
                     )
                     return False
                 # Step 2 switch OFF: use monta.confirmation.retry (GET-checked on next retry if timeout/5xx)
-                if needs_get and "monta_push_needs_get_check" in self._fields:
-                    self.sudo().write({"monta_push_needs_get_check": True})
                 self._monta_record_push_error(
                     sale_order,
                     info["sanitized_detail"],
@@ -6713,6 +6778,16 @@ class StockPicking(models.Model):
                     body=body,
                     record_retry=True,
                 )
+                if needs_get:
+                    uncertain_vals = {}
+                    if "monta_push_needs_get_check" in self._fields:
+                        uncertain_vals["monta_push_needs_get_check"] = True
+                    if "monta_push_last_error_kind" in self._fields:
+                        uncertain_vals["monta_push_last_error_kind"] = self._monta_classify_pending_error_kind(
+                            status_code=status
+                        )
+                    if uncertain_vals:
+                        self.sudo().write(uncertain_vals)
                 return False
 
             # Permanent refusal (Codes 7/9/16/36/38, ASP.NET field errors, whole-word message, unknown 4xx):
@@ -6769,6 +6844,17 @@ class StockPicking(models.Model):
             return False
 
         # Legacy switch OFF error handling (NEVER posts Payload Sent with customer PII!)
+        if status in (0, 408) or (isinstance(status, int) and status >= 500):
+            uncertain_vals = {}
+            if "monta_push_needs_get_check" in self._fields:
+                uncertain_vals["monta_push_needs_get_check"] = True
+            if "monta_push_last_error_kind" in self._fields:
+                uncertain_vals["monta_push_last_error_kind"] = self._monta_classify_pending_error_kind(
+                    status_code=status
+                )
+            if uncertain_vals:
+                self.sudo().write(uncertain_vals)
+
         vals_err = {
             "status": "Error",
             "status_code": status,
@@ -7054,6 +7140,8 @@ class StockPicking(models.Model):
                 "monta_cancel_state": "cancelled",
                 "monta_cancel_error": False,
                 "monta_cancel_requested_at": self.monta_cancel_requested_at or now,
+                "monta_push_needs_get_check": False,
+                "monta_push_last_error_kind": False,
             }
             if self.monta_push_state == "pending":
                 write_vals.update({
@@ -7471,11 +7559,39 @@ class StockPicking(models.Model):
             )
         return True
 
+    def _monta_needs_cancel_after_uncertain_push(self):
+        """
+        Return True when a delivery may already exist in Monta even though monta_pushed is False:
+          - has an open ('pending') outbound_push retry, OR
+          - its last push try ended in a timeout, network error, or HTTP 5xx.
+        """
+        self.ensure_one()
+        if "monta.confirmation.retry" in self.env:
+            open_push_retry = self.env["monta.confirmation.retry"].sudo().search([
+                ("picking_id", "=", self.id),
+                ("operation_type", "=", "outbound_push"),
+                ("state", "=", "pending"),
+            ], limit=1)
+            if open_push_retry:
+                return True
+        if getattr(self, "monta_push_needs_get_check", False):
+            return True
+        kind = (getattr(self, "monta_push_last_error_kind", "") or "").strip().lower()
+        if kind in (
+            "timeout_or_network",
+            "server_5xx",
+            "get_verify_timeout_or_network",
+            "get_verify_server_5xx",
+        ):
+            return True
+        return False
+
     def action_cancel(self):
         """
         Ask Monta BEFORE cancelling in Odoo for any outgoing non-BUN delivery that was
-        pushed (monta_pushed=True), is pending push (monta_push_state='pending'), or is
-        already waiting for cancel (monta_cancel_state='pending').
+        pushed (monta_pushed=True), is pending push (monta_push_state='pending'), is
+        already waiting for cancel (monta_cancel_state='pending'), has an open
+        outbound_push retry, or whose last push ended in timeout/network/5xx.
         Never raises on Monta refusals/errors so scheduled jobs, invoices, and multi-picking
         cancels are never interrupted.
         """
@@ -7505,6 +7621,7 @@ class StockPicking(models.Model):
                 picking.monta_pushed
                 or picking.monta_push_state == "pending"
                 or picking.monta_cancel_state == "pending"
+                or picking._monta_needs_cancel_after_uncertain_push()
             )
             if not needs_monta:
                 direct_cancel |= picking
@@ -7556,14 +7673,25 @@ class StockPicking(models.Model):
                     db_pushed
                     or db_push_state == "pending"
                     or db_cancel_state == "pending"
+                    or picking._monta_needs_cancel_after_uncertain_push()
                 )
                 if not still_needs_monta:
                     super(StockPicking, picking).action_cancel()
                     continue
 
+                retry_wid = ""
+                if "monta.confirmation.retry" in self.env:
+                    r_push = self.env["monta.confirmation.retry"].sudo().search([
+                        ("picking_id", "=", picking.id),
+                        ("operation_type", "=", "outbound_push"),
+                    ], order="id desc", limit=1)
+                    if r_push and r_push.monta_ref:
+                        retry_wid = r_push.monta_ref
+
                 webshop_id = (
                     db_wid
                     or picking.monta_webshop_order_id
+                    or retry_wid
                     or (picking.sale_id.name if (db_pushed and picking.sale_id) else "")
                     or ""
                 ).strip()

@@ -373,6 +373,7 @@ if not HAS_ODOO:
         _monta_invoice_has_physical_products = RealAccountMove._monta_invoice_has_physical_products
         _monta_get_subscription_so = RealAccountMove._monta_get_subscription_so
         _monta_find_any_delivery_for_invoice = RealAccountMove._monta_find_any_delivery_for_invoice
+        _monta_find_first_invoice_unlinked_delivery = RealAccountMove._monta_find_first_invoice_unlinked_delivery
         _monta_renewal_delivery_exists = RealAccountMove._monta_renewal_delivery_exists
         _monta_find_delivery_with_payment_id = RealAccountMove._monta_find_delivery_with_payment_id
         _monta_is_first_checkout_invoice = RealAccountMove._monta_is_first_checkout_invoice
@@ -1138,18 +1139,35 @@ if not HAS_ODOO:
             self.assertEqual(len(self._outgoing_pickings(so_valid)), 2)
             self.assertFalse(inv_off.monta_coffee_skipped)
 
-            # Invalid mandate blocked unless monta_ship_without_mollie=True
+            # Switch OFF: NO Mollie mandate check at all (matches live 1.2.08).
+            # Renewal without mandate -> 1 delivery created and sent.
             bad_p = self._make_partner(name="No Mandate", cust_id=False, mandate_id=False, mandate_status=False)
             so_bad = self._make_sub_order(name="SUB-OFF-BAD", partner=bad_p)
             self._make_prior_first_invoice_and_delivery(so_bad)
             inv_bad = self._make_invoice(so_bad, name="INV/OFF-BAD", deferred_start=date(2027, 1, 15), post=True)
-            self.assertEqual(len(self._outgoing_pickings(so_bad)), 1)
+            self.assertEqual(len(self._outgoing_pickings(so_bad)), 2)
             self.assertFalse(inv_bad.monta_coffee_skipped)
 
-            so_bad.write({"monta_ship_without_mollie": True})
-            inv_bad2 = self._make_invoice(so_bad, name="INV/OFF-BYPASS", deferred_start=date(2027, 2, 15), post=True)
-            self.assertEqual(len(self._outgoing_pickings(so_bad)), 2)
-            self.assertFalse(inv_bad2.monta_coffee_skipped)
+            # Switch OFF + first invoice of a new subscription without mandate -> 1 delivery created and sent
+            so_new_bad = self._make_sub_order(name="SUB-OFF-FIRST-BAD", partner=bad_p)
+            inv_new_bad = self._make_invoice(so_new_bad, name="INV/OFF-FIRST", deferred_start=date(2027, 1, 15), post=True)
+            self.assertEqual(len(self._outgoing_pickings(so_new_bad)), 1)
+            self.assertFalse(inv_new_bad.monta_coffee_skipped)
+
+            # Switch ON + no mandate -> skipped with a reason
+            self.cfg.write({"require_accepted_payment": True})
+            so_on_bad = self._make_sub_order(name="SUB-ON-BAD", partner=bad_p)
+            self._make_prior_first_invoice_and_delivery(so_on_bad)
+            inv_on_bad = self._make_invoice(
+                so_on_bad,
+                name="INV/ON-BAD",
+                deferred_start=date(2027, 2, 15),
+                post=True,
+                ctx={"monta_renewal_run": True},
+            )
+            self.assertEqual(len(self._outgoing_pickings(so_on_bad)), 1)
+            self.assertTrue(inv_on_bad.monta_coffee_skipped)
+            self.assertTrue(inv_on_bad.monta_coffee_skip_reason)
 
 
 # ==============================================================================

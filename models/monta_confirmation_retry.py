@@ -315,6 +315,11 @@ class MontaConfirmationRetry(models.Model):
                     ))
 
                 if self.operation_type == "outbound_push":
+                    if picking.monta_pushed:
+                        self.mark_resolved(picking, "outbound_push")
+                        return True
+                    prev_attempts = int(self.attempt_count or 0)
+                    prev_next = self.next_retry_at
                     ok = picking.with_context(
                         monta_create_delivery=True,
                         monta_push_now=True,
@@ -325,10 +330,32 @@ class MontaConfirmationRetry(models.Model):
                     if picking.monta_push_state == "pending":
                         self.mark_resolved(picking, "outbound_push")
                         return True
+                    if self.state != "pending":
+                        return False
+                    if int(self.attempt_count or 0) == prev_attempts and self.next_retry_at == prev_next:
+                        self.record_failure(
+                            picking=picking,
+                            operation_type="outbound_push",
+                            monta_ref=self.monta_ref or picking.monta_webshop_order_id or picking.name,
+                            error_message=(
+                                getattr(picking, "monta_push_error", False)
+                                or self.last_error
+                                or f"Delivery {picking.name} could not be sent to Monta."
+                            ),
+                            payload=payload,
+                        )
                     return False
 
                 if self.operation_type == "shipment_confirm":
+                    if (
+                        not payload.get("use_monta_products")
+                        and not self.waiting_for_lot
+                        and getattr(picking, "monta_order_changed", False)
+                    ):
+                        self.mark_resolved(picking, "shipment_confirm")
+                        return True
                     prev_attempts = int(self.attempt_count or 0)
+                    prev_next = self.next_retry_at
                     if payload.get("use_monta_products"):
                         ok = bool(picking._monta_close_applied_monta_products_waiting_for_lot())
                     elif payload.get("immediate_validate"):
@@ -345,9 +372,18 @@ class MontaConfirmationRetry(models.Model):
                             webshop_order_id=self.monta_ref,
                             meta=payload.get("meta") or {},
                         ))
+                    if ok:
+                        self.mark_resolved(picking, "shipment_confirm")
+                        return True
                     if (
-                        not ok
-                        and self.waiting_for_lot
+                        not payload.get("use_monta_products")
+                        and not self.waiting_for_lot
+                        and getattr(picking, "monta_order_changed", False)
+                    ):
+                        self.mark_resolved(picking, "shipment_confirm")
+                        return True
+                    if (
+                        self.waiting_for_lot
                         and getattr(picking, "monta_waiting_for_lot", False)
                         and int(self.attempt_count or 0) == prev_attempts
                     ):
@@ -361,7 +397,26 @@ class MontaConfirmationRetry(models.Model):
                                 new_attempts, operation_type=self.operation_type, waiting_for_lot=True
                             ),
                         })
-                    return ok
+                        return False
+                    if (
+                        self.state == "pending"
+                        and not self.waiting_for_lot
+                        and not getattr(picking, "monta_waiting_for_lot", False)
+                        and int(self.attempt_count or 0) == prev_attempts
+                        and self.next_retry_at == prev_next
+                    ):
+                        self.record_failure(
+                            picking=picking,
+                            operation_type="shipment_confirm",
+                            monta_ref=self.monta_ref or picking.monta_webshop_order_id or picking.name,
+                            error_message=(
+                                getattr(picking, "monta_confirm_error", False)
+                                or self.last_error
+                                or f"Delivery {picking.name} could not be validated."
+                            ),
+                            payload=payload,
+                        )
+                    return False
 
                 if self.operation_type == "receipt_confirm":
                     InboundSvc = self.env["monta.inbound.receipt.service"].sudo()

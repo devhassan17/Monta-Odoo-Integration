@@ -107,7 +107,11 @@ class AccountMove(models.Model):
                 and self._monta_invoice_has_physical_products(move)
             ):
                 so = self._monta_get_subscription_so(move)
-                if so and not self._monta_find_any_delivery_for_invoice(move, so):
+                if (
+                    so
+                    and not self._monta_find_any_delivery_for_invoice(move, so)
+                    and not self._monta_find_first_invoice_unlinked_delivery(move, so)
+                ):
                     can_send = True
                     cfg = self.env["monta.config"].sudo().get_for_company(so.company_id)
                     if cfg and cfg.use_fixed_renewal_order_id:
@@ -188,7 +192,7 @@ class AccountMove(models.Model):
                     continue
 
                 # Resolve the linked in-progress subscription SO
-                so = self._monta_get_subscription_so(move)
+                so = self._monta_get_subscription_so(move, log_inactive_sub=True)
                 if not so:
                     _logger.info("[Monta Invoice Hook] Invoice %s: Could not resolve a qualifying subscription SO.", move.name)
                     continue
@@ -208,15 +212,7 @@ class AccountMove(models.Model):
                 mollie_payment_id = None
 
                 if not require_payment:
-                    # Switch OFF: preserve pre-Step-4 behaviour (except monta_ship_without_mollie
-                    # skips the 1.3.00 mandate check).
-                    if not self._monta_has_valid_mollie_mandate(so):
-                        _logger.info(
-                            "[Monta Invoice Hook] Invoice %s on SO %s skipped — customer lacks a valid Mollie mandate.",
-                            move.name, so.name,
-                        )
-                        continue
-
+                    # Switch OFF: no Mollie mandate check at all (matches live 1.2.08).
                     if self._monta_renewal_delivery_exists(move, so):
                         _logger.info(
                             "[Monta Invoice Hook] Delivery already exists for invoice %s on SO %s — skipping.",
@@ -411,6 +407,16 @@ class AccountMove(models.Model):
                 % (existing.name, move.name)
             )
 
+        existing_first = self._monta_find_first_invoice_unlinked_delivery(move, so)
+        if existing_first:
+            raise UserError(
+                _(
+                    "Delivery %s already exists for the first invoice %s of order %s. "
+                    "To send it again, duplicate that delivery and mark it as extra."
+                )
+                % (existing_first.name, move.name, so.name)
+            )
+
         cfg = self.env["monta.config"].sudo().get_for_company(so.company_id)
         fixed_mode = bool(cfg and cfg.use_fixed_renewal_order_id)
         PickingModel = self.env["stock.picking"]
@@ -581,10 +587,13 @@ class AccountMove(models.Model):
         return False
 
     @api.model
-    def _monta_get_subscription_so(self, move):
+    def _monta_get_subscription_so(self, move, log_inactive_sub=False):
         """
         Return the in-progress subscription Sale Order linked to this invoice.
         Returns None if not a qualifying subscription.
+        When log_inactive_sub=True (from _post), logs one line in monta.sale.log if a
+        subscription with a plan and a physical-product invoice is skipped because
+        subscription_state != '3_progress'.
         """
         _logger.info("[Monta Invoice Hook] _monta_get_subscription_so for %s", move.name)
 
@@ -605,7 +614,38 @@ class AccountMove(models.Model):
         # Must be an active in-progress subscription SO (do not ship paused/draft/churned subscriptions)
         f = so._fields
         if 'subscription_state' in f:
-            is_sub = getattr(so, 'subscription_state', '') == '3_progress'
+            sub_state = getattr(so, 'subscription_state', False)
+            is_sub = sub_state == '3_progress'
+            if not is_sub and log_inactive_sub:
+                has_plan = ('plan_id' in f and bool(so.plan_id))
+                if (
+                    has_plan
+                    and not getattr(so, 'monta_bun_import', False)
+                    and not (so.name and so.name.startswith("BC"))
+                    and self._monta_invoice_has_physical_products(move)
+                    and self.env["monta.config"].sudo().get_for_company(so.company_id)
+                    and "monta.sale.log" in self.env
+                ):
+                    try:
+                        self.env["monta.sale.log"].sudo().log_event(
+                            name=(
+                                f"Subscription Invoice Skipped (state={sub_state or 'empty'}) "
+                                f"[{so.name} / {move.name}]"
+                            ),
+                            payload={
+                                "sale_order": so.name,
+                                "invoice": move.name,
+                                "subscription_state": sub_state or "",
+                            },
+                            level="info",
+                            sale_order=so,
+                            category="subscription_renewal",
+                        )
+                    except Exception:
+                        _logger.exception(
+                            "[Monta Invoice Hook] Failed writing Monta log for inactive subscription SO %s / %s",
+                            so.name, move.name,
+                        )
         else:
             is_sub = (
                 ('plan_id' in f and bool(so.plan_id))
@@ -668,6 +708,34 @@ class AccountMove(models.Model):
             if by_origin:
                 return by_origin
 
+        return Picking.browse()
+
+    @api.model
+    def _monta_find_first_invoice_unlinked_delivery(self, move, so):
+        """
+        Safety check for the FIRST posted invoice of a subscription:
+        return an outgoing non-BUN delivery of the same order without
+        monta_renewal_invoice_id that is sent, pending, or done.
+        Later invoices always return an empty recordset.
+        """
+        Picking = self.env["stock.picking"].sudo()
+        if not move or not so:
+            return Picking.browse()
+        if not self.env["stock.picking"]._monta_is_first_posted_invoice(so, move):
+            return Picking.browse()
+        candidates = Picking.search([
+            ("sale_id", "=", so.id),
+            ("picking_type_code", "=", "outgoing"),
+            ("monta_bun_import", "=", False),
+            ("monta_renewal_invoice_id", "=", False),
+        ], order="id asc")
+        for p in candidates:
+            if (
+                p.monta_pushed
+                or p.monta_push_state in ("sent", "pending")
+                or p.state == "done"
+            ):
+                return p
         return Picking.browse()
 
     @api.model
@@ -1007,15 +1075,15 @@ class AccountMove(models.Model):
         )
 
         if not mollie_cust:
-            _logger.info("[Monta Invoice Hook] SO %s [%s]: No Mollie Customer ID.", so.name, partner.name)
+            _logger.info("[Monta Invoice Hook] SO %s: No Mollie Customer ID.", so.name)
             return False, "No valid Mollie mandate on order/customer (missing Mollie Customer ID)."
         if not mollie_mandate:
-            _logger.info("[Monta Invoice Hook] SO %s [%s]: No Mollie Mandate ID.", so.name, partner.name)
+            _logger.info("[Monta Invoice Hook] SO %s: No Mollie Mandate ID.", so.name)
             return False, "No valid Mollie mandate on order/customer (missing Mollie Mandate ID)."
         if mollie_status != "valid":
             _logger.info(
-                "[Monta Invoice Hook] SO %s [%s]: Mandate status '%s' != 'valid'.",
-                so.name, partner.name, mollie_status,
+                "[Monta Invoice Hook] SO %s: Mandate status '%s' != 'valid'.",
+                so.name, mollie_status,
             )
             return (
                 False,

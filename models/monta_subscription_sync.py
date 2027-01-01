@@ -91,8 +91,6 @@ class MontaSubscriptionSync(models.Model):
                         so.name,
                     )
                     continue
-                if not self._monta_has_valid_mollie_mandate(so):
-                    continue
                 # Find renewal invoices with no delivery yet and create them
                 pending_invoices = self._monta_get_unprocessed_renewal_invoices(so)
 
@@ -232,22 +230,22 @@ class MontaSubscriptionSync(models.Model):
 
         if not mollie_cust:
             _logger.info(
-                "[Monta Sub Sync] SO %s [%s]: ⛔ No Mollie Customer ID — skip.",
-                so.name, partner.name,
+                "[Monta Sub Sync] SO %s: ⛔ No Mollie Customer ID — skip.",
+                so.name,
             )
             return False
 
         if not mollie_mandate:
             _logger.info(
-                "[Monta Sub Sync] SO %s [%s]: ⛔ No Mollie Mandate ID — skip.",
-                so.name, partner.name,
+                "[Monta Sub Sync] SO %s: ⛔ No Mollie Mandate ID — skip.",
+                so.name,
             )
             return False
 
         if mollie_status != 'valid':
             _logger.info(
-                "[Monta Sub Sync] SO %s [%s]: ⛔ Mollie mandate status is '%s' (expected 'valid') — skip.",
-                so.name, partner.name, mollie_status,
+                "[Monta Sub Sync] SO %s: ⛔ Mollie mandate status is '%s' (expected 'valid') — skip.",
+                so.name, mollie_status,
             )
             return False
 

@@ -47,6 +47,7 @@ Even with all switches OFF, the upgrade activates the core stability improvement
 - **Safer cancellations:** Cancelling a delivery in Odoo asks Monta first and retries if Monta says the order is not verified yet, instead of quietly cancelling in Odoo while Monta still ships the parcel.
 - **Lot tracking is never turned off:** The module no longer removes lot tracking from products.
 - **Cleaner logs:** Delivery notes say *"Subscription delivery"* only for renewals and *"Delivery"* for normal orders, and raw customer address payloads are no longer pasted into order chatter.
+- With all switches OFF, subscriptions without a Mollie mandate get coffee, the same as before.
 
 #### What must be ready first
 - Full database backup completed.
@@ -342,3 +343,22 @@ When a product uses lot tracking:
    - **One supplier receipt (if `inbound_receipt_sync_enable` is ON):** when Monta receives a PO for that product, confirm the receipt appears on **Monta → Waiting for lot number** with Monta's received quantity preserved. Enter the supplier lot number and click **Validate** — confirm the receipt closes cleanly and stays closed on the next hourly sync.
 5. **Roll out gradually:**
    - Once your team is comfortable with the **Monta → Waiting for lot number** workflow on that one product, enable lot tracking on the next small batch of products and repeat.
+
+---
+
+## How to Go Live on Odoo.sh
+
+On Odoo.sh, `Monta-Odoo-Integration` is a normal folder inside your project repository — **not** a Git submodule.
+
+1. **Update the staging branch first:**
+   - Replace the `Monta-Odoo-Integration` folder on your Odoo.sh **staging** branch with the `1.4.00` version.
+   - Make sure to **delete any files that no longer exist** in `1.4.00` (such as old helper scripts, `.DS_Store`, and `__pycache__` folders) rather than only copying new files on top.
+   - Let Odoo.sh build staging and upgrade the `Monta-Odoo-Integration` module.
+2. **Test on staging:**
+   - Check that all new switches in **Monta → Configuration** are **OFF** and `stock_sync_enabled` is **OFF**.
+   - Run the Odoo tests and verify normal webshop orders, renewals, and status sync on staging.
+3. **Merge to production during a quiet hour:**
+   - Make a fresh production backup first.
+   - Merge the staging branch into **production** during a quiet hour — **never during the daily subscription renewal run**.
+   - Right after the production deploy finishes, open **Monta → Configuration** and confirm all new switches are **OFF** before starting the day-by-day rollout plan above.
+
