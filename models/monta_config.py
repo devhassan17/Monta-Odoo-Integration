@@ -20,8 +20,8 @@ class MontaConfig(models.Model):
 
     # API
     base_url = fields.Char(string="Base URL", default="https://api-v6.monta.nl", required=True)
-    username = fields.Char(string="Username")
-    password = fields.Char(string="Password")
+    username = fields.Char(string="Username", groups="base.group_system")
+    password = fields.Char(string="Password", groups="base.group_system")
     timeout = fields.Integer(string="Timeout (seconds)", default=20)
     channel = fields.Char(string="Channel")
 

@@ -665,6 +665,7 @@ if not HAS_ODOO:
         _monta_apply_target_quantities_preserving_lots = RealStockPicking._monta_apply_target_quantities_preserving_lots
         _monta_get_cached_waiting_target_qty = RealStockPicking._monta_get_cached_waiting_target_qty
         _monta_auto_validate_immediately = RealStockPicking._monta_auto_validate_immediately
+        _monta_convert_qty_between_uoms = RealStockPicking._monta_convert_qty_between_uoms
         _monta_validate_on_shipped_confirmation = RealStockPicking._monta_validate_on_shipped_confirmation
         _monta_in_test_mode = RealStockPicking._monta_in_test_mode
         _monta_acquire_picking_row_lock = RealStockPicking._monta_acquire_picking_row_lock

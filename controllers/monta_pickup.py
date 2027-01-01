@@ -30,23 +30,24 @@ class MontaPickupController(http.Controller):
             from datetime import timedelta
             from odoo import fields
 
-            now = fields.Datetime.now()
-            vals = {
-                'monta_delivery_type': delivery_type,
-            }
+            with request.env.cr.savepoint():
+                now = fields.Datetime.now()
+                vals = {
+                    'monta_delivery_type': delivery_type,
+                }
 
-            if delivery_type in ('next_day', 'one_day'):
-                vals['monta_requested_delivery_date'] = now + timedelta(days=1)
-            elif delivery_type == 'two_day':
-                vals['monta_requested_delivery_date'] = now + timedelta(days=2)
-            else:
-                vals['monta_requested_delivery_date'] = False
+                if delivery_type in ('next_day', 'one_day'):
+                    vals['monta_requested_delivery_date'] = now + timedelta(days=1)
+                elif delivery_type == 'two_day':
+                    vals['monta_requested_delivery_date'] = now + timedelta(days=2)
+                else:
+                    vals['monta_requested_delivery_date'] = False
 
-            order.write(vals)
+                order.write(vals)
 
-            # Apply or remove delivery speed surcharge
-            if hasattr(order, '_update_monta_delivery_speed_surcharge'):
-                order._update_monta_delivery_speed_surcharge()
+                # Apply or remove delivery speed surcharge
+                if hasattr(order, '_update_monta_delivery_speed_surcharge'):
+                    order._update_monta_delivery_speed_surcharge()
 
             return {
                 'status': 'success',
@@ -54,9 +55,9 @@ class MontaPickupController(http.Controller):
                 'requested_date': fields.Datetime.to_string(vals.get('monta_requested_delivery_date')) if vals.get('monta_requested_delivery_date') else None,
             }
 
-        except Exception as e:
-            _logger.exception("Error updating delivery type: %s", str(e))
-            return {'status': 'error', 'message': str(e)}
+        except Exception:
+            _logger.exception("Error updating delivery type for order %s", getattr(order, 'name', order.id))
+            return {'status': 'error', 'message': 'Could not update delivery option. Please try again.'}
 
     @http.route('/shop/monta/select_packaging_type', type='json', auth='public', website=True)
     def select_packaging_type(self, packaging_type='deposit', **kwargs):
@@ -66,16 +67,17 @@ class MontaPickupController(http.Controller):
             return {'status': 'error', 'message': 'No active sales order.'}
 
         try:
-            order.write({'monta_packaging_type': packaging_type})
-            order._update_monta_packaging_surcharge()
+            with request.env.cr.savepoint():
+                order.write({'monta_packaging_type': packaging_type})
+                order._update_monta_packaging_surcharge()
 
             return {
                 'status': 'success',
                 'packaging_type': packaging_type,
             }
-        except Exception as e:
-            _logger.exception("Error updating packaging type: %s", str(e))
-            return {'status': 'error', 'message': str(e)}
+        except Exception:
+            _logger.exception("Error updating packaging type for order %s", getattr(order, 'name', order.id))
+            return {'status': 'error', 'message': 'Could not update packaging option. Please try again.'}
 
 
 class MontaWebsiteSaleCheckout(WebsiteSale):

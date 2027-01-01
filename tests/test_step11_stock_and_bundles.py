@@ -114,7 +114,8 @@ class _Step11StaticMixin:
 
         with open(os.path.join(ROOT_DIR, "models/stock_picking.py"), "r", encoding="utf-8") as fh:
             pk_py = fh.read()
-        self.assertIn("FOR UPDATE SKIP LOCKED", pk_py)
+        self.assertIn("FOR NO KEY UPDATE SKIP LOCKED", pk_py)
+        self.assertNotIn("FOR UPDATE SKIP LOCKED", pk_py)
 
         with open(os.path.join(ROOT_DIR, "security/ir.model.access.csv"), "r", encoding="utf-8") as fh:
             acl = fh.read()
@@ -1019,6 +1020,18 @@ if HAS_ODOO:
                 "bun_round_updated_since_done": False,
                 "bun_first_raw_logged": False,
                 "portal_import_enable": False,
+                "validate_only_on_monta_shipped": False,
+                "use_fixed_renewal_order_id": False,
+                "require_accepted_payment": False,
+                "enable_error_classification_and_tickets": False,
+                "enable_returned_parcel_tickets": False,
+                "use_improved_address_split": False,
+                "convert_uom_and_check_whole_qty": False,
+                "home_delivery_only": False,
+                "inbound_enable": False,
+                "inbound_receipt_sync_enable": False,
+                "inbound_restrict_manual_edit": False,
+                "stock_diff_enable": False,
             })
 
         def _make_bun_order(self, wid, shipped="2026-12-05T12:00:00+01:00", sku="TEST-BUN-1KG", qty=2, with_pii=False):
@@ -1396,10 +1409,17 @@ if HAS_ODOO:
         # ------------------------------------------------------------------
         def test_12_c7_bun_never_sent_to_monta_and_concurrent_lock(self):
             post_or_delete_calls = []
+            bun_so_ids = set()
 
             def fake_req(self_client, order, method, path, payload=None, headers=None):
                 if (method or "").upper() in ("POST", "DELETE"):
-                    post_or_delete_calls.append((method, path))
+                    is_our_bun = (
+                        (order and getattr(order, "id", None) in bun_so_ids)
+                        or "BUN-NOPUSH-01" in str(path or "")
+                        or "BUN-NOPUSH-01" in str(payload or "")
+                    )
+                    if is_our_bun:
+                        post_or_delete_calls.append((method, path))
                     return 200, {}
                 if "updated_since" in path:
                     return 200, {"Orders": [self._make_bun_order("BUN-NOPUSH-01", qty=4)]}
@@ -1415,6 +1435,7 @@ if HAS_ODOO:
             with patch.object(MontaClient, "request", autospec=True, side_effect=fake_req):
                 svc.run_outbound_import()
                 so = self.env["sale.order"].sudo().search([("client_order_ref", "=", "BUN-NOPUSH-01")], limit=1)
+                bun_so_ids.add(so.id)
                 picking = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
                 self.assertTrue(so.monta_bun_import)
                 self.assertTrue(picking.monta_bun_import)
@@ -1452,20 +1473,23 @@ if HAS_ODOO:
 
                 # 4. Retry job (even if outbound_push & outbound_cancel rows existed)
                 Retry = self.env["monta.confirmation.retry"].sudo()
-                Retry.create({
+                r_bun_push = Retry.create({
                     "picking_id": target_pick.id,
                     "operation_type": "outbound_push",
                     "monta_ref": "BUN-NOPUSH-01",
                     "state": "pending",
                 })
-                Retry.create({
+                r_bun_cancel = Retry.create({
                     "picking_id": target_pick.id,
                     "operation_type": "outbound_cancel",
                     "monta_ref": "BUN-NOPUSH-01",
                     "state": "pending",
                 })
-                Retry.process_due_retries()
-                Retry.process_due_cancel_retries()
+                r_bun_push._execute_single_retry()
+                r_bun_cancel._execute_single_retry()
+                self.assertEqual(r_bun_push.state, "resolved")
+                self.assertEqual(r_bun_cancel.state, "resolved")
+                self.assertFalse(target_pick.monta_pushed)
 
                 # 5. Price change & address change on BUN SO
                 if getattr(so, "locked", False):
@@ -1608,6 +1632,15 @@ if HAS_ODOO:
             self.cfg.clear_rate_limit_until()
 
             # D3: Error in outbound import cron does not affect status sync or retry job
+            # Use our own retry record (do not count pre-existing retries in the database).
+            Retry = self.env["monta.confirmation.retry"].sudo()
+            r_own = Retry.create({
+                "picking_id": p_manual.id,
+                "operation_type": "outbound_push",
+                "monta_ref": so_manual.name,
+                "state": "pending",
+                "next_retry_at": fields.Datetime.now() - timedelta(minutes=5),
+            })
             with patch.object(
                 type(self.env["monta.outbound.import.service"]),
                 "run_outbound_import",
@@ -1617,10 +1650,11 @@ if HAS_ODOO:
                 self.assertEqual(res_err["errors"], 1)
                 # Independent jobs still succeed cleanly
                 self.assertTrue(self.env["sale.order"].sudo().cron_monta_sync_status(batch_limit=10))
-                self.assertEqual(self.env["monta.confirmation.retry"].sudo()._cron_process_due_retries(), 0)
+                processed = Retry._cron_process_due_retries()
+                self.assertGreaterEqual(processed, 1)
+                self.assertEqual(r_own.state, "resolved")
 
             # D1: Locked delivery row is skipped without incrementing retry attempts
-            Retry = self.env["monta.confirmation.retry"].sudo()
             r_lock = Retry.create({
                 "picking_id": p_manual.id,
                 "operation_type": "shipment_confirm",
@@ -2286,15 +2320,43 @@ if HAS_ODOO:
         # ------------------------------------------------------------------
         # Step 12 Audit Fixes (Points 1-5) — tagged monta_step11
         # ------------------------------------------------------------------
+        def _get_or_make_recurring_coffee_s12(self):
+            if getattr(self, "_recurring_coffee_s12", False) and self._recurring_coffee_s12.exists():
+                return self._recurring_coffee_s12
+            vals = {
+                "name": "Test Recurring Coffee S12",
+                "default_code": "TEST-REC-S12-1KG",
+                "monta_primary": True,
+                "list_price": 20.0,
+                "standard_price": 10.0,
+                "company_id": self.company.id,
+            }
+            if "is_storable" in self.env["product.product"]._fields:
+                vals.update({"type": "consu", "is_storable": True})
+            else:
+                vals["type"] = "product"
+            if "recurring_invoice" in self.env["product.product"]._fields:
+                vals["recurring_invoice"] = True
+            prod = self.env["product.product"].sudo().create(vals)
+            q = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                "product_id": prod.id,
+                "location_id": self.monta_loc.id,
+                "inventory_quantity": 500.0,
+            })
+            q.action_apply_inventory()
+            self._recurring_coffee_s12 = prod
+            return prod
+
         def _make_sub_so_s12(self, name, partner=None, sub_state="3_progress", with_plan=True):
             partner = partner or self.bun_partner
+            prod = self._get_or_make_recurring_coffee_s12() if with_plan else self.coffee
             so_vals = {
                 "name": name,
                 "partner_id": partner.id,
                 "company_id": self.company.id,
                 "warehouse_id": self.warehouse.id,
                 "order_line": [Command.create({
-                    "product_id": self.coffee.id,
+                    "product_id": prod.id,
                     "product_uom_qty": 1.0,
                     "price_unit": 20.0,
                 })],
@@ -2321,9 +2383,10 @@ if HAS_ODOO:
             sale_journal = self.env["account.journal"].sudo().search(
                 [("type", "=", "sale"), ("company_id", "=", self.company.id)], limit=1
             )
+            prod = so.order_line[:1].product_id or self.coffee
             line_vals = {
-                "product_id": self.coffee.id,
-                "name": self.coffee.name,
+                "product_id": prod.id,
+                "name": prod.name,
                 "quantity": 1.0,
                 "price_unit": 20.0,
                 "sale_line_ids": [Command.set(so.order_line[:1].ids)],
@@ -2731,6 +2794,7 @@ if HAS_ODOO:
             })
 
             so = self._make_sub_so_s12("S12-SEND-COFFEE-1", partner=self.bun_partner)
+            rec_prod = so.order_line[:1].product_id
             # Create one native-style outgoing delivery WITHOUT monta_renewal_invoice_id
             pk_first = self.env["stock.picking"].sudo().with_context(monta_skip_push=True).create({
                 "picking_type_id": self.warehouse.out_type_id.id,
@@ -2741,10 +2805,10 @@ if HAS_ODOO:
                 "company_id": self.company.id,
                 "origin": so.name,
                 "move_ids": [Command.create({
-                    "name": self.coffee.name,
-                    "product_id": self.coffee.id,
+                    "name": rec_prod.name,
+                    "product_id": rec_prod.id,
                     "product_uom_qty": 1.0,
-                    "product_uom": self.coffee.uom_id.id,
+                    "product_uom": rec_prod.uom_id.id,
                     "location_id": self.monta_loc.id,
                     "location_dest_id": self.cust_loc.id,
                     "company_id": self.company.id,
@@ -2787,4 +2851,718 @@ if HAS_ODOO:
             inv2 = self._make_invoice_s12(so, post=True, deferred_start=date(2027, 2, 15))
             inv2.invalidate_recordset(["monta_can_send_coffee"])
             self.assertTrue(inv2.monta_can_send_coffee)
+
+        # ------------------------------------------------------------------
+        # Final QA Fixes (1-9) — real Odoo tests tagged monta_step11
+        # ------------------------------------------------------------------
+        def test_29_qa1_inbound_short_receipt_backorder_and_second_batch(self):
+            OutboundSvc = self.env["monta.outbound.import.service"].sudo()
+            InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
+            on_hand_before = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+
+            self.cfg.write({
+                "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
+                "inbound_picking_type_id": self.warehouse.in_type_id.id,
+                "inbound_last_id": 95000,
+            })
+            po, pick1 = self._make_open_po_receipt(10.0)
+
+            batch1 = [{
+                "Id": 95001,
+                "Sku": "TEST-BUN-1KG",
+                "Quantity": 4,
+                "Created": "2026-12-16T09:00:00+00:00",
+                "Type": "Inbound",
+                "Quarantaine": False,
+                "InboundForecastReference": po.name,
+            }]
+            batch2 = [{
+                "Id": 95002,
+                "Sku": "TEST-BUN-1KG",
+                "Quantity": 6,
+                "Created": "2026-12-16T11:00:00+00:00",
+                "Type": "Inbound",
+                "Quarantaine": False,
+                "InboundForecastReference": po.name,
+            }]
+
+            def fake_b1(self_client, order, method, path, payload=None, headers=None):
+                if path == "inbounds?sinceid=95000":
+                    return 200, batch1
+                return 200, []
+
+            def fake_b2(self_client, order, method, path, payload=None, headers=None):
+                if path == "inbounds?sinceid=95001":
+                    return 200, batch2
+                return 200, []
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_b1):
+                r1 = InboundSvc.run_inbound_receipt_sync()
+            self.assertEqual(r1["booked"], 1)
+            self.assertEqual(pick1.state, "done")
+            backorders = po.picking_ids.filtered(lambda p: p.id != pick1.id and p.state != "cancel")
+            self.assertEqual(len(backorders), 1, "Short receipt 4/10 must create exactly one backorder")
+            self.assertAlmostEqual(backorders[0].move_ids[:1].product_uom_qty, 6.0, places=2)
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_b2):
+                r2 = InboundSvc.run_inbound_receipt_sync()
+            self.assertEqual(r2["booked"], 1)
+            self.assertEqual(backorders[0].state, "done")
+            self.assertEqual(len(po.picking_ids.filtered(lambda p: p.state != "cancel")), 2)
+            on_hand_after = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+            self.assertAlmostEqual(on_hand_after - on_hand_before, 10.0, places=2)
+
+        def test_30_qa2_missing_sku_never_blocks_action_confirm(self):
+            from odoo.exceptions import ValidationError
+            Log = self.env["monta.sale.log"].sudo()
+            no_sku_vals = {
+                "name": "Coffee Without SKU QA2",
+                "default_code": False,
+                "monta_sku": False,
+                "barcode": False,
+                "list_price": 15.0,
+                "company_id": self.company.id,
+            }
+            if "is_storable" in self.env["product.product"]._fields:
+                no_sku_vals.update({"type": "consu", "is_storable": True})
+            else:
+                no_sku_vals["type"] = "product"
+            prod_no_sku = self.env["product.product"].sudo().create(no_sku_vals)
+
+            # 1. Switch OFF (enable_error_classification_and_tickets=False, use_fixed_renewal_order_id=False)
+            self.cfg.write({
+                "enable_error_classification_and_tickets": False,
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+            })
+            so_off = self.env["sale.order"].sudo().create({
+                "name": "QA2-NOSKU-OFF",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": prod_no_sku.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                side_effect=AssertionError("Must not call Monta for missing SKU"),
+            ):
+                so_off.action_confirm()
+
+            self.assertEqual(so_off.state, "sale")
+            pk_off = so_off.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            self.assertTrue(pk_off)
+            self.assertFalse(pk_off.monta_pushed)
+            self.assertTrue(pk_off.monta_push_error)
+            self.assertTrue(Log.search([("picking_id", "=", pk_off.id), ("level", "=", "error")], limit=1))
+            notes = pk_off.message_ids.filtered(lambda m: "not sent to Monta" in (m.body or ""))
+            self.assertEqual(len(notes), 1)
+
+            # Manual Send button (without monta_from_action_confirm) may still raise ValidationError
+            with self.assertRaises(ValidationError):
+                pk_off.action_push_to_monta()
+
+            # 2. Switch ON (enable_error_classification_and_tickets=True)
+            self.cfg.write({"enable_error_classification_and_tickets": True})
+            so_on = self.env["sale.order"].sudo().create({
+                "name": "QA2-NOSKU-ON",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": prod_no_sku.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                side_effect=AssertionError("Must not call Monta for missing SKU"),
+            ):
+                so_on.action_confirm()
+            self.assertEqual(so_on.state, "sale")
+            pk_on = so_on.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            self.assertFalse(pk_on.monta_pushed)
+            self.assertTrue(pk_on.monta_push_error)
+
+            # 3. use_fixed_renewal_order_id=True -> action_confirm also never blocked
+            self.cfg.write({
+                "enable_error_classification_and_tickets": False,
+                "use_fixed_renewal_order_id": True,
+            })
+            so_s2 = self.env["sale.order"].sudo().create({
+                "name": "QA2-NOSKU-S2",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": prod_no_sku.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so_s2.action_confirm()
+            self.assertEqual(so_s2.state, "sale")
+            pk_s2 = so_s2.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                side_effect=AssertionError("Must not call Monta for missing SKU"),
+            ):
+                pk_s2.with_context(monta_push_now=True, monta_finish_pending=True).action_push_to_monta()
+            self.assertFalse(pk_s2.monta_pushed)
+            self.assertTrue(pk_s2.monta_push_error)
+
+        def test_31_qa3_timeout_cancel_verify_cancels_late_order_switch_off(self):
+            Retry = self.env["monta.confirmation.retry"].sudo()
+            self.cfg.write({
+                "use_fixed_renewal_order_id": False,
+                "enable_error_classification_and_tickets": False,
+                "validate_only_on_monta_shipped": True,
+            })
+            so = self.env["sale.order"].sudo().create({
+                "name": "QA3-TIMEOUT-LATE",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so.with_context(monta_skip_push=True).action_confirm()
+            pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+
+            # 1. POST times out -> monta_pushed=False, monta_push_needs_get_check=True
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                return_value=(0, {"error": "Read timed out"}),
+            ):
+                self.assertFalse(pk.action_push_to_monta())
+            self.assertFalse(pk.monta_pushed)
+            self.assertTrue(pk._monta_had_timeout_push(db_pushed=False, db_push_state=pk.monta_push_state))
+
+            # 2. User cancels -> DELETE returns 404 -> cancels in Odoo AND queues outbound_cancel_verify!
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                return_value=(404, {"Message": "Not found"}),
+            ):
+                pk.action_cancel()
+            self.assertEqual(pk.state, "cancel")
+            verify_retry = Retry.search([
+                ("picking_id", "=", pk.id),
+                ("operation_type", "=", "outbound_cancel_verify"),
+                ("state", "=", "pending"),
+            ], limit=1)
+            self.assertTrue(verify_retry, "outbound_cancel_verify must be queued even with use_fixed_renewal_order_id OFF")
+
+            # 3. Later, order appears in Monta -> verify retry finds it (GET 200) and cancels it (DELETE 204)
+            late_calls = []
+
+            def fake_late_order(self_client, order, method, path, payload=None, headers=None):
+                late_calls.append((method, path))
+                if method == "GET":
+                    return 200, {"WebshopOrderId": so.name, "Deleted": False, "IsCancelled": False}
+                if method == "DELETE":
+                    return 204, {}
+                return 200, {}
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=fake_late_order):
+                ok_v = verify_retry._execute_single_retry()
+            self.assertTrue(ok_v)
+            self.assertEqual(verify_retry.state, "resolved")
+            self.assertTrue(any(m == "GET" for m, _p in late_calls))
+            self.assertTrue(any(m == "DELETE" for m, _p in late_calls))
+
+        def test_32_qa4_changes_after_sending_switch_on_and_off(self):
+            OutboundSvc = self.env["monta.outbound.import.service"].sudo()
+            prod2_vals = {
+                "name": "Test Coffee B QA4",
+                "default_code": "TEST-QA4-B",
+                "monta_primary": True,
+                "list_price": 18.0,
+                "standard_price": 9.0,
+                "company_id": self.company.id,
+            }
+            if "is_storable" in self.env["product.product"]._fields:
+                prod2_vals.update({"type": "consu", "is_storable": True})
+            else:
+                prod2_vals["type"] = "product"
+            prod_b = self.env["product.product"].sudo().create(prod2_vals)
+            q_b = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                "product_id": prod_b.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+                "inventory_quantity": 500.0,
+            })
+            q_b.action_apply_inventory()
+            q_a = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                "product_id": self.coffee.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+                "inventory_quantity": 500.0,
+            })
+            q_a.action_apply_inventory()
+
+            for switch_on in (True, False):
+                tag = "ON" if switch_on else "OFF"
+                self.cfg.write({
+                    "validate_only_on_monta_shipped": switch_on,
+                    "use_fixed_renewal_order_id": False,
+                    "enable_error_classification_and_tickets": False,
+                })
+
+                # --- Case 1: 1 to 3 pieces ---
+                posts_1 = []
+
+                def fake_post_1(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        posts_1.append(payload)
+                    return 200, {"OrderId": 71000 + len(posts_1)}
+
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_post_1):
+                    so1 = self.env["sale.order"].sudo().create({
+                        "name": f"QA4-1TO3-{tag}",
+                        "partner_id": self.bun_partner.id,
+                        "company_id": self.company.id,
+                        "warehouse_id": self.warehouse.id,
+                        "order_line": [Command.create({
+                            "product_id": self.coffee.id,
+                            "product_uom_qty": 1.0,
+                        })],
+                    })
+                    so1.action_confirm()
+                    self.assertEqual(len(posts_1), 1)
+                    pk1 = so1.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                    self.assertTrue(pk1.monta_pushed)
+                    self.assertEqual(pk1.monta_webshop_order_id, so1.name)
+
+                    # Increase 1 -> 3
+                    so1.order_line[:1].write({"product_uom_qty": 3.0})
+                    self.assertEqual(len(posts_1), 2, f"1->3 ({tag}) must send extra exactly once, no double send")
+                    out1 = so1.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing").sorted("id")
+                    self.assertEqual(len(out1), 2, f"1->3 ({tag}) must put extra into its own delivery")
+                    pk1_new = out1[1]
+                    self.assertEqual(pk1_new.monta_webshop_order_id, f"{so1.name}-PICK{pk1_new.id}")
+                    self.assertAlmostEqual(pk1_new.move_ids[:1].product_uom_qty, 2.0, places=2)
+                    self.assertAlmostEqual(pk1.move_ids[:1].product_uom_qty, 1.0, places=2)
+                    self.assertFalse(so1.picking_ids.filtered(lambda p: p.picking_type_code == "incoming"))
+
+                # --- Case 2: New product added ---
+                posts_2 = []
+
+                def fake_post_2(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        posts_2.append(payload)
+                    return 200, {"OrderId": 72000 + len(posts_2)}
+
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_post_2):
+                    so2 = self.env["sale.order"].sudo().create({
+                        "name": f"QA4-NEWPROD-{tag}",
+                        "partner_id": self.bun_partner.id,
+                        "company_id": self.company.id,
+                        "warehouse_id": self.warehouse.id,
+                        "order_line": [Command.create({
+                            "product_id": self.coffee.id,
+                            "product_uom_qty": 1.0,
+                        })],
+                    })
+                    so2.action_confirm()
+                    self.assertEqual(len(posts_2), 1)
+
+                    self.env["sale.order.line"].sudo().create({
+                        "order_id": so2.id,
+                        "product_id": prod_b.id,
+                        "product_uom_qty": 1.0,
+                    })
+                    self.assertEqual(len(posts_2), 2, f"New product ({tag}) must send once, no double send")
+                    out2 = so2.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing").sorted("id")
+                    self.assertEqual(len(out2), 2)
+                    self.assertEqual(out2[1].monta_webshop_order_id, f"{so2.name}-PICK{out2[1].id}")
+                    self.assertEqual(out2[1].move_ids.mapped("product_id"), prod_b)
+
+                # --- Case 3: 3 to 1 pieces ---
+                posts_3 = []
+                alerts_3 = []
+
+                def fake_post_3(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        posts_3.append(payload)
+                    if "/colli" in str(path):
+                        return 200, {"ShippedBoxesNotOnPallets": []}  # empty /colli -> fallback monta_sent_lines_json!
+                    return 200, {"OrderId": 73000 + len(posts_3)}
+
+                stock_before_3 = OutboundSvc._get_on_hand_at_location(self.coffee, self.warehouse.lot_stock_id)
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_post_3), \
+                     patch.object(type(self.cfg), "notify_alert", side_effect=lambda *a, **kw: alerts_3.append((a, kw)) or True):
+                    so3 = self.env["sale.order"].sudo().create({
+                        "name": f"QA4-3TO1-{tag}",
+                        "partner_id": self.bun_partner.id,
+                        "company_id": self.company.id,
+                        "warehouse_id": self.warehouse.id,
+                        "order_line": [Command.create({
+                            "product_id": self.coffee.id,
+                            "product_uom_qty": 3.0,
+                        })],
+                    })
+                    so3.action_confirm()
+                    self.assertEqual(len(posts_3), 1)
+                    pk3 = so3.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+
+                    so3.order_line[:1].write({"product_uom_qty": 1.0})
+                    self.assertEqual(len(posts_3), 1, f"3->1 ({tag}) must never send again")
+                    self.assertFalse(
+                        so3.picking_ids.filtered(lambda p: p.picking_type_code == "incoming"),
+                        f"3->1 ({tag}) must never create a return picking",
+                    )
+                    if switch_on:
+                        self.assertEqual(len(alerts_3), 1)
+                        self.assertIn("Monta still has the old quantity", str(alerts_3[0]))
+                        self.assertTrue(
+                            so3.message_ids.filtered(lambda m: "Monta still has the old quantity" in (m.body or ""))
+                        )
+                        # When Monta ships (empty /colli -> monta_sent_lines_json = 3): stock must go down by 3!
+                        ok_s3 = pk3._monta_validate_on_shipped_confirmation(webshop_order_id=so3.name, meta={})
+                        self.assertTrue(ok_s3)
+                        self.assertEqual(pk3.state, "done")
+                    stock_after_3 = OutboundSvc._get_on_hand_at_location(self.coffee, self.warehouse.lot_stock_id)
+                    self.assertAlmostEqual(stock_before_3 - stock_after_3, 3.0, places=2)
+
+                # --- Case 4: Removed line ---
+                posts_4 = []
+                alerts_4 = []
+
+                def fake_post_4(self_client, order, method, path, payload=None, headers=None):
+                    if method == "POST":
+                        posts_4.append(payload)
+                    if "/colli" in str(path):
+                        return 200, {"ShippedBoxesNotOnPallets": []}  # empty /colli -> fallback monta_sent_lines_json
+                    return 200, {"OrderId": 74000 + len(posts_4)}
+
+                stock_a_before_4 = OutboundSvc._get_on_hand_at_location(self.coffee, self.warehouse.lot_stock_id)
+                stock_b_before_4 = OutboundSvc._get_on_hand_at_location(prod_b, self.warehouse.lot_stock_id)
+                with patch.object(MontaClient, "request", autospec=True, side_effect=fake_post_4), \
+                     patch.object(type(self.cfg), "notify_alert", side_effect=lambda *a, **kw: alerts_4.append((a, kw)) or True):
+                    so4 = self.env["sale.order"].sudo().create({
+                        "name": f"QA4-REMOVE-{tag}",
+                        "partner_id": self.bun_partner.id,
+                        "company_id": self.company.id,
+                        "warehouse_id": self.warehouse.id,
+                        "order_line": [
+                            Command.create({"product_id": self.coffee.id, "product_uom_qty": 1.0}),
+                            Command.create({"product_id": prod_b.id, "product_uom_qty": 1.0}),
+                        ],
+                    })
+                    so4.action_confirm()
+                    self.assertEqual(len(posts_4), 1)
+                    pk4 = so4.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+
+                    line_b = so4.order_line.filtered(lambda l: l.product_id.id == prod_b.id)[:1]
+                    if switch_on:
+                        line_b.unlink()
+                    else:
+                        line_b.write({"product_uom_qty": 0.0})
+                    self.assertEqual(len(posts_4), 1, f"Removed line ({tag}) must never send again")
+                    self.assertFalse(
+                        so4.picking_ids.filtered(lambda p: p.picking_type_code == "incoming"),
+                        f"Removed line ({tag}) must never create a return picking",
+                    )
+                    if switch_on:
+                        self.assertEqual(len(alerts_4), 1)
+                        self.assertIn("Monta still has the old quantity", str(alerts_4[0]))
+                        self.assertTrue(
+                            so4.message_ids.filtered(lambda m: "Monta still has the old quantity" in (m.body or ""))
+                        )
+                        ok_s4 = pk4._monta_validate_on_shipped_confirmation(webshop_order_id=so4.name, meta={})
+                        self.assertTrue(ok_s4)
+                        self.assertEqual(pk4.state, "done")
+                    self.assertAlmostEqual(
+                        stock_a_before_4 - OutboundSvc._get_on_hand_at_location(self.coffee, self.warehouse.lot_stock_id),
+                        1.0,
+                        places=2,
+                    )
+                    self.assertAlmostEqual(
+                        stock_b_before_4 - OutboundSvc._get_on_hand_at_location(prod_b, self.warehouse.lot_stock_id),
+                        1.0,
+                        places=2,
+                    )
+
+        def test_33_qa5_no_key_update_skip_locked_allows_fk_retry_insert(self):
+            so = self.env["sale.order"].sudo().create({
+                "name": "QA5-LOCK-FK",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom_qty": 1.0,
+                })],
+            })
+            so.with_context(monta_skip_push=True).action_confirm()
+            pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+
+            self.assertTrue(pk._monta_try_lock_picking_skip_locked())
+            retry = self.env["monta.confirmation.retry"].sudo().create({
+                "picking_id": pk.id,
+                "operation_type": "outbound_push",
+                "monta_ref": so.name,
+                "state": "pending",
+            })
+            self.assertTrue(retry.exists())
+
+        def test_34_qa6_config_credentials_admin_only_users_can_still_push(self):
+            from odoo.exceptions import AccessError
+            stock_user = self.env["res.users"].sudo().create({
+                "name": "QA6 Stock User",
+                "login": "qa6_stock_user",
+                "groups_id": [Command.set([
+                    self.env.ref("base.group_user").id,
+                    self.env.ref("stock.group_stock_user").id,
+                ])],
+            })
+            sales_user = self.env["res.users"].sudo().create({
+                "name": "QA6 Sales User",
+                "login": "qa6_sales_user",
+                "groups_id": [Command.set([
+                    self.env.ref("base.group_user").id,
+                    self.env.ref("sales_team.group_sale_salesman").id,
+                    self.env.ref("stock.group_stock_user").id,
+                ])],
+            })
+
+            for u in (stock_user, sales_user):
+                with self.assertRaises(AccessError):
+                    self.cfg.with_user(u).read(["username"])
+                with self.assertRaises(AccessError):
+                    self.cfg.with_user(u).read(["password"])
+
+            self.cfg.write({"validate_only_on_monta_shipped": True, "use_fixed_renewal_order_id": False})
+            for idx, u in enumerate((stock_user, sales_user), start=1):
+                so = self.env["sale.order"].sudo().create({
+                    "name": f"QA6-PUSH-{idx}",
+                    "partner_id": self.bun_partner.id,
+                    "company_id": self.company.id,
+                    "warehouse_id": self.warehouse.id,
+                    "order_line": [Command.create({
+                        "product_id": self.coffee.id,
+                        "product_uom_qty": 1.0,
+                    })],
+                })
+                so.with_context(monta_skip_push=True).action_confirm()
+                pk = so.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+                with patch.object(
+                    MontaClient, "request", autospec=True,
+                    return_value=(200, {"OrderId": 86000 + idx}),
+                ):
+                    ok = pk.with_user(u).action_push_to_monta()
+                self.assertTrue(ok)
+                self.assertTrue(pk.sudo().monta_pushed)
+
+        def test_35_qa7_surcharge_creation_dutch_lang_and_controller_savepoint(self):
+            from ..controllers import monta_pickup as mp_mod
+            from ..controllers.monta_pickup import MontaPickupController
+
+            Product = self.env["product.product"].sudo()
+            # Ensure no pre-existing surcharge products
+            existing_surcharges = Product.with_context(active_test=False).search([
+                "|",
+                ("default_code", "in", ("monta_single_use_surcharge", "next_day_delivery")),
+                ("name", "ilike", "Next-day Delivery Monta"),
+            ])
+            if existing_surcharges:
+                existing_surcharges.write({"default_code": False, "name": "Archived Old Surcharge QA7", "active": False})
+
+            so = self.env["sale.order"].sudo().with_context(lang="nl_NL").create({
+                "name": "QA7-NL-SURCHARGE",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "monta_packaging_type": "single_use",
+                "monta_delivery_type": "next_day",
+            })
+            so.with_context(lang="nl_NL")._update_monta_packaging_surcharge()
+            so.with_context(lang="nl_NL")._update_monta_delivery_speed_surcharge()
+
+            uom_unit = self.env.ref("uom.product_uom_unit")
+            p_pack = Product.search([("default_code", "=", "monta_single_use_surcharge")], limit=1)
+            p_deliv = Product.search([("default_code", "=", "next_day_delivery")], limit=1)
+            self.assertTrue(p_pack)
+            self.assertEqual(p_pack.uom_id.id, uom_unit.id)
+            self.assertTrue(p_deliv)
+            self.assertEqual(p_deliv.uom_id.id, uom_unit.id)
+
+            # Controller savepoint keeps transaction healthy and returns a short general message
+            ctrl = MontaPickupController()
+            fake_req = SimpleNamespace(
+                env=self.env,
+                website=SimpleNamespace(sale_get_order=lambda: so),
+            )
+            with patch.object(mp_mod, "request", fake_req), \
+                 patch.object(
+                     type(so),
+                     "_update_monta_packaging_surcharge",
+                     side_effect=RuntimeError("SECRET_SQL_ERROR_DETAIL"),
+                 ):
+                res_err = ctrl.select_packaging_type(packaging_type="single_use")
+            self.assertEqual(res_err["status"], "error")
+            self.assertNotIn("SECRET_SQL_ERROR_DETAIL", res_err["message"])
+            # Transaction must still be usable after savepoint rollback
+            self.assertEqual(self.env["sale.order"].sudo().search_count([("id", "=", so.id)]), 1)
+
+        def test_36_qa8_uom_conversion_shipment_receipt_and_use_monta_products(self):
+            OutboundSvc = self.env["monta.outbound.import.service"].sudo()
+            InboundSvc = self.env["monta.inbound.receipt.service"].sudo()
+            uom_unit = self.env.ref("uom.product_uom_unit")
+            box_of_6 = self.env["uom.uom"].sudo().create({
+                "name": "Box of 6 QA8",
+                "category_id": uom_unit.category_id.id,
+                "uom_type": "bigger",
+                "factor_inv": 6.0,
+                "rounding": 0.01,
+            })
+
+            # 1. Outbound: 2 boxes of 6 shipped (Monta reports 12 units) -> stock -12, no backorder
+            self.cfg.write({
+                "validate_only_on_monta_shipped": True,
+                "use_fixed_renewal_order_id": False,
+                "convert_uom_and_check_whole_qty": True,
+            })
+            on_hand_before_out = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+            so_box = self.env["sale.order"].sudo().create({
+                "name": "QA8-BOX-OUT",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom": box_of_6.id,
+                    "product_uom_qty": 2.0,
+                })],
+            })
+            so_box.with_context(monta_skip_push=True).action_confirm()
+            pk_box = so_box.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            pk_box.sudo().write({"location_id": self.monta_loc.id})
+            pk_box.move_ids.sudo().write({"location_id": self.monta_loc.id})
+
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 88001})):
+                self.assertTrue(pk_box.action_push_to_monta())
+
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                return_value=(200, self._colli(sku="TEST-BUN-1KG", qty=12)),
+            ):
+                ok_out = pk_box._monta_validate_on_shipped_confirmation(webshop_order_id=so_box.name, meta={})
+            self.assertTrue(ok_out)
+            self.assertEqual(pk_box.state, "done")
+            self.assertFalse(so_box.picking_ids.filtered(lambda p: p.id != pk_box.id), "No backorder expected")
+            on_hand_after_out = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+            self.assertAlmostEqual(on_hand_before_out - on_hand_after_out, 12.0, places=2)
+
+            # 2. Inbound: PO of 2 boxes of 6 with 12 received -> stock +12, no backorder, no over-delivery
+            self.cfg.write({
+                "inbound_receipt_sync_enable": True,
+                "inbound_start_date": False,
+                "inbound_picking_type_id": self.warehouse.in_type_id.id,
+                "inbound_last_id": 96000,
+            })
+            po_box = self.env["purchase.order"].sudo().create({
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "picking_type_id": self.warehouse.in_type_id.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "name": self.coffee.name,
+                    "product_qty": 2.0,
+                    "product_uom": box_of_6.id,
+                    "price_unit": 48.0,
+                })],
+            })
+            po_box.button_confirm()
+            in_box = po_box.picking_ids[:1]
+            in_box.sudo().with_context(monta_automated_inbound=True).write({"location_dest_id": self.monta_loc.id})
+
+            on_hand_before_in = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+            inb_rows = [{
+                "Id": 96001,
+                "Sku": "TEST-BUN-1KG",
+                "Quantity": 12,
+                "Created": "2026-12-17T10:00:00+00:00",
+                "Type": "Inbound",
+                "Quarantaine": False,
+                "InboundForecastReference": po_box.name,
+            }]
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                side_effect=lambda c, o, m, p, pl=None, h=None: (200, inb_rows) if p == "inbounds?sinceid=96000" else (200, []),
+            ):
+                res_in = InboundSvc.run_inbound_receipt_sync()
+            self.assertEqual(res_in["booked"], 1)
+            self.assertEqual(in_box.state, "done")
+            self.assertFalse(in_box.monta_over_delivery)
+            self.assertEqual(len(po_box.picking_ids), 1, "No backorder expected when 12 units = 2 boxes of 6")
+            on_hand_after_in = OutboundSvc._get_on_hand_at_location(self.coffee, self.monta_loc)
+            self.assertAlmostEqual(on_hand_after_in - on_hand_before_in, 12.0, places=2)
+
+            # 3. Shortage comparison in product unit: 5 units on hand (< 12 units, even though 5 > 2 boxes) -> waits open!
+            low_loc = self.env["stock.location"].sudo().create({
+                "name": "Monta Low Stock QA8",
+                "usage": "internal",
+                "location_id": self.warehouse.view_location_id.id,
+                "company_id": self.company.id,
+            })
+            q_low = self.env["stock.quant"].sudo().with_context(inventory_mode=True).create({
+                "product_id": self.coffee.id,
+                "location_id": low_loc.id,
+                "inventory_quantity": 5.0,
+            })
+            q_low.action_apply_inventory()
+            so_low = self.env["sale.order"].sudo().create({
+                "name": "QA8-BOX-LOW",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({
+                    "product_id": self.coffee.id,
+                    "product_uom": box_of_6.id,
+                    "product_uom_qty": 2.0,
+                })],
+            })
+            so_low.with_context(monta_skip_push=True).action_confirm()
+            pk_low = so_low.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            pk_low.sudo().write({"location_id": low_loc.id, "monta_pushed": True, "monta_webshop_order_id": so_low.name})
+            pk_low.move_ids.sudo().write({"location_id": low_loc.id})
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                return_value=(200, self._colli(sku="TEST-BUN-1KG", qty=12)),
+            ):
+                ok_low = pk_low._monta_validate_on_shipped_confirmation(webshop_order_id=so_low.name, meta={})
+            self.assertFalse(ok_low, "5 units on hand must be treated as short for 12 units (2 boxes of 6)")
+            self.assertNotEqual(pk_low.state, "done")
+
+        def test_37_qa9_mandate_and_pickup_menus_sales_groups_only(self):
+            menu_mandate = self.env.ref("Monta-Odoo-Integration.menu_monta_subscriptions_without_mandate")
+            menu_pickup = self.env.ref("Monta-Odoo-Integration.menu_monta_pickup_subscriptions")
+            base_user_grp = self.env.ref("base.group_user")
+            sales_grp = self.env.ref("sales_team.group_sale_salesman")
+
+            stock_only = self.env["res.users"].sudo().create({
+                "name": "QA9 Stock Only",
+                "login": "qa9_stock_only",
+                "groups_id": [Command.set([
+                    base_user_grp.id,
+                    self.env.ref("stock.group_stock_user").id,
+                ])],
+            })
+            sales_user = self.env["res.users"].sudo().create({
+                "name": "QA9 Sales User",
+                "login": "qa9_sales_user",
+                "groups_id": [Command.set([
+                    base_user_grp.id,
+                    sales_grp.id,
+                ])],
+            })
+
+            for menu in (menu_mandate, menu_pickup):
+                self.assertNotIn(base_user_grp, menu.groups_id)
+                self.assertIn(sales_grp, menu.groups_id)
+                self.assertFalse(bool(menu.groups_id & stock_only.groups_id))
+                self.assertTrue(bool(menu.groups_id & sales_user.groups_id))
 

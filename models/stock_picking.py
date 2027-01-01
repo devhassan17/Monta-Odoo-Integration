@@ -691,7 +691,10 @@ class StockPicking(models.Model):
                 qty = sum(float(getattr(ml, "quantity", 0.0) or 0.0) for ml in move.move_line_ids)
             else:
                 qty = float(getattr(move, "quantity", 0.0) or 0.0)
-            actual_by_pid[pid] = actual_by_pid.get(pid, 0.0) + qty
+            qty_prod = self._monta_convert_qty_between_uoms(
+                qty, getattr(move, "product_uom", False), getattr(move.product_id, "uom_id", False)
+            )
+            actual_by_pid[pid] = actual_by_pid.get(pid, 0.0) + qty_prod
 
         all_pids = set(expected_by_pid.keys()) | set(actual_by_pid.keys())
         mismatches = []
@@ -4775,6 +4778,35 @@ class StockPicking(models.Model):
         )
 
     @api.model
+    def _monta_convert_qty_between_uoms(self, qty, from_uom, to_uom):
+        """
+        Convert qty from from_uom into to_uom.
+        When either UoM is missing or they are the same UoM, returns float(qty) unchanged.
+        """
+        q = float(qty or 0.0)
+        if not from_uom or not to_uom:
+            return q
+        from_id = from_uom if isinstance(from_uom, int) else getattr(from_uom, "id", None)
+        to_id = to_uom if isinstance(to_uom, int) else getattr(to_uom, "id", None)
+        if not from_id or not to_id or from_id == to_id:
+            return q
+        if isinstance(from_uom, int) or isinstance(to_uom, int):
+            if "uom.uom" not in self.env:
+                return q
+            Uom = self.env["uom.uom"].sudo()
+            if isinstance(from_uom, int):
+                from_uom = Uom.browse(from_uom)
+            if isinstance(to_uom, int):
+                to_uom = Uom.browse(to_uom)
+        compute_fn = getattr(from_uom, "_compute_quantity", None)
+        if not callable(compute_fn):
+            return q
+        try:
+            return float(compute_fn(q, to_uom, rounding_method="HALF-UP"))
+        except TypeError:
+            return float(compute_fn(q, to_uom))
+
+    @api.model
     def _monta_is_storable_product(self, product):
         """
         Return True iff product is a storable inventory product (tracked in stock.quant).
@@ -4919,13 +4951,17 @@ class StockPicking(models.Model):
                     move_target_qty[m.id] = 0.0
             else:
                 avail = remaining_by_pid[pid]
+                prod_uom = getattr(m.product_id, "uom_id", False)
+                move_uom = getattr(m, "product_uom", False)
+                demand_prod = self._monta_convert_qty_between_uoms(m.product_uom_qty, move_uom, prod_uom)
                 siblings = moves_by_pid[pid]
                 if len(siblings) > 1 and m.id != siblings[-1].id:
-                    alloc = min(float(m.product_uom_qty or 0.0), avail)
+                    alloc_prod = min(demand_prod, avail)
                 else:
-                    alloc = avail
-                move_target_qty[m.id] = max(0.0, float(alloc))
-                remaining_by_pid[pid] = max(0.0, avail - alloc)
+                    alloc_prod = avail
+                alloc_prod = max(0.0, float(alloc_prod))
+                remaining_by_pid[pid] = max(0.0, avail - alloc_prod)
+                move_target_qty[m.id] = self._monta_convert_qty_between_uoms(alloc_prod, prod_uom, move_uom)
 
         # Add missing products shipped by Monta (detached from sale.order.line!)
         for pid, rem_qty in list(remaining_by_pid.items()):
@@ -5153,6 +5189,13 @@ class StockPicking(models.Model):
                     )
                 return False
 
+            # Fix 4b: When /colli (and order lines) return empty, fall back to monta_sent_lines_json
+            # so reduced/removed SO lines still deduct what Monta really shipped.
+            if not shipped_by_sku and (getattr(self, "monta_sent_lines_json", "") or "").strip():
+                sent_fallback = self._monta_parse_sent_lines_json()
+                if sent_fallback:
+                    shipped_by_sku = dict(sent_fallback)
+
             # Step 10: Compare sent lines (monta_sent_lines_json) vs shipped_by_sku (or order lines if no /colli)
             change_res = self._monta_check_and_record_order_change(
                 order_payload=order_payload,
@@ -5172,7 +5215,7 @@ class StockPicking(models.Model):
                 else {}
             )
 
-            # Determine target shipped qty per move
+            # Determine target shipped qty per move (Monta qty is in product's own unit -> convert to move.product_uom)
             remaining_sku_pool = {k.upper(): v for k, v in shipped_clean.items()}
             shipped_keys_up = set(remaining_sku_pool.keys())
             move_target_qty = {}
@@ -5180,11 +5223,18 @@ class StockPicking(models.Model):
                 sku, _src = resolve_sku(move.product_id, env=self.env, allow_synthetic=False)
                 sku_up = (sku or "").strip().upper()
                 is_storable = self._monta_is_storable_product(move.product_id)
+                prod_uom = getattr(move.product_id, "uom_id", False)
+                move_uom = getattr(move, "product_uom", False)
                 if shipped_clean and sku_up and sku_up in remaining_sku_pool:
                     avail_shipped = remaining_sku_pool[sku_up]
-                    alloc = min(move.product_uom_qty, avail_shipped) if len(active_moves.filtered(lambda m: m.product_id == move.product_id)) > 1 else avail_shipped
-                    move_target_qty[move.id] = max(0.0, float(alloc))
-                    remaining_sku_pool[sku_up] = max(0.0, avail_shipped - alloc)
+                    demand_prod = self._monta_convert_qty_between_uoms(move.product_uom_qty, move_uom, prod_uom)
+                    if len(active_moves.filtered(lambda m: m.product_id == move.product_id)) > 1:
+                        alloc_prod = min(demand_prod, avail_shipped)
+                    else:
+                        alloc_prod = avail_shipped
+                    alloc_prod = max(0.0, float(alloc_prod))
+                    move_target_qty[move.id] = self._monta_convert_qty_between_uoms(alloc_prod, prod_uom, move_uom)
+                    remaining_sku_pool[sku_up] = max(0.0, avail_shipped - alloc_prod)
                 elif shipped_clean and not is_storable:
                     # Non-storable move (e.g. DISC) not reported by Monta keeps its ordered quantity
                     move_target_qty[move.id] = move.product_uom_qty
@@ -5194,6 +5244,48 @@ class StockPicking(models.Model):
                 else:
                     # Fallback when no line-level breakdown was returned
                     move_target_qty[move.id] = move.product_uom_qty
+
+            # Fix 4b: If a line was removed from the SO after sending to Monta (so Odoo cancelled its move on
+            # this delivery), recreate a detached move for the shipped SKU so stock goes down by what Monta shipped.
+            sent_map_up = {k.upper(): v for k, v in (self._monta_parse_sent_lines_json() or {}).items()}
+            cancelled_moves = self.move_ids.filtered(lambda m: m.state == "cancel")
+            for sku_up, rem_qty_prod in list(remaining_sku_pool.items()):
+                if rem_qty_prod <= 1e-6 or sku_up not in sent_map_up:
+                    continue
+                matched_prod = False
+                for cm in cancelled_moves:
+                    c_sku, _c_src = resolve_sku(cm.product_id, env=self.env, allow_synthetic=False)
+                    if (c_sku or "").strip().upper() == sku_up:
+                        matched_prod = cm.product_id
+                        break
+                if not matched_prod:
+                    cands = self._monta_find_products_for_sku(sku_up)
+                    if len(cands) == 1:
+                        matched_prod = cands[:1]
+                    elif len(cands) > 1:
+                        prim = cands.filtered(lambda p: getattr(p, "monta_primary", False))
+                        if len(prim) == 1:
+                            matched_prod = prim[:1]
+                if not matched_prod or not self._monta_is_storable_product(matched_prod):
+                    continue
+                det_vals = {
+                    "name": matched_prod.display_name,
+                    "picking_id": self.id,
+                    "product_id": matched_prod.id,
+                    "product_uom_qty": rem_qty_prod,
+                    "product_uom": matched_prod.uom_id.id,
+                    "location_id": self.location_id.id,
+                    "location_dest_id": self.location_dest_id.id,
+                    "company_id": self.company_id.id,
+                }
+                if "sale_line_id" in self.env["stock.move"]._fields:
+                    det_vals["sale_line_id"] = False
+                det_move = self.env["stock.move"].sudo().with_context(monta_skip_push=True).create(det_vals)
+                if hasattr(det_move, "_action_confirm"):
+                    det_move.sudo().with_context(monta_skip_push=True)._action_confirm(merge=False)
+                active_moves |= det_move
+                move_target_qty[det_move.id] = rem_qty_prod
+                remaining_sku_pool[sku_up] = 0.0
 
             # Adjustment 9: A single-line (or multi-line) order where ALL storable target quantities are 0
             # must NEVER be closed with the original quantity (Odoo would auto-fill original demand!).
@@ -5208,14 +5300,17 @@ class StockPicking(models.Model):
                     self.sudo().write({"monta_confirm_error": err})
                     return False
 
-        # Check available on-hand stock at picking.location_id (e.g. location 224) for storable products only
+        # Check available on-hand stock at picking.location_id (e.g. location 224) in the PRODUCT unit
         req_by_prod = defaultdict(float)
         for move in active_moves:
             if not self._monta_is_storable_product(move.product_id):
                 continue
-            q = move_target_qty.get(move.id, 0.0)
-            if q > 0:
-                req_by_prod[move.product_id] += q
+            q_move = move_target_qty.get(move.id, 0.0)
+            if q_move > 0:
+                q_prod = self._monta_convert_qty_between_uoms(
+                    q_move, getattr(move, "product_uom", False), getattr(move.product_id, "uom_id", False)
+                )
+                req_by_prod[move.product_id] += q_prod
 
         shortages = []
         for prod, req_q in req_by_prod.items():
@@ -5298,6 +5393,7 @@ class StockPicking(models.Model):
                     "monta_skip_push": True,
                     "monta_automated_close": True,
                     "monta_mark_backorder_not_pushable": True,
+                    "monta_no_extra_so_line": True,
                 }
                 res = self.sudo().with_context(**close_ctx).button_validate()
                 # If Odoo returned a backorder confirmation wizard dict on a short shipment, process it automatically
@@ -5402,7 +5498,9 @@ class StockPicking(models.Model):
 
     def _monta_try_lock_picking_skip_locked(self):
         """
-        Lock this delivery row with FOR UPDATE SKIP LOCKED inside a savepoint.
+        Lock this delivery row with FOR NO KEY UPDATE SKIP LOCKED inside a savepoint
+        (so child rows with a foreign key to stock_picking, such as monta.confirmation.retry,
+        can still be inserted while this row is locked).
         Returns True if this transaction acquired the lock, False if another job
         already holds it (caller skips the delivery and lets the next run handle it).
         """
@@ -5412,7 +5510,7 @@ class StockPicking(models.Model):
         try:
             with self.env.cr.savepoint():
                 self.env.cr.execute(
-                    "SELECT id FROM stock_picking WHERE id = %s FOR UPDATE SKIP LOCKED",
+                    "SELECT id FROM stock_picking WHERE id = %s FOR NO KEY UPDATE SKIP LOCKED",
                     (self.id,),
                 )
                 return bool(self.env.cr.fetchone())
@@ -6542,7 +6640,11 @@ class StockPicking(models.Model):
         except ValidationError as verr:
             err_txt = str(verr).strip()
             is_uom_err = ("not a whole number" in err_txt.lower()) or ("non-whole" in err_txt.lower())
-            if not smart_errors and not is_uom_err:
+            from_auto = bool(
+                self.env.context.get("monta_from_action_confirm")
+                or self.env.context.get("monta_finish_pending")
+            )
+            if not smart_errors and not is_uom_err and not from_auto:
                 raise
             info = self._monta_classify_push_error(0 if "configuration missing" in err_txt.lower() else 400, {"Message": err_txt})
             if info["category"] == "settings":
@@ -6934,10 +7036,15 @@ class StockPicking(models.Model):
 
     def action_confirm(self):
         res = super(StockPicking, self).action_confirm()
-        ctx = self.env.context
+        ctx = dict(self.env.context)
+        ctx["monta_from_action_confirm"] = True
         for picking in self:
-            picking_ctx = picking.with_context(ctx)
-            if picking_ctx._is_monta_push_eligible() and not picking.monta_pushed:
+            picking_ctx = picking.with_context(**ctx)
+            if (
+                picking_ctx._is_monta_push_eligible()
+                and not picking.monta_pushed
+                and picking.monta_push_state not in ("pending", "sent")
+            ):
                 picking_ctx.action_push_to_monta()
         return res
 
@@ -7041,14 +7148,28 @@ class StockPicking(models.Model):
         self.ensure_one()
         if db_pushed:
             return False
+        if getattr(self, "monta_push_needs_get_check", False):
+            return True
+        kind = (self.monta_push_last_error_kind or "").strip().lower()
+        if (
+            kind in (
+                "timeout_or_network",
+                "server_5xx",
+                "get_verify_timeout_or_network",
+                "get_verify_server_5xx",
+            )
+            or "timeout" in kind
+            or "connection" in kind
+            or "network" in kind
+            or "5xx" in kind
+        ):
+            return True
         pstate = db_push_state if db_push_state is not None else self.monta_push_state
         if pstate != "pending":
             return False
-        kind = (self.monta_push_last_error_kind or "").lower()
         err = (self.monta_push_error or "").lower()
         return bool(
             int(self.monta_push_attempts or 0) > 0
-            or "timeout" in kind
             or "timeout" in err
             or "timed out" in err
         )
@@ -7742,6 +7863,28 @@ class StockPicking(models.Model):
 
 class StockMoveMontaLotTrack(models.Model):
     _inherit = "stock.move"
+
+    def _search_picking_for_assignation_domain(self):
+        domain = super()._search_picking_for_assignation_domain()
+        # Fix 4a: When validate_only_on_monta_shipped is ON, positive outgoing moves must NOT
+        # merge into a delivery that is already sent or pending at Monta.
+        # Negative / return moves keep Odoo's standard domain so they never create a return picking.
+        if (
+            self.picking_type_id
+            and self.picking_type_id.code == "outgoing"
+            and float(getattr(self, "product_uom_qty", 0.0) or 0.0) > 0.0
+            and self.location_dest_id
+            and self.location_dest_id.usage == "customer"
+            and not getattr(self, "to_refund", False)
+            and not getattr(self, "origin_returned_move_id", False)
+        ):
+            cfg = self.env["monta.config"].sudo().get_for_company(self.company_id or self.env.company)
+            if cfg and cfg.validate_only_on_monta_shipped:
+                domain = list(domain) + [
+                    ("monta_pushed", "=", False),
+                    ("monta_push_state", "!=", "pending"),
+                ]
+        return domain
 
     def _action_assign(self, force_qty=False):
         return super(

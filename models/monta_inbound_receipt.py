@@ -315,24 +315,28 @@ class MontaInboundReceiptService(models.AbstractModel):
                     f"{prod.display_name}: received {rec_qty} (0 expected on {picking.name})"
                 )
 
-        # Allocate received quantities across open moves without wiping user-entered lot lines
+        # Allocate received quantities (in product's own unit) across open moves and convert to move.product_uom
         remaining_by_prod = dict(qty_by_product)
         move_target_qty = {}
         for move in active_moves:
             prod = move.product_id
+            prod_uom = getattr(prod, "uom_id", False)
+            move_uom = getattr(move, "product_uom", False)
+            demand_prod = picking._monta_convert_qty_between_uoms(move.product_uom_qty, move_uom, prod_uom)
             prod_moves = active_moves.filtered(lambda m: m.product_id.id == prod.id)
             rec_avail = remaining_by_prod.get(prod, 0.0)
             if rec_avail <= 0:
-                alloc = 0.0
+                alloc_prod = 0.0
             elif len(prod_moves) == 1:
-                alloc = rec_avail
+                alloc_prod = rec_avail
             else:
                 if move.id == prod_moves[-1].id:
-                    alloc = rec_avail
+                    alloc_prod = rec_avail
                 else:
-                    alloc = min(move.product_uom_qty, rec_avail)
+                    alloc_prod = min(demand_prod, rec_avail)
 
-            remaining_by_prod[prod] = max(0.0, rec_avail - alloc)
+            remaining_by_prod[prod] = max(0.0, rec_avail - alloc_prod)
+            alloc = picking._monta_convert_qty_between_uoms(alloc_prod, prod_uom, move_uom)
             move_target_qty[move.id] = alloc
             if alloc > move.product_uom_qty + 1e-6 and move.product_uom_qty > 0:
                 over_deliveries.append(
@@ -442,12 +446,12 @@ class MontaInboundReceiptService(models.AbstractModel):
         # Process backorder creation automatically on short delivery
         if isinstance(res, dict) and res.get("res_model") == "stock.backorder.confirmation":
             wiz_id = res.get("res_id")
+            wiz_ctx = dict(res.get("context") or {})
+            wiz_ctx["monta_automated_inbound"] = True
             wiz = (
                 self.env["stock.backorder.confirmation"].sudo().with_context(monta_automated_inbound=True).browse(wiz_id)
                 if wiz_id
-                else self.env["stock.backorder.confirmation"].sudo().with_context(
-                    **(res.get("context") or {}), monta_automated_inbound=True
-                ).create({"pick_ids": [(4, picking.id)]})
+                else self.env["stock.backorder.confirmation"].sudo().with_context(**wiz_ctx).create({"pick_ids": [(4, picking.id)]})
             )
             wiz.with_context(monta_automated_inbound=True).process()
 
@@ -872,7 +876,7 @@ class MontaInboundReceiptService(models.AbstractModel):
                 for pev in prior_events
             ] + list(items)
 
-            # Row lock (FOR UPDATE SKIP LOCKED): if another job is working on this receipt,
+            # Row lock (FOR NO KEY UPDATE SKIP LOCKED): if another job is working on this receipt,
             # mark events needs_review AND queue a receipt_confirm retry (+5 min, no alert, no attempt bump)
             # so the receipt is still booked even if no new inbound event ever arrives.
             if callable(getattr(open_picking, "_monta_try_lock_picking_skip_locked", None)) and not open_picking._monta_try_lock_picking_skip_locked():

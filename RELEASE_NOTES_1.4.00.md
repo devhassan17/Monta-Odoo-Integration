@@ -44,9 +44,10 @@ Do these three checks before touching production:
 Even with all switches OFF, the upgrade activates the core stability improvements:
 - **Fair parcel status sync:** Odoo now checks the oldest-checked parcels first instead of re-checking the newest 200 forever, understands Dutch PostNL/carrier statuses (like *Afgeleverd*, *In distributie*, *Ligt klaar*, *Retour*, *Voorgemeld*), keeps open deliveries in the queue until they are closed, and slows down checks after 60 days (stops after 180 days).
 - **Pickup points removed from checkout:** Customers can no longer pick a PostNL/DHL pickup point at checkout. Delivery speed (normal / next-day) and packaging choices work as before.
-- **Safer cancellations:** Cancelling a delivery in Odoo asks Monta first and retries if Monta says the order is not verified yet, instead of quietly cancelling in Odoo while Monta still ships the parcel.
+- **Safer cancellations:** Cancelling a delivery in Odoo asks Monta first, retries if Monta says the order is not verified yet, and also re-checks Monta after a timed-out send instead of quietly cancelling in Odoo while Monta still ships the parcel.
 - **Lot tracking is never turned off:** The module no longer removes lot tracking from products.
-- **Cleaner logs:** Delivery notes say *"Subscription delivery"* only for renewals and *"Delivery"* for normal orders, and raw customer address payloads are no longer pasted into order chatter.
+- **Cleaner logs & tighter permissions:** Delivery notes say *"Subscription delivery"* only for renewals and *"Delivery"* for normal orders, raw customer address payloads are no longer pasted into order chatter, Monta API credentials (`username` / `password`) are visible only to Odoo Administrators, and the **No Valid Mandate** and **Pickup Subscriptions** menus are visible only to Sales users.
+- **Order confirmation & Dutch checkout safety:** A product missing a Monta SKU never blocks confirming an order (the delivery stays unsent with the error recorded on the delivery and in **Monta Logs**), and Dutch storefront packaging/delivery surcharges always use Odoo's standard Units measure safely.
 - With all switches OFF, subscriptions without a Mollie mandate get coffee, the same as before.
 
 #### What must be ready first
@@ -196,7 +197,8 @@ Turn ON both switches after filling in your team and alert users:
 
 - **What it does:**
   - Stops marking deliveries as **Done** the moment the order is sent to Monta.
-  - Keeps deliveries **open** until Monta confirms the parcel has actually left the warehouse (*Shipped / In distributie / Delivered / etc.*). Once shipped, Odoo closes the delivery with Monta's **actual shipped quantities** and **actual shipped date**.
+  - Keeps deliveries **open** until Monta confirms the parcel has actually left the warehouse (*Shipped / In distributie / Delivered / etc.*). Once shipped, Odoo closes the delivery with Monta's **actual shipped quantities** (converted into each delivery line's unit of measure) and **actual shipped date**.
+  - **If an order is edited after sending:** adding extra quantity or a new product automatically goes into its own separate delivery (sent once as `<Order>-PICK<id>` without merging into the already-sent delivery). Reducing quantity or removing a line posts an internal note and alerts your team (*"Monta still has the old quantity"*), and when Monta ships, stock goes down by what Monta really shipped.
   - If Monta changed the products or quantities on the order, Odoo keeps the delivery open and lists it under **Monta → Changed in Monta** so staff can review it and click **Use Monta's products**.
 - **What must be ready first:**
   - Confirm `stock_sync_enabled` (in `monta_stock_sync`, if installed) is **OFF**.

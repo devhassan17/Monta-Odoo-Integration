@@ -989,11 +989,7 @@ class SaleOrder(models.Model):
                 Product = self.env['product.product'].sudo()
                 product = Product.search([('default_code', '=', 'monta_single_use_surcharge')], limit=1)
                 if not product:
-                    # Find the standard UoM (Units)
-                    uom = self.env['uom.uom'].sudo().search(
-                        [('category_id.name', '=', 'Unit'), ('name', 'in', ('Unit(s)', 'Units', 'Unit'))],
-                        limit=1
-                    )
+                    uom = self.env.ref("uom.product_uom_unit", raise_if_not_found=False)
                     product = Product.create({
                         'name': 'Single-use packaging surcharge',
                         'type': 'service',
@@ -1041,11 +1037,7 @@ class SaleOrder(models.Model):
         if getattr(sudo_self, 'monta_delivery_type', False) == 'next_day':
             if not surcharge_lines:
                 if not product:
-                    # Final fallback to create it
-                    uom = self.env['uom.uom'].sudo().search(
-                        [('category_id.name', '=', 'Unit'), ('name', 'in', ('Unit(s)', 'Units', 'Unit'))],
-                        limit=1
-                    )
+                    uom = self.env.ref("uom.product_uom_unit", raise_if_not_found=False)
                     product = Product.create({
                         'name': 'Next-day Delivery Monta',
                         'type': 'service',

@@ -1705,11 +1705,14 @@ if HAS_ODOO:
             self.assertEqual(so_su.order_line.mapped("product_id"), prod_sub_u)
 
             # Next renewal invoice (from SO) & next renewal delivery have ONLY the normal subscription line
+            # Post inv2 WITHOUT monta_skip_push (mock HTTP active) so _post() creates and pushes pk_su2 directly.
             inv2 = so_su.sudo()._create_invoices()
-            inv2.sudo().with_context(monta_skip_push=True).action_post()
+            inv2.sudo().action_post()
             inv2_prods = inv2.invoice_line_ids.filtered(lambda l: l.product_id).mapped("product_id")
             self.assertEqual(inv2_prods, prod_sub_u)
-            pk_su2 = so_su.sudo()._monta_create_subscription_delivery(invoice=inv2)
+            pk_su2 = so_su.picking_ids.filtered(
+                lambda p: p.picking_type_code == "outgoing" and p.id != pk_su1.id
+            )[:1]
             self.assertTrue(pk_su2)
             self.assertEqual(pk_su2.move_ids.mapped("product_id"), prod_sub_u)
             self.assertTrue(pk_su2.monta_pushed)

@@ -262,7 +262,7 @@ class MontaConfirmationRetry(models.Model):
             })
             return True
 
-        # Row lock (FOR UPDATE SKIP LOCKED): skip without incrementing attempts if another job holds it
+        # Row lock (FOR NO KEY UPDATE SKIP LOCKED): skip without incrementing attempts if another job holds it
         if callable(getattr(picking, "_monta_try_lock_picking_skip_locked", None)):
             if not picking._monta_try_lock_picking_skip_locked():
                 _logger.info(
