@@ -425,6 +425,9 @@ if not HAS_ODOO:
                 })
                 self.env["account.move.line"].create({
                     "move_id": inv.id,
+                    "product_id": self.coffee.id,
+                    "quantity": 1.0,
+                    "price_total": 25.0,
                     "deferred_start_date": invoice_period_start or date(2027, 2, 1),
                 })
             origin = f"{name} (Subscription Renewal - {inv.name})" if is_renewal else name
@@ -932,6 +935,9 @@ if not HAS_ODOO:
             })
             self.env["account.move.line"].create({
                 "move_id": inv2.id,
+                "product_id": self.coffee.id,
+                "quantity": 1.0,
+                "price_total": 25.0,
                 "deferred_start_date": date(2027, 3, 1),
             })
             pk2 = self.env["stock.picking"].create({

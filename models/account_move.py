@@ -105,6 +105,10 @@ class AccountMove(models.Model):
         index=True,
         ondelete="set null",
     )
+    monta_renewal_note_keys = fields.Char(
+        string="Monta Renewal Note Keys",
+        copy=False,
+    )
     monta_can_send_coffee = fields.Boolean(
         string="Can Send Coffee",
         compute="_compute_monta_send_coffee_flags",
@@ -338,7 +342,7 @@ class AccountMove(models.Model):
                                 "[Monta Invoice Hook] Delivery %s created for SO %s (invoice %s).",
                                 picking.name, so.name, move.name,
                             )
-                            if not picking.monta_pushed:
+                            if not picking.monta_pushed and picking.monta_push_state != "error":
                                 _logger.info(
                                     "[Monta Invoice Hook] Delivery %s not yet pushed — pushing now.",
                                     picking.name,
@@ -521,7 +525,7 @@ class AccountMove(models.Model):
             if not picking.monta_pushed and picking.monta_push_state not in ("pending", "error"):
                 picking.with_context(monta_create_delivery=True).action_push_to_monta()
         else:
-            if not picking.monta_pushed:
+            if not picking.monta_pushed and picking.monta_push_state != "error":
                 picking.with_context(monta_create_delivery=True).action_push_to_monta()
 
         move.sudo().write({

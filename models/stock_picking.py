@@ -369,6 +369,10 @@ class StockPicking(models.Model):
         string="Monta Address Error Alert Key",
         copy=False,
     )
+    monta_renewal_check_note_key = fields.Char(
+        string="Monta Renewal Check Note Key",
+        copy=False,
+    )
     monta_returned_at = fields.Datetime(
         string="Returned Detected At",
         copy=False,
@@ -1515,6 +1519,7 @@ class StockPicking(models.Model):
         status_code=0,
         body=None,
         record_retry=False,
+        skip_chatter_notes=False,
     ):
         self.ensure_one()
         write_vals = {
@@ -1542,11 +1547,12 @@ class StockPicking(models.Model):
             else:
                 Status.upsert_for_order(sale_order, order_name=webshop_order_id, **vals_err)
 
-        label = self._monta_delivery_label()
-        msg = f"❌ Monta Integration: {label} {self.name} not sent to Monta: {error_msg}"
-        _monta_post_note_sudo(self, msg, subtype_xmlid="mail.mt_note")
-        if sale_order:
-            _monta_post_note_sudo(sale_order, msg, subtype_xmlid="mail.mt_note")
+        if not skip_chatter_notes:
+            label = self._monta_delivery_label()
+            msg = f"❌ Monta Integration: {label} {self.name} not sent to Monta: {error_msg}"
+            _monta_post_note_sudo(self, msg, subtype_xmlid="mail.mt_note")
+            if sale_order:
+                _monta_post_note_sudo(sale_order, msg, subtype_xmlid="mail.mt_note")
 
         if "monta.sale.log" in self.env:
             try:
@@ -3761,6 +3767,422 @@ class StockPicking(models.Model):
                     )
         return False
 
+    @api.model
+    def _monta_qty_in_product_uom(self, product, qty, uom=None):
+        """Convert qty from uom into product.uom_id without premature rounding."""
+        qty_f = float(qty or 0.0)
+        prod_uom = getattr(product, "uom_id", False)
+        if not uom or not prod_uom:
+            return qty_f
+        from_id = uom if isinstance(uom, int) else getattr(uom, "id", None)
+        to_id = prod_uom if isinstance(prod_uom, int) else getattr(prod_uom, "id", None)
+        if not from_id or not to_id or from_id == to_id:
+            return qty_f
+        if isinstance(uom, int) and "uom.uom" in self.env:
+            uom = self.env["uom.uom"].sudo().browse(uom)
+        if isinstance(prod_uom, int) and "uom.uom" in self.env:
+            prod_uom = self.env["uom.uom"].sudo().browse(prod_uom)
+        compute_fn = getattr(uom, "_compute_quantity", None)
+        if not callable(compute_fn):
+            return qty_f
+        try:
+            return float(compute_fn(qty_f, prod_uom, round=False))
+        except TypeError:
+            return float(compute_fn(qty_f, prod_uom))
+
+    @api.model
+    def _monta_renewal_inv_line_free_paid(self, invoice, inv_line):
+        """
+        Return (is_free, is_paid) based on price_total rounded with the invoice currency.
+        Matches SaleOrder._monta_invoice_line_free_paid.
+        """
+        currency = getattr(invoice, "currency_id", False) or getattr(inv_line, "currency_id", False)
+        raw_total = getattr(inv_line, "price_total", None)
+        if raw_total is None:
+            raw_total = getattr(inv_line, "price_subtotal", None)
+        if raw_total is None:
+            unit = float(getattr(inv_line, "price_unit", 0.0) or 0.0)
+            qty = float(getattr(inv_line, "quantity", 0.0) or 0.0)
+            disc = float(getattr(inv_line, "discount", 0.0) or 0.0)
+            raw_total = unit * qty * (1.0 - disc / 100.0)
+        raw_total = float(raw_total or 0.0)
+
+        if currency and callable(getattr(currency, "round", None)):
+            rounded_total = float(currency.round(raw_total))
+        else:
+            rounded_total = round(raw_total, 2)
+
+        if currency and callable(getattr(currency, "is_zero", None)):
+            is_free = bool(currency.is_zero(rounded_total))
+        else:
+            is_free = abs(rounded_total) <= 1e-6
+
+        is_paid = (not is_free) and (rounded_total > 0.0)
+        return is_free, is_paid
+
+    def _monta_check_renewal_against_invoice(self, sale_order):
+        """
+        1.4.01 last pre-send check for renewal deliveries only.
+        Returns None when push may proceed, or a dict with mismatch details to block:
+          {"invoice_name": ..., "reason": ..., "action_hint": ..., "error_msg": ..., "note_key": ...}
+
+        Rules:
+          - Only outgoing renewal deliveries NOT marked as extra (monta_is_extra_delivery).
+          - Returns, extra deliveries, and normal orders are not checked.
+          - If no renewal invoice is found, log a warning and do not block.
+          - Checks ALL lines of the invoice (supports combined invoices across multiple SOs)
+            and checks x_moyee_is_removed on each move's own sale_line_id.
+          - Only storable/consumable products; compared in each product's own UoM.
+          - Negative invoice lines count as 0.
+          - Removed sale lines: block ONLY when their invoice line is free (price_total == 0)
+            or absent; paid removed lines (price_total > 0) are allowed and count with their
+            normal invoice quantity. Only free removed invoice lines count as 0.
+          - Kits/bundles: compared pre-split (unexploded moves directly; Odoo-exploded phantom
+            BoM moves reconstructed to parent kit qty via bom_line_id + expand_to_leaf_components).
+          - Microlots: compared by sale_line_id first, then by SKU (with product_id fallback
+            when a product/kit has no own SKU).
+        """
+        self.ensure_one()
+        if self.picking_type_code != "outgoing":
+            return None
+        if not self._monta_is_renewal_picking():
+            return None
+        if getattr(self, "monta_is_extra_delivery", False):
+            return None
+
+        invoice = self._monta_resolve_picking_invoice(sale_order)
+        if not invoice:
+            _logger.warning(
+                "[Monta Renewal Check] %s (SO %s): no renewal invoice found — skipping pre-send check.",
+                self.name,
+                sale_order.name if sale_order else "-",
+            )
+            return None
+
+        inv_sudo = invoice.sudo()
+        if not hasattr(inv_sudo, "invoice_line_ids"):
+            _logger.warning(
+                "[Monta Renewal Check] %s (SO %s): renewal invoice %s has no invoice_line_ids — skipping check.",
+                self.name,
+                sale_order.name if sale_order else "-",
+                getattr(inv_sudo, "name", invoice.id),
+            )
+            return None
+
+        from collections import defaultdict
+        from ..utils.sku import resolve_sku
+        from ..utils.pack import expand_to_leaf_components
+
+        has_removed_field = (
+            "sale.order.line" in self.env
+            and "x_moyee_is_removed" in self.env["sale.order.line"]._fields
+        )
+
+        def _rec_id(val):
+            if not val:
+                return None
+            return val if isinstance(val, int) else getattr(val, "id", None)
+
+        def _resolve_sl(val):
+            if not val:
+                return False
+            if isinstance(val, int):
+                return self.env["sale.order.line"].sudo().browse(val) if "sale.order.line" in self.env else False
+            return val.sudo() if hasattr(val, "sudo") else val
+
+        def _sku_and_key(prod):
+            sku, _src = resolve_sku(prod, env=self.env, allow_synthetic=False)
+            sku_clean = (sku or "").strip()
+            sku_up = sku_clean.upper()
+            key = ("sku", sku_up) if sku_up else ("prod", prod.id)
+            label = sku_clean or getattr(prod, "display_name", False) or getattr(prod, "name", False) or str(prod.id)
+            return key, label
+
+        # ── 1. Collect allowed quantities from ALL invoice lines ─────────────
+        inv_by_sl = defaultdict(float)
+        inv_sl_key = {}
+        inv_sl_label = {}
+        inv_by_key = defaultdict(float)
+        paid_sl_ids = set()
+
+        for inv_line in inv_sudo.invoice_line_ids:
+            prod = getattr(inv_line, "product_id", False)
+            if not prod or getattr(prod, "type", False) not in ("product", "consu"):
+                continue
+            raw_qty = float(getattr(inv_line, "quantity", 0.0) or 0.0)
+            if raw_qty <= 0.0:
+                continue  # Negative invoice lines count as 0
+
+            sale_lines = getattr(inv_line, "sale_line_ids", False) or ()
+            is_removed = bool(
+                has_removed_field
+                and sale_lines
+                and all(bool(getattr(sl, "x_moyee_is_removed", False)) for sl in sale_lines)
+            )
+            _is_free, is_paid = StockPicking._monta_renewal_inv_line_free_paid(self, inv_sudo, inv_line)
+
+            if is_removed and not is_paid:
+                # Only free (unpaid) removed invoice lines count as 0
+                continue
+
+            inv_uom = getattr(inv_line, "product_uom_id", False) or getattr(prod, "uom_id", False)
+            qty_prod = StockPicking._monta_qty_in_product_uom(self, prod, raw_qty, inv_uom)
+            key, label = _sku_and_key(prod)
+            inv_by_key[key] += qty_prod
+
+            for sl in sale_lines:
+                if is_paid:
+                    paid_sl_ids.add(sl.id)
+                inv_by_sl[sl.id] += qty_prod
+                inv_sl_key.setdefault(sl.id, key)
+                inv_sl_label.setdefault(sl.id, label)
+
+        # ── 2. Collect delivery quantities (pre-split for kits) & check removed sale lines ──
+        removed_violations = {}  # sl_id -> {"label": ..., "deliv_qty": ...}
+        exploded_kit_groups = {}  # (sl_id_or_None, kit_prod_id) -> {"sale_line": ..., "kit_product": ..., "components": {prod_id: {"product": ..., "qty": ...}}}
+        delivery_items = []
+
+        for move in self.move_ids:
+            if getattr(move, "state", "") == "cancel":
+                continue
+            prod = getattr(move, "product_id", False)
+            if not prod or getattr(prod, "type", False) not in ("product", "consu"):
+                continue
+            raw_m_qty = float(getattr(move, "product_uom_qty", 0.0) or 0.0)
+            if raw_m_qty <= 1e-6:
+                continue
+
+            move_uom = getattr(move, "product_uom", False) or getattr(prod, "uom_id", False)
+            qty_prod = StockPicking._monta_qty_in_product_uom(self, prod, raw_m_qty, move_uom)
+            sale_line = getattr(move, "sale_line_id", False)
+            sl_sudo = _resolve_sl(sale_line)
+            sl_id_val = _rec_id(sl_sudo) or _rec_id(sale_line)
+
+            # Check removed sale line directly on move.sale_line_id (works across multi-SO invoices)
+            if (
+                has_removed_field
+                and sl_sudo
+                and sl_id_val
+                and bool(getattr(sl_sudo, "x_moyee_is_removed", False))
+                and sl_id_val not in paid_sl_ids
+            ):
+                rep_prod = getattr(sl_sudo, "product_id", False) or prod
+                _rkey, rlabel = _sku_and_key(rep_prod)
+                entry = removed_violations.setdefault(
+                    sl_id_val, {"label": rlabel, "deliv_qty": 0.0, "is_kit_exploded": False}
+                )
+                bom_l = getattr(move, "bom_line_id", False)
+                if bom_l and getattr(getattr(bom_l, "bom_id", False), "type", None) == "phantom":
+                    entry["is_kit_exploded"] = True
+                    # Reconstruct kit qty below or use sale_line qty as fallback display
+                    entry["deliv_qty"] = max(entry["deliv_qty"], float(getattr(sl_sudo, "product_uom_qty", 0.0) or qty_prod))
+                else:
+                    entry["deliv_qty"] += qty_prod
+                continue
+
+            # Kit pre-split reconstruction when Odoo mrp already exploded a phantom BoM on confirm
+            bom_line = getattr(move, "bom_line_id", False)
+            bom = getattr(bom_line, "bom_id", False) if bom_line else False
+            if bom_line and bom and getattr(bom, "type", None) == "phantom":
+                kit_prod = False
+                if sl_sudo and getattr(sl_sudo, "product_id", False):
+                    kit_prod = sl_sudo.product_id
+                else:
+                    kit_prod = getattr(bom, "product_id", False) or getattr(
+                        getattr(bom, "product_tmpl_id", False), "product_variant_id", False
+                    )
+                if kit_prod:
+                    gkey = (sl_id_val, kit_prod.id)
+                    grp = exploded_kit_groups.setdefault(
+                        gkey,
+                        {"sale_line_id": sl_id_val, "kit_product": kit_prod, "components": {}},
+                    )
+                    comp_entry = grp["components"].setdefault(
+                        prod.id, {"product": prod, "qty": 0.0}
+                    )
+                    comp_entry["qty"] += qty_prod
+                    continue
+
+            delivery_items.append({
+                "sale_line_id": sl_id_val,
+                "product": prod,
+                "qty": qty_prod,
+            })
+
+        # Collapse exploded phantom BoM component moves back into parent kit quantities
+        for (_sl_id, _kit_id), grp in exploded_kit_groups.items():
+            kit_prod = grp["kit_product"]
+            leaves = expand_to_leaf_components(
+                self.env, self.company_id.id, kit_prod, 1.0, convert_uom=True
+            )
+            expected_per_kit = defaultdict(float)
+            for leaf_p, leaf_q in leaves:
+                if leaf_p and float(leaf_q or 0.0) > 0.0:
+                    expected_per_kit[leaf_p.id] += float(leaf_q)
+
+            implied_kits = []
+            for comp_prod_id, comp_entry in grp["components"].items():
+                exp_q = expected_per_kit.get(comp_prod_id, 0.0)
+                if exp_q > 1e-9:
+                    implied_kits.append(comp_entry["qty"] / exp_q)
+                else:
+                    delivery_items.append({
+                        "sale_line_id": None,
+                        "product": comp_entry["product"],
+                        "qty": comp_entry["qty"],
+                    })
+            if implied_kits:
+                delivery_items.append({
+                    "sale_line_id": grp["sale_line_id"],
+                    "product": kit_prod,
+                    "qty": max(implied_kits),
+                })
+
+        # ── 3. Compare delivery vs invoice: by sale_line_id first, then by SKU ──
+        qty_violations = []  # list of (kind_tag, label, deliv_qty, inv_qty)
+
+        # Pass 1: by sale_line_id (handles microlots with different product on the same SO line)
+        deliv_by_sl = defaultdict(float)
+        for item in delivery_items:
+            sl_id_item = item["sale_line_id"]
+            if sl_id_item and sl_id_item in inv_by_sl:
+                deliv_by_sl[sl_id_item] += item["qty"]
+
+        sl_violated_keys = set()
+        for sl_id, d_qty in sorted(deliv_by_sl.items()):
+            i_qty = inv_by_sl.get(sl_id, 0.0)
+            if d_qty > i_qty + 1e-6:
+                key = inv_sl_key.get(sl_id)
+                label = inv_sl_label.get(sl_id) or str(sl_id)
+                sl_violated_keys.add((key, round(d_qty, 4), round(i_qty, 4)))
+                qty_violations.append(("qty", label, d_qty, i_qty))
+
+        # Pass 2: total by SKU (or product_id fallback when no SKU) across the whole invoice
+        deliv_by_key = defaultdict(float)
+        deliv_key_label = {}
+        for item in delivery_items:
+            sl_id_item = item["sale_line_id"]
+            prod = item["product"]
+            if sl_id_item and sl_id_item in inv_sl_key:
+                key = inv_sl_key[sl_id_item]
+                label = inv_sl_label.get(sl_id_item) or _sku_and_key(prod)[1]
+            else:
+                key, label = _sku_and_key(prod)
+            deliv_by_key[key] += item["qty"]
+            deliv_key_label.setdefault(key, label)
+
+        for key, d_qty in sorted(deliv_by_key.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
+            i_qty = float(inv_by_key.get(key, 0.0) or 0.0)
+            if d_qty > i_qty + 1e-6:
+                sig = (key, round(d_qty, 4), round(i_qty, 4))
+                if sig in sl_violated_keys:
+                    continue
+                qty_violations.append(("qty", deliv_key_label[key], d_qty, i_qty))
+
+        # Combine removed-line violations and quantity violations
+        all_items = []
+        for _sl_id, rv in sorted(removed_violations.items(), key=lambda kv: (kv[1]["label"], kv[0])):
+            all_items.append(("removed", rv["label"], rv["deliv_qty"], 0.0))
+        all_items.extend(qty_violations)
+
+        if not all_items:
+            return None
+
+        inv_name = getattr(inv_sudo, "name", None) or str(inv_sudo.id)
+        short_parts = []
+        action_parts = []
+        for kind_tag, label, d_qty, i_qty in all_items:
+            d_str = f"{round(d_qty, 4):g}"
+            i_str = f"{round(i_qty, 4):g}"
+            if kind_tag == "removed":
+                short_parts.append(f"SKU {label} (delivery {d_str}, invoice 0 — removed free line)")
+                action_parts.append(
+                    f"Remove {label} (qty {d_str}, invoice 0) from delivery {self.name} "
+                    f"or set its quantity to 0, then push to Monta again."
+                )
+            elif i_qty <= 1e-6:
+                short_parts.append(f"SKU {label} (delivery {d_str}, invoice 0)")
+                action_parts.append(
+                    f"Remove {label} (delivery {d_str}, invoice 0) from delivery {self.name} "
+                    f"or set its quantity to 0, then push to Monta again."
+                )
+            else:
+                short_parts.append(f"SKU {label} (delivery {d_str}, invoice {i_str})")
+                action_parts.append(
+                    f"Lower {label} on delivery {self.name} from {d_str} to {i_str} (or less), "
+                    f"then push to Monta again."
+                )
+
+        reason_clean = f"Renewal delivery does not match invoice {inv_name}: " + "; ".join(short_parts) + "."
+        action_hint = " ".join(action_parts)
+        error_msg = f"{reason_clean} {action_hint}"
+        note_key = hashlib.sha1(error_msg.encode("utf-8")).hexdigest()[:16]
+
+        return {
+            "invoice_name": inv_name,
+            "reason": reason_clean,
+            "action_hint": action_hint,
+            "error_msg": error_msg,
+            "note_key": note_key,
+        }
+
+    def _monta_handle_renewal_invoice_mismatch(
+        self,
+        sale_order,
+        webshop_order_id,
+        is_renewal,
+        mismatch,
+        smart_errors,
+    ):
+        """
+        Block a renewal delivery that failed _monta_check_renewal_against_invoice:
+          - Never retries automatically (monta_push_state='error', resolves outbound_push retry)
+          - Posts internal notes at most ONCE per unique mismatch on this delivery
+          - Creates ONE normal Helpdesk support ticket when Step 5 is ON (second manual push
+            without correction gives NO second ticket and NO duplicate note)
+        """
+        self.ensure_one()
+        err_msg = mismatch["error_msg"]
+        reason_clean = mismatch["reason"]
+        action_hint = mismatch["action_hint"]
+        note_key = mismatch["note_key"]
+
+        prev_key = (getattr(self, "monta_renewal_check_note_key", "") or "").strip()
+        already_noted = bool(prev_key and prev_key == note_key)
+
+        if "monta.confirmation.retry" in self.env:
+            self.env["monta.confirmation.retry"].sudo().mark_resolved(self, "outbound_push")
+
+        self._monta_record_push_error(
+            sale_order,
+            err_msg,
+            webshop_order_id=webshop_order_id,
+            is_renewal=is_renewal,
+            status_code=0,
+            body={"error": reason_clean, "invoice": mismatch.get("invoice_name")},
+            record_retry=False,
+            skip_chatter_notes=already_noted,
+        )
+
+        if "monta_renewal_check_note_key" in self._fields and prev_key != note_key:
+            self.sudo().write({"monta_renewal_check_note_key": note_key})
+
+        _logger.warning(
+            "[Monta Renewal Check] %s: blocked push before API call — %s",
+            self.name,
+            reason_clean,
+        )
+
+        if smart_errors:
+            self._monta_create_support_ticket(
+                kind="push_renewal_mismatch",
+                reason=reason_clean,
+                action_hint=action_hint,
+                details=err_msg,
+            )
+
+        return False
+
     def _monta_prepare_payload(self, so, webshop_order_id):
         """Reuse existing sale.order payload generator but overwrite lines with picking contents."""
         self.ensure_one()
@@ -5843,6 +6265,8 @@ class StockPicking(models.Model):
             pick_vals["monta_push_needs_get_check"] = False
         if "monta_address_error_alert_key" in self._fields:
             pick_vals["monta_address_error_alert_key"] = False
+        if "monta_renewal_check_note_key" in self._fields:
+            pick_vals["monta_renewal_check_note_key"] = False
         if sent_lines and "monta_sent_lines_json" in self._fields:
             sent_map = self._monta_normalize_sku_qty_map(sent_lines)
             if sent_map:
@@ -5950,6 +6374,22 @@ class StockPicking(models.Model):
                 return False
             if "monta_address_error_alert_key" in self._fields and self.monta_address_error_alert_key:
                 self.sudo().write({"monta_address_error_alert_key": False})
+
+        # 1.4.01 pre-send check for renewal deliveries (removed free lines & qty vs invoice)
+        renewal_mismatch = StockPicking._monta_check_renewal_against_invoice(self, sale_order)
+        if renewal_mismatch:
+            smart_errors = bool(cfg and getattr(cfg, "enable_error_classification_and_tickets", False))
+            StockPicking._monta_handle_renewal_invoice_mismatch(
+                self,
+                sale_order=sale_order,
+                webshop_order_id=webshop_order_id,
+                is_renewal=is_renewal,
+                mismatch=renewal_mismatch,
+                smart_errors=smart_errors,
+            )
+            return False
+        if "monta_renewal_check_note_key" in self._fields and self.monta_renewal_check_note_key:
+            self.sudo().write({"monta_renewal_check_note_key": False})
 
         if not self.monta_is_extra_delivery:
             blocking = self._monta_find_blocking_other_picking(
@@ -6666,6 +7106,21 @@ class StockPicking(models.Model):
                 return False
             if "monta_address_error_alert_key" in self._fields and self.monta_address_error_alert_key:
                 self.sudo().write({"monta_address_error_alert_key": False})
+
+        # 1.4.01 pre-send check for renewal deliveries (removed free lines & qty vs invoice)
+        renewal_mismatch = StockPicking._monta_check_renewal_against_invoice(self, sale_order)
+        if renewal_mismatch:
+            StockPicking._monta_handle_renewal_invoice_mismatch(
+                self,
+                sale_order=sale_order,
+                webshop_order_id=webshop_order_id,
+                is_renewal=is_renewal,
+                mismatch=renewal_mismatch,
+                smart_errors=smart_errors,
+            )
+            return False
+        if "monta_renewal_check_note_key" in self._fields and self.monta_renewal_check_note_key:
+            self.sudo().write({"monta_renewal_check_note_key": False})
 
         try:
             payload = self._monta_prepare_payload(sale_order, webshop_order_id)

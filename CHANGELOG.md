@@ -1,5 +1,23 @@
 # Changelog — Monta-Odoo Integration
 
+## [1.4.01] - 2027-01-03
+
+### Added
+- **Block Removed Free Products in Renewal Deliveries (`x_moyee_is_removed`):**
+  - `_monta_create_subscription_delivery()` checks whether `x_moyee_is_removed` exists on `sale.order.line` (module remains compatible when absent) and skips free (`price_total == 0`, currency-rounded) invoice lines whose linked sale lines are all removed, as well as removed sale lines when creating from a sale order without an invoice.
+  - Paid removed invoice lines (`price_total > 0`) are still shipped with one deduplicated internal note: `"Removed product was paid on this invoice and is shipped: <SKU> x <qty>."`
+  - Non-removed, non-reward free invoice lines (`price_total == 0`, including 100% discount) are shipped with one deduplicated internal note: `"Free product in renewal: <SKU> x <qty>. Please check."`
+  - When all lines are removed and no delivery is created, posts one internal note and skips duplicate notes on subsequent cron runs / retries via `account.move.monta_renewal_note_keys`.
+- **Last Pre-Send Check for Renewal Deliveries:**
+  - Added `_monta_check_renewal_against_invoice()` and `_monta_handle_renewal_invoice_mismatch()` in `stock.picking` (called before queuing and before `POST /order`) for outgoing non-extra renewal deliveries (skipping extra deliveries, returns, normal orders, and logging a warning without blocking when no invoice is found).
+  - Blocks sending (normal error status, actionable SKU / delivery qty / invoice qty instructions, no automatic retry, deduplicated chatter note via `monta_renewal_check_note_key`, and one internal support ticket on repeated unfixed pushes) when a move belongs to a removed free/unpaid sale line or delivery quantities exceed the renewal invoice (compared in product UoM across all invoice lines including multi-SO invoices; negative and free removed invoice lines count as 0; kits collapsed pre-split; microlots matched by `sale_line_id` first, then by SKU).
+  - Manual push works cleanly after an employee corrects the quantity or removes the move.
+
+### Fixed
+- Repaired staging tests `test_32` (set quantity to 0 instead of unlinking confirmed sale order line) and `test_40` (verify `flush_all` precedes lock SQL per call while accounting for `cr.savepoint()` flushes).
+
+---
+
 ## [1.4.00] - 2027-01-01
 
 ### Added

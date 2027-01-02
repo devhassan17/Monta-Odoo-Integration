@@ -1424,6 +1424,7 @@ class TestStep2NoDoubleRenewalsUnit(unittest.TestCase):
         lines = [(0, 0, {
             "product_id": self.product.id,
             "quantity": 2.0,
+            "price_total": 25.0,
             "product_uom_id": self.uom.id,
             "sale_line_ids": [sol.id],
             "deferred_start_date": deferred_start_date,

@@ -45,6 +45,7 @@ from datetime import timedelta
 from odoo import SUPERUSER_ID, api, fields, models
 
 from .stock_picking import _monta_lock_key_int64
+from ..utils.sku import resolve_sku
 
 _logger = logging.getLogger(__name__)
 
@@ -70,6 +71,103 @@ def _monta_post_note_sudo(record, body, subtype_xmlid=None):
             getattr(record, "_name", "record"),
             getattr(record, "id", "?"),
         )
+
+def _monta_renewal_product_label(env, product):
+    """Return SKU (strict) or fallback to product display name for internal notes."""
+    if not product:
+        return "?"
+    sku, _src = resolve_sku(product, env=env, allow_synthetic=False)
+    return sku or getattr(product, "display_name", False) or getattr(product, "name", False) or str(product.id)
+
+
+def _monta_invoice_line_free_paid(invoice, line):
+    """
+    Return (is_free, is_paid) based on price_total rounded with the invoice currency.
+    - is_free: rounded price_total == 0 (includes price_unit=0 and 100% discount)
+    - is_paid: rounded price_total > 0
+    """
+    currency = getattr(invoice, "currency_id", False) or getattr(line, "currency_id", False)
+    raw_total = getattr(line, "price_total", None)
+    if raw_total is None:
+        raw_total = getattr(line, "price_subtotal", None)
+    if raw_total is None:
+        unit = float(getattr(line, "price_unit", 0.0) or 0.0)
+        qty = float(getattr(line, "quantity", 0.0) or 0.0)
+        disc = float(getattr(line, "discount", 0.0) or 0.0)
+        raw_total = unit * qty * (1.0 - disc / 100.0)
+    raw_total = float(raw_total or 0.0)
+
+    if currency and callable(getattr(currency, "round", None)):
+        rounded_total = float(currency.round(raw_total))
+    else:
+        rounded_total = round(raw_total, 2)
+
+    if currency and callable(getattr(currency, "is_zero", None)):
+        is_free = bool(currency.is_zero(rounded_total))
+    else:
+        is_free = abs(rounded_total) <= 1e-6
+
+    is_paid = (not is_free) and (rounded_total > 0.0)
+    return is_free, is_paid
+
+
+def _monta_renewal_line_is_removed(env, line, has_removed_field=None, from_invoice=True):
+    """
+    Return True when a renewal line is marked removed via external field x_moyee_is_removed:
+    - Invoice line: has sale_line_ids and ALL linked sale lines have x_moyee_is_removed=True
+    - Sale order line (no invoice): line.x_moyee_is_removed is True
+    Always False when x_moyee_is_removed does not exist on sale.order.line.
+    """
+    if has_removed_field is None:
+        has_removed_field = (
+            "sale.order.line" in env
+            and "x_moyee_is_removed" in getattr(env["sale.order.line"], "_fields", {})
+        )
+    if not has_removed_field:
+        return False
+    if from_invoice:
+        sale_lines = getattr(line, "sale_line_ids", False)
+        return bool(sale_lines) and all(bool(getattr(sl, "x_moyee_is_removed", False)) for sl in sale_lines)
+    return bool(getattr(line, "x_moyee_is_removed", False))
+
+
+def _monta_renewal_line_is_reward(line):
+    """Return True if invoice line or any of its linked sale lines is a loyalty/coupon reward line."""
+    if bool(getattr(line, "is_reward_line", False)) or bool(getattr(line, "reward_id", False)):
+        return True
+    sale_lines = getattr(line, "sale_line_ids", False) or ()
+    return any(
+        bool(getattr(sl, "is_reward_line", False)) or bool(getattr(sl, "reward_id", False))
+        for sl in sale_lines
+    )
+
+
+def _monta_post_renewal_note_once(so, invoice, note_key, body):
+    """
+    Post an internal note on the sale order at most ONCE per (invoice, note_key),
+    surviving repeated cron runs, Send coffee clicks, and retries even when no
+    delivery is created.
+    """
+    if not so or not body:
+        return False
+    key_clean = (note_key or "").strip()
+    if invoice and key_clean and "monta_renewal_note_keys" in getattr(invoice, "_fields", {}):
+        raw_keys = (getattr(invoice.sudo(), "monta_renewal_note_keys", "") or "").strip()
+        existing_keys = {k.strip() for k in raw_keys.split(",") if k.strip()}
+        if key_clean in existing_keys:
+            return False
+        existing_keys.add(key_clean)
+        invoice.sudo().write({"monta_renewal_note_keys": ",".join(sorted(existing_keys))})
+    else:
+        existing_msgs = getattr(so.sudo(), "message_ids", None)
+        if existing_msgs:
+            for msg in existing_msgs:
+                m_body = str(getattr(msg, "body", "") or "")
+                if body in m_body:
+                    return False
+    _monta_post_note_sudo(so, body, subtype_xmlid="mail.mt_note")
+    return True
+
 
 # Renewal invoices older than this many days are treated as historical backlog
 # and will NOT trigger a new delivery.
@@ -692,7 +790,14 @@ class MontaSubscriptionSync(models.Model):
             return None
 
         # ── Build stock move lines from Invoice lines ───────────────────────
+        has_removed_field = (
+            "sale.order.line" in self.env
+            and "x_moyee_is_removed" in getattr(self.env["sale.order.line"], "_fields", {})
+        )
         move_vals = []
+        skipped_removed = []
+        paid_removed = []
+        free_non_reward = []
         lines_source = invoice.invoice_line_ids if invoice else so.order_line
         for line in lines_source:
             product = line.product_id
@@ -700,10 +805,32 @@ class MontaSubscriptionSync(models.Model):
                 continue
             if product.type not in ("product", "consu"):
                 continue  # Services have no stock moves
-            
+
             qty = line.quantity if hasattr(line, 'quantity') else getattr(line, 'product_uom_qty', 0.0)
             if qty <= 0:
                 continue
+
+            is_removed = _monta_renewal_line_is_removed(
+                self.env, line, has_removed_field=has_removed_field, from_invoice=bool(invoice)
+            )
+            sku_label = _monta_renewal_product_label(self.env, product)
+
+            if invoice:
+                is_free, is_paid = _monta_invoice_line_free_paid(invoice, line)
+                if is_removed:
+                    if not is_paid:
+                        # Removed and free (price_total == 0, or <= 0): skip
+                        skipped_removed.append((sku_label, float(qty)))
+                        continue
+                    # Removed AFTER invoice was paid (price_total > 0): still ship, note once
+                    paid_removed.append((sku_label, float(qty)))
+                elif is_free and not _monta_renewal_line_is_reward(line):
+                    # Free line (price_total == 0, incl. 100% discount) that is not a reward: ship & note once
+                    free_non_reward.append((sku_label, float(qty)))
+            else:
+                if is_removed:
+                    skipped_removed.append((sku_label, float(qty)))
+                    continue
 
             uom = getattr(line, 'product_uom_id', False) or getattr(line, 'product_uom', False)
             sale_line = line.sale_line_ids[:1] if hasattr(line, 'sale_line_ids') else line
@@ -719,12 +846,43 @@ class MontaSubscriptionSync(models.Model):
                 "company_id": so.company_id.id,
             })
 
+        inv_label = invoice.name if invoice else "Renewal"
         if not move_vals:
-            _logger.warning(
-                "[Monta Sub Sync] SO %s: no storable product lines found — cannot create delivery.",
-                so.name,
-            )
+            if skipped_removed:
+                items_txt = ", ".join(f"{lbl} x {q:g}" for lbl, q in skipped_removed)
+                note_body = (
+                    f"ℹ️ Monta Integration: No renewal delivery created ({inv_label}) — "
+                    f"all product lines were removed: {items_txt}."
+                )
+                _monta_post_renewal_note_once(so, invoice, "all_removed", note_body)
+                _logger.info(
+                    "[Monta Sub Sync] SO %s: all product lines removed for %s — no delivery created (%s).",
+                    so.name, inv_label, items_txt,
+                )
+            else:
+                _logger.warning(
+                    "[Monta Sub Sync] SO %s: no storable product lines found — cannot create delivery.",
+                    so.name,
+                )
             return None
+
+        if skipped_removed:
+            items_txt = ", ".join(f"{lbl} x {q:g}" for lbl, q in skipped_removed)
+            note_body = (
+                f"ℹ️ Monta Integration: Skipped removed product(s) from renewal delivery ({inv_label}): "
+                f"{items_txt}."
+            )
+            _monta_post_renewal_note_once(so, invoice, "removed_skipped", note_body)
+
+        if paid_removed:
+            items_txt = ", ".join(f"{lbl} x {q:g}" for lbl, q in paid_removed)
+            note_body = f"Removed product was paid on this invoice and is shipped: {items_txt}."
+            _monta_post_renewal_note_once(so, invoice, "removed_paid", note_body)
+
+        if free_non_reward:
+            items_txt = ", ".join(f"{lbl} x {q:g}" for lbl, q in free_non_reward)
+            note_body = f"Free product in renewal: {items_txt}. Please check."
+            _monta_post_renewal_note_once(so, invoice, "free_line", note_body)
 
         # ── Create the picking ───────────────────────────────────────────────
         # Strip any default_ context keys to avoid move_type conflicts
@@ -791,3 +949,25 @@ class MontaSubscriptionSync(models.Model):
             )
 
         return picking
+
+    @api.model
+    def _monta_renewal_product_label(self, product):
+        return _monta_renewal_product_label(self.env, product)
+
+    @api.model
+    def _monta_invoice_line_free_paid(self, invoice, line):
+        return _monta_invoice_line_free_paid(invoice, line)
+
+    @api.model
+    def _monta_renewal_line_is_removed(self, line, has_removed_field=None, from_invoice=True):
+        return _monta_renewal_line_is_removed(
+            self.env, line, has_removed_field=has_removed_field, from_invoice=from_invoice
+        )
+
+    @api.model
+    def _monta_renewal_line_is_reward(self, line):
+        return _monta_renewal_line_is_reward(line)
+
+    @api.model
+    def _monta_post_renewal_note_once(self, so, invoice, note_key, body):
+        return _monta_post_renewal_note_once(so, invoice, note_key, body)

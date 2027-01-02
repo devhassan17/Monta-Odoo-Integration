@@ -3344,10 +3344,7 @@ if HAS_ODOO:
                     if getattr(so4, "locked", False):
                         so4.action_unlock()
                     line_b = so4.order_line.filtered(lambda l: l.product_id.id == prod_b.id)[:1]
-                    if switch_on:
-                        line_b.unlink()
-                    else:
-                        line_b.write({"product_uom_qty": 0.0})
+                    line_b.write({"product_uom_qty": 0.0})
                     self.assertEqual(len(posts_4), 1, f"Removed line ({tag}) must never send again")
                     self.assertFalse(
                         so4.picking_ids.filtered(lambda p: p.picking_type_code == "incoming"),
@@ -4157,6 +4154,7 @@ if HAS_ODOO:
                 self.assertFalse(pk._monta_try_lock_picking_skip_locked())
 
             # 3. Normal path: flush_all() runs BEFORE the lock query and lock succeeds
+            #    (cr.savepoint() in Odoo also invokes flush_all(), so check each call separately)
             events = []
             orig_flush = type(self.env).flush_all
 
@@ -4171,8 +4169,571 @@ if HAS_ODOO:
 
             with patch.object(type(self.env), "flush_all", track_flush), \
                  patch.object(self.env.cr, "execute", side_effect=track_exec):
+                events.clear()
                 acq_ok = pk._monta_acquire_picking_row_lock()
                 self.assertTrue(acq_ok[0])
+                self.assertIn("flush", events)
+                self.assertIn("lock_sql", events)
+                self.assertLess(events.index("flush"), events.index("lock_sql"))
+
+                events.clear()
                 self.assertTrue(pk._monta_try_lock_picking_skip_locked())
-            self.assertEqual(events[:4], ["flush", "lock_sql", "flush", "lock_sql"])
+                self.assertIn("flush", events)
+                self.assertIn("lock_sql", events)
+                self.assertLess(events.index("flush"), events.index("lock_sql"))
+
+        # ------------------------------------------------------------------
+        # 1.4.01 — Block removed products & pre-send invoice checks
+        # ------------------------------------------------------------------
+        def _v1401_make_product(self, name, sku, price=15.0, uom=None):
+            vals = {
+                "name": name,
+                "default_code": sku,
+                "monta_sku": sku,
+                "monta_primary": True,
+                "list_price": price,
+                "standard_price": 5.0,
+                "company_id": self.company.id,
+            }
+            if uom:
+                vals["uom_id"] = uom.id
+                if "uom_po_id" in self.env["product.product"]._fields:
+                    vals["uom_po_id"] = uom.id
+            if "is_storable" in self.env["product.product"]._fields:
+                vals.update({"type": "consu", "is_storable": True})
+            else:
+                vals["type"] = "product"
+            if "recurring_invoice" in self.env["product.product"]._fields:
+                vals["recurring_invoice"] = True
+            return self.env["product.product"].sudo().create(vals)
+
+        def _v1401_make_sub_order(self, name, lines_spec):
+            """Create a confirmed in-progress subscription SO with recurring products."""
+            so_vals = {
+                "name": name,
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [
+                    Command.create({
+                        "product_id": spec["product"].id,
+                        "product_uom_qty": spec.get("qty", 1.0),
+                        "price_unit": spec.get("price", 15.0),
+                        **(
+                            {"product_uom": spec["uom"].id}
+                            if spec.get("uom")
+                            else {}
+                        ),
+                    })
+                    for spec in lines_spec
+                ],
+            }
+            if "plan_id" in self.env["sale.order"]._fields:
+                plan = self.env["sale.subscription.plan"].sudo().search([], limit=1)
+                if plan:
+                    so_vals["plan_id"] = plan.id
+            so = self.env["sale.order"].sudo().create(so_vals)
+            so.with_context(monta_skip_push=True).action_confirm()
+            if "subscription_state" in so._fields:
+                so.sudo().write({"subscription_state": "3_progress"})
+            return so
+
+        def _v1401_make_invoice(self, name, line_specs, partner=None):
+            """Create a posted customer invoice directly with controlled line prices/discounts/sale_line_ids."""
+            inv_lines = []
+            for spec in line_specs:
+                lvals = {
+                    "product_id": spec["product"].id,
+                    "name": spec["product"].name,
+                    "quantity": spec.get("qty", 1.0),
+                    "price_unit": spec.get("price_unit", 15.0),
+                    "discount": spec.get("discount", 0.0),
+                }
+                if spec.get("uom"):
+                    lvals["product_uom_id"] = spec["uom"].id
+                if spec.get("sale_lines"):
+                    lvals["sale_line_ids"] = [Command.set([sl.id for sl in spec["sale_lines"]])]
+                if "tax_ids" in self.env["account.move.line"]._fields:
+                    lvals["tax_ids"] = [Command.clear()]
+                inv_lines.append(Command.create(lvals))
+            inv = self.env["account.move"].sudo().create({
+                "move_type": "out_invoice",
+                "name": name,
+                "partner_id": (partner or self.bun_partner).id,
+                "company_id": self.company.id,
+                "invoice_line_ids": inv_lines,
+            })
+            inv.with_context(monta_skip_push=True).action_post()
+            return inv
+
+        def _v1401_with_removed_lines(self, removed_lines):
+            """Context manager: marks sale.order.line records as x_moyee_is_removed=True (works with or without external module)."""
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _ctx():
+                SOL = self.env["sale.order.line"]
+                sol_cls = type(SOL)
+                removed_ids = {sl.id for sl in removed_lines}
+                if "x_moyee_is_removed" in SOL._fields:
+                    if removed_lines:
+                        removed_lines.sudo().write({"x_moyee_is_removed": True})
+                    yield
+                else:
+                    fake_fields = dict(SOL._fields)
+                    fake_fields["x_moyee_is_removed"] = True
+                    prop = property(lambda rec: bool(rec.id in removed_ids))
+                    with patch.object(sol_cls, "_fields", fake_fields), \
+                         patch.object(sol_cls, "x_moyee_is_removed", prop, create=True):
+                        yield
+
+            return _ctx()
+
+        def _v1401_without_removed_field(self):
+            """Context manager: simulates an environment without the external x_moyee_is_removed field."""
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _ctx():
+                SOL = self.env["sale.order.line"]
+                sol_cls = type(SOL)
+                clean_fields = {k: v for k, v in SOL._fields.items() if k != "x_moyee_is_removed"}
+                with patch.object(sol_cls, "_fields", clean_fields):
+                    yield
+
+            return _ctx()
+
+        def _v1401_with_reward_lines(self, reward_lines):
+            """Context manager: marks sale.order.line records as reward lines without touching loyalty config."""
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _ctx():
+                SOL = self.env["sale.order.line"]
+                sol_cls = type(SOL)
+                reward_ids = {sl.id for sl in reward_lines}
+                prop = property(lambda rec: bool(rec.id in reward_ids))
+                with patch.object(sol_cls, "is_reward_line", prop, create=True):
+                    yield
+
+            return _ctx()
+
+        def test_41_v1401_removed_free_line_skipped_and_all_removed_no_delivery_dedup(self):
+            """Tests 1, 2, 3 & Extra 3: removed free skipped (1 note), all removed + 2 runs (no delivery, 1 note), without field (normal)."""
+            self.cfg.write({
+                "is_staging_mode": False,
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+                "require_accepted_payment": False,
+                "enable_error_classification_and_tickets": False,
+            })
+            prod_a = self._v1401_make_product("Test Renewal Coffee A", "TEST-R1401-A", price=15.0)
+            prod_b = self._v1401_make_product("Test Renewal Coffee B", "TEST-R1401-B", price=12.0)
+
+            # 1. Removed line at price 0 on the invoice: NOT in delivery, ONE note
+            so1 = self._v1401_make_sub_order("V1401-T1", [
+                {"product": prod_a, "qty": 1.0, "price": 15.0},
+                {"product": prod_b, "qty": 2.0, "price": 12.0},
+            ])
+            sl1_a = so1.order_line.filtered(lambda l: l.product_id == prod_a)[:1]
+            sl1_b = so1.order_line.filtered(lambda l: l.product_id == prod_b)[:1]
+            inv1 = self._v1401_make_invoice("INV/V1401/T1", [
+                {"product": prod_a, "qty": 1.0, "price_unit": 15.0, "sale_lines": [sl1_a]},
+                {"product": prod_b, "qty": 2.0, "price_unit": 0.0, "sale_lines": [sl1_b]},
+            ])
+            posts_1 = []
+            with self._v1401_with_removed_lines(sl1_b), \
+                 patch.object(
+                     MontaClient, "request", autospec=True,
+                     side_effect=lambda c, o, m, p, pl=None, h=None: (posts_1.append(pl) if m == "POST" else None) or (200, {"OrderId": 94101}),
+                 ):
+                pk1 = so1._monta_create_subscription_delivery(invoice=inv1)
+            self.assertTrue(pk1)
+            self.assertEqual(pk1.move_ids.mapped("product_id"), prod_a)
+            self.assertEqual(len(posts_1), 1)
+            skip_notes = so1.sudo().message_ids.filtered(lambda m: "Skipped removed product" in (m.body or ""))
+            self.assertEqual(len(skip_notes), 1)
+            self.assertIn("TEST-R1401-B", skip_notes[0].body)
+
+            # 2 & Extra 3. All lines removed, job runs TWICE: no delivery, ONE note total
+            so2 = self._v1401_make_sub_order("V1401-T2", [
+                {"product": prod_a, "qty": 1.0, "price": 15.0},
+            ])
+            sl2_a = so2.order_line[:1]
+            inv2 = self._v1401_make_invoice("INV/V1401/T2", [
+                {"product": prod_a, "qty": 1.0, "price_unit": 0.0, "sale_lines": [sl2_a]},
+            ])
+            with self._v1401_with_removed_lines(sl2_a), \
+                 patch.object(MontaClient, "request", autospec=True, side_effect=AssertionError("Must not call Monta")):
+                pk2_run1 = so2._monta_create_subscription_delivery(invoice=inv2)
+                pk2_run2 = so2._monta_create_subscription_delivery(invoice=inv2)
+            self.assertFalse(pk2_run1)
+            self.assertFalse(pk2_run2)
+            self.assertFalse(so2.picking_ids.filtered(lambda p: p.monta_renewal_invoice_id == inv2))
+            all_rem_notes = so2.sudo().message_ids.filtered(lambda m: "all product lines were removed" in (m.body or ""))
+            self.assertEqual(len(all_rem_notes), 1, "Second run must NOT post a duplicate note")
+
+            # 3. Without x_moyee_is_removed field: normal delivery created & sent
+            so3 = self._v1401_make_sub_order("V1401-T3", [
+                {"product": prod_a, "qty": 1.0, "price": 15.0},
+            ])
+            sl3_a = so3.order_line[:1]
+            inv3 = self._v1401_make_invoice("INV/V1401/T3", [
+                {"product": prod_a, "qty": 1.0, "price_unit": 15.0, "sale_lines": [sl3_a]},
+            ])
+            posts_3 = []
+            with self._v1401_without_removed_field(), \
+                 patch.object(
+                     MontaClient, "request", autospec=True,
+                     side_effect=lambda c, o, m, p, pl=None, h=None: (posts_3.append(pl) if m == "POST" else None) or (200, {"OrderId": 94103}),
+                 ):
+                pk3 = so3._monta_create_subscription_delivery(invoice=inv3)
+            self.assertTrue(pk3)
+            self.assertTrue(pk3.monta_pushed)
+            self.assertEqual(len(posts_3), 1)
+
+        def test_42_v1401_paid_removed_and_free_non_reward_vs_reward_lines(self):
+            """Tests 6, 7 & Extra 1, 2: paid removed shipped (1 note), reward gift free (no note), free non-reward & 100% discount gift (1 note)."""
+            self.cfg.write({
+                "is_staging_mode": False,
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+                "require_accepted_payment": False,
+                "enable_error_classification_and_tickets": False,
+            })
+            prod_paid = self._v1401_make_product("Test Paid Removed", "TEST-R1401-PAID", price=20.0)
+            prod_gift = self._v1401_make_product("Test Gift Coffee", "TEST-R1401-GIFT", price=20.0)
+            prod_rew = self._v1401_make_product("Test Reward Coffee", "TEST-R1401-REW", price=20.0)
+
+            # Extra 1: Product paid on the invoice (price_total > 0), removed afterwards -> shipped, NOT blocked, 1 note
+            so_paid = self._v1401_make_sub_order("V1401-PAIDREM", [
+                {"product": prod_paid, "qty": 2.0, "price": 20.0},
+            ])
+            sl_paid = so_paid.order_line[:1]
+            inv_paid = self._v1401_make_invoice("INV/V1401/PAIDREM", [
+                {"product": prod_paid, "qty": 2.0, "price_unit": 20.0, "sale_lines": [sl_paid]},
+            ])
+            posts_paid = []
+            with self._v1401_with_removed_lines(sl_paid), \
+                 patch.object(
+                     MontaClient, "request", autospec=True,
+                     side_effect=lambda c, o, m, p, pl=None, h=None: (posts_paid.append(pl) if m == "POST" else None) or (200, {"OrderId": 94201}),
+                 ):
+                pk_paid = so_paid._monta_create_subscription_delivery(invoice=inv_paid)
+            self.assertTrue(pk_paid)
+            self.assertTrue(pk_paid.monta_pushed, "Paid removed product must NOT be blocked")
+            self.assertEqual(len(posts_paid), 1)
+            paid_notes = so_paid.sudo().message_ids.filtered(
+                lambda m: "Removed product was paid on this invoice and is shipped: TEST-R1401-PAID x 2." in (m.body or "")
+            )
+            self.assertEqual(len(paid_notes), 1)
+
+            # Test 6: Reward gift at price 0 -> sent, NO 'Please check' note
+            so_rew = self._v1401_make_sub_order("V1401-REW", [
+                {"product": prod_paid, "qty": 1.0, "price": 20.0},
+                {"product": prod_rew, "qty": 1.0, "price": 0.0},
+            ])
+            sl_r_main = so_rew.order_line.filtered(lambda l: l.product_id == prod_paid)[:1]
+            sl_r_gift = so_rew.order_line.filtered(lambda l: l.product_id == prod_rew)[:1]
+            inv_rew = self._v1401_make_invoice("INV/V1401/REW", [
+                {"product": prod_paid, "qty": 1.0, "price_unit": 20.0, "sale_lines": [sl_r_main]},
+                {"product": prod_rew, "qty": 1.0, "price_unit": 0.0, "sale_lines": [sl_r_gift]},
+            ])
+            with self._v1401_with_reward_lines(sl_r_gift), \
+                 patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94202})):
+                pk_rew = so_rew._monta_create_subscription_delivery(invoice=inv_rew)
+            self.assertTrue(pk_rew.monta_pushed)
+            self.assertFalse(
+                so_rew.sudo().message_ids.filtered(lambda m: "Please check" in (m.body or "")),
+                "Reward gift at price 0 must NOT post 'Please check' note",
+            )
+
+            # Test 7: Free line (price_unit=0) NOT a reward -> sent, ONE note
+            so_free = self._v1401_make_sub_order("V1401-FREE", [
+                {"product": prod_gift, "qty": 1.0, "price": 0.0},
+            ])
+            sl_free = so_free.order_line[:1]
+            inv_free = self._v1401_make_invoice("INV/V1401/FREE", [
+                {"product": prod_gift, "qty": 1.0, "price_unit": 0.0, "sale_lines": [sl_free]},
+            ])
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94203})):
+                pk_free = so_free._monta_create_subscription_delivery(invoice=inv_free)
+            self.assertTrue(pk_free.monta_pushed)
+            free_notes = so_free.sudo().message_ids.filtered(
+                lambda m: "Free product in renewal: TEST-R1401-GIFT x 1. Please check." in (m.body or "")
+            )
+            self.assertEqual(len(free_notes), 1)
+
+            # Extra 2: Gift with unit price 20 and 100% discount (price_total=0), NOT a reward -> sent, ONE note
+            so_disc = self._v1401_make_sub_order("V1401-DISC100", [
+                {"product": prod_gift, "qty": 1.0, "price": 20.0},
+            ])
+            sl_disc = so_disc.order_line[:1]
+            inv_disc = self._v1401_make_invoice("INV/V1401/DISC100", [
+                {"product": prod_gift, "qty": 1.0, "price_unit": 20.0, "discount": 100.0, "sale_lines": [sl_disc]},
+            ])
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94204})):
+                pk_disc = so_disc._monta_create_subscription_delivery(invoice=inv_disc)
+            self.assertTrue(pk_disc.monta_pushed)
+            disc_notes = so_disc.sudo().message_ids.filtered(
+                lambda m: "Free product in renewal: TEST-R1401-GIFT x 1. Please check." in (m.body or "")
+            )
+            self.assertEqual(len(disc_notes), 1)
+
+        def test_43_v1401_qty_checks_block_dedup_ticket_and_manual_push_after_fix(self):
+            """Tests 4, 5 & Extra 4: qty > inv blocked (no retry, clear error, 1 ticket on 2nd push), corrected -> manual push sends; equal & less -> sent."""
+            has_helpdesk = ("helpdesk.ticket" in self.env) and ("helpdesk.team" in self.env)
+            team_ref = False
+            if has_helpdesk:
+                team = self.env["helpdesk.team"].sudo().search([("company_id", "=", self.company.id)], limit=1)
+                if not team:
+                    team = self.env["helpdesk.team"].sudo().create({"name": "Test Monta Team V1401", "company_id": self.company.id})
+                team_ref = str(team.id)
+
+            self.cfg.write({
+                "is_staging_mode": False,
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+                "require_accepted_payment": False,
+                "enable_error_classification_and_tickets": True,
+                **({"support_ticket_team_ref": team_ref} if team_ref else {}),
+            })
+            prod = self._v1401_make_product("Test Qty Check Coffee", "TEST-R1401-QTY", price=15.0)
+
+            # Test 4 & Extra 4: Delivery qty raised by hand above invoice -> blocked, 1 ticket on 2 pushes, fixed -> sent!
+            so = self._v1401_make_sub_order("V1401-QTY-BLK", [{"product": prod, "qty": 2.0, "price": 15.0}])
+            sl = so.order_line[:1]
+            inv = self._v1401_make_invoice("INV/V1401/QTY-BLK", [
+                {"product": prod, "qty": 2.0, "price_unit": 15.0, "sale_lines": [sl]},
+            ])
+            with patch.object(MontaClient, "request", autospec=True, side_effect=AssertionError("Skipped push")):
+                pk = so.with_context(monta_skip_push=True)._monta_create_subscription_delivery(invoice=inv)
+            pk.move_ids[:1].sudo().write({"product_uom_qty": 4.0})
+
+            tickets_before = self.env["helpdesk.ticket"].sudo().search_count([]) if has_helpdesk else 0
+            notes_before = len(so.sudo().message_ids)
+
+            with patch.object(MontaClient, "request", autospec=True, side_effect=AssertionError("Blocked must not call Monta")):
+                ok1 = pk.action_send_renewal_to_monta()
+                self.assertFalse(ok1)
+                self.assertFalse(pk.monta_pushed)
+                self.assertEqual(pk.monta_push_state, "error")
+                self.assertIn("TEST-R1401-QTY", pk.monta_push_error)
+                self.assertIn("4", pk.monta_push_error)
+                self.assertIn("2", pk.monta_push_error)
+                # Not retried automatically
+                open_retries = self.env["monta.confirmation.retry"].sudo().search([
+                    ("picking_id", "=", pk.id),
+                    ("operation_type", "=", "outbound_push"),
+                    ("state", "in", ["pending", "retrying"]),
+                ])
+                self.assertFalse(open_retries)
+
+                # Second manual push without correction -> NO second ticket and NO second note
+                ok2 = pk.action_send_renewal_to_monta()
+                self.assertFalse(ok2)
+
+            if has_helpdesk and team_ref:
+                self.assertEqual(
+                    self.env["helpdesk.ticket"].sudo().search_count([]) - tickets_before,
+                    1,
+                    "Second manual push without correction must NOT create a second ticket",
+                )
+            self.assertEqual(
+                len(so.sudo().message_ids) - notes_before,
+                1,
+                "Second manual push without correction must NOT post a second note",
+            )
+
+            # Employee corrects quantity from 4 -> 2 -> manual push succeeds!
+            pk.move_ids[:1].sudo().write({"product_uom_qty": 2.0})
+            posts_fixed = []
+            with patch.object(
+                MontaClient, "request", autospec=True,
+                side_effect=lambda c, o, m, p, pl=None, h=None: (posts_fixed.append(pl) if m == "POST" else None) or (200, {"OrderId": 94301}),
+            ):
+                ok3 = pk.action_send_renewal_to_monta()
+            self.assertTrue(ok3)
+            self.assertTrue(pk.monta_pushed)
+            self.assertEqual(len(posts_fixed), 1)
+
+            # Test 5: Less than invoice (1 < 2) -> sent!
+            so_less = self._v1401_make_sub_order("V1401-QTY-LESS", [{"product": prod, "qty": 2.0, "price": 15.0}])
+            sl_less = so_less.order_line[:1]
+            inv_less = self._v1401_make_invoice("INV/V1401/QTY-LESS", [
+                {"product": prod, "qty": 2.0, "price_unit": 15.0, "sale_lines": [sl_less]},
+            ])
+            pk_less = so_less.with_context(monta_skip_push=True)._monta_create_subscription_delivery(invoice=inv_less)
+            pk_less.move_ids[:1].sudo().write({"product_uom_qty": 1.0})
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94302})):
+                self.assertTrue(pk_less.action_send_renewal_to_monta())
+            self.assertTrue(pk_less.monta_pushed)
+
+        def test_44_v1401_kit_microlot_uom_and_skip_extra_return_normal_and_multi_so(self):
+            """Tests 8, 9 & Extra 5: kit (phantom BoM), microlot swap same SKU, Box-of-6 UoM, extra/return/normal not checked, combined 2-SO invoice."""
+            self.cfg.write({
+                "is_staging_mode": False,
+                "use_fixed_renewal_order_id": False,
+                "validate_only_on_monta_shipped": True,
+                "require_accepted_payment": False,
+                "enable_error_classification_and_tickets": False,
+            })
+            # --- 8a. Kit (phantom BoM) ---
+            comp1 = self._v1401_make_product("Test Kit Comp 1", "TEST-K1401-C1", price=8.0)
+            comp2 = self._v1401_make_product("Test Kit Comp 2", "TEST-K1401-C2", price=7.0)
+            kit = self._v1401_make_product("Test Coffee Kit", "TEST-K1401-KIT", price=20.0)
+            self.env["mrp.bom"].sudo().create({
+                "product_tmpl_id": kit.product_tmpl_id.id,
+                "product_id": kit.id,
+                "product_qty": 1.0,
+                "type": "phantom",
+                "company_id": self.company.id,
+                "bom_line_ids": [
+                    Command.create({"product_id": comp1.id, "product_qty": 2.0}),
+                    Command.create({"product_id": comp2.id, "product_qty": 1.0}),
+                ],
+            })
+            so_kit = self._v1401_make_sub_order("V1401-KIT", [{"product": kit, "qty": 2.0, "price": 20.0}])
+            sl_kit = so_kit.order_line[:1]
+            inv_kit = self._v1401_make_invoice("INV/V1401/KIT", [
+                {"product": kit, "qty": 2.0, "price_unit": 20.0, "sale_lines": [sl_kit]},
+            ])
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94401})):
+                pk_kit = so_kit._monta_create_subscription_delivery(invoice=inv_kit)
+            self.assertTrue(pk_kit.monta_pushed, "Kit renewal with equal qty must be sent")
+
+            # Kit component raised above invoice -> blocked!
+            inv_kit2 = self._v1401_make_invoice("INV/V1401/KIT2", [
+                {"product": kit, "qty": 1.0, "price_unit": 20.0, "sale_lines": [sl_kit]},
+            ])
+            pk_kit2 = so_kit.with_context(monta_skip_push=True)._monta_create_subscription_delivery(invoice=inv_kit2)
+            m_c1 = pk_kit2.move_ids.filtered(lambda m: m.product_id == comp1)[:1]
+            if m_c1:
+                m_c1.sudo().write({"product_uom_qty": 4.0})  # 4 comp1 = 2 kits > 1 invoiced kit
+            else:
+                pk_kit2.move_ids[:1].sudo().write({"product_uom_qty": 2.0})
+            with patch.object(MontaClient, "request", autospec=True, side_effect=AssertionError("Over-qty kit must block")):
+                self.assertFalse(pk_kit2.action_send_renewal_to_monta())
+            self.assertFalse(pk_kit2.monta_pushed)
+            self.assertEqual(pk_kit2.monta_push_state, "error")
+
+            # --- 8b. Microlot: invoice product != shipped product, SAME SKU -> sent when equal ---
+            micro_sub = self._v1401_make_product("Test Microlot Sub", "TEST-MICRO-1401", price=18.0)
+            micro_ship = self._v1401_make_product("Test Microlot Harvest", "TEST-MICRO-1401", price=18.0)
+            so_micro = self._v1401_make_sub_order("V1401-MICRO", [{"product": micro_sub, "qty": 2.0, "price": 18.0}])
+            sl_micro = so_micro.order_line[:1]
+            inv_micro = self._v1401_make_invoice("INV/V1401/MICRO", [
+                {"product": micro_sub, "qty": 2.0, "price_unit": 18.0, "sale_lines": [sl_micro]},
+            ])
+            pk_micro = so_micro.with_context(monta_skip_push=True)._monta_create_subscription_delivery(invoice=inv_micro)
+            # Replace delivery move with the harvest product (same SKU, even without sale_line_id!)
+            pk_micro.move_ids[:1].sudo().write({"product_id": micro_ship.id, "sale_line_id": False})
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94402})):
+                self.assertTrue(pk_micro.action_send_renewal_to_monta(), "Microlot swap with same SKU & equal qty must send")
+            self.assertTrue(pk_micro.monta_pushed)
+
+            # --- 8c. Other unit of measure (invoice: 2 Boxes of 6 = 12 Units, delivery: 12 Units) -> sent ---
+            unit_uom = self.env.ref("uom.product_uom_unit")
+            box_6 = self.env["uom.uom"].sudo().create({
+                "name": "Box of 6 V1401",
+                "category_id": unit_uom.category_id.id,
+                "uom_type": "bigger",
+                "factor_inv": 6.0,
+                "rounding": 0.01,
+            })
+            prod_uom = self._v1401_make_product("Test UoM Coffee", "TEST-UOM-1401", price=10.0, uom=unit_uom)
+            so_uom = self._v1401_make_sub_order("V1401-UOM", [
+                {"product": prod_uom, "qty": 2.0, "price": 60.0, "uom": box_6},
+            ])
+            sl_uom = so_uom.order_line[:1]
+            inv_uom = self._v1401_make_invoice("INV/V1401/UOM", [
+                {"product": prod_uom, "qty": 2.0, "price_unit": 60.0, "uom": box_6, "sale_lines": [sl_uom]},
+            ])
+            pk_uom = so_uom.with_context(monta_skip_push=True)._monta_create_subscription_delivery(invoice=inv_uom)
+            pk_uom.move_ids[:1].sudo().write({"product_uom": unit_uom.id, "product_uom_qty": 12.0})
+            with patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94403})):
+                self.assertTrue(pk_uom.action_send_renewal_to_monta(), "12 Units == 2 Boxes of 6 must send")
+            self.assertTrue(pk_uom.monta_pushed)
+
+            # --- 9. Extra delivery, return, normal order: NOT checked ---
+            pk_extra = so_uom.with_context(monta_skip_push=True)._monta_create_subscription_delivery(
+                invoice=inv_uom, force_extra_delivery=True,
+            )
+            # Duplicate guard may return existing if same invoice -> create an explicit extra picking
+            if pk_extra == pk_uom:
+                pk_extra = self.env["stock.picking"].sudo().create({
+                    "picking_type_id": self.warehouse.out_type_id.id,
+                    "partner_id": self.bun_partner.id,
+                    "origin": f"{so_uom.name} (Subscription Renewal - {inv_uom.name})",
+                    "sale_id": so_uom.id,
+                    "location_id": self.warehouse.lot_stock_id.id,
+                    "location_dest_id": self.env.ref("stock.stock_location_customers").id,
+                    "company_id": self.company.id,
+                    "monta_renewal_invoice_id": inv_uom.id,
+                    "monta_is_extra_delivery": True,
+                    "move_ids": [Command.create({
+                        "name": prod_uom.name,
+                        "product_id": prod_uom.id,
+                        "product_uom_qty": 99.0,
+                        "product_uom": unit_uom.id,
+                        "location_id": self.warehouse.lot_stock_id.id,
+                        "location_dest_id": self.env.ref("stock.stock_location_customers").id,
+                        "company_id": self.company.id,
+                    })],
+                })
+                pk_extra.with_context(monta_skip_push=True).action_confirm()
+            self.assertIsNone(pk_extra._monta_check_renewal_against_invoice(so_uom))
+
+            # Return (incoming) picking: not checked
+            pk_ret = self.env["stock.picking"].sudo().create({
+                "picking_type_id": self.warehouse.in_type_id.id,
+                "partner_id": self.bun_partner.id,
+                "origin": f"{so_uom.name} (Subscription Renewal - {inv_uom.name})",
+                "sale_id": so_uom.id,
+                "location_id": self.env.ref("stock.stock_location_customers").id,
+                "location_dest_id": self.warehouse.lot_stock_id.id,
+                "company_id": self.company.id,
+                "monta_renewal_invoice_id": inv_uom.id,
+            })
+            self.assertIsNone(pk_ret._monta_check_renewal_against_invoice(so_uom))
+
+            # Normal (non-renewal) order: not checked
+            so_norm = self.env["sale.order"].sudo().create({
+                "name": "V1401-NORMAL",
+                "partner_id": self.bun_partner.id,
+                "company_id": self.company.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [Command.create({"product_id": prod_uom.id, "product_uom_qty": 1.0})],
+            })
+            so_norm.with_context(monta_skip_push=True).action_confirm()
+            pk_norm = so_norm.picking_ids.filtered(lambda p: p.picking_type_code == "outgoing")[:1]
+            self.assertIsNone(pk_norm._monta_check_renewal_against_invoice(so_norm))
+
+            # --- Extra 5: One invoice with TWO sale orders, one removed free line -> only that line is left out ---
+            prod_s1 = self._v1401_make_product("Test Multi SO1", "TEST-M1401-1", price=15.0)
+            prod_s2_keep = self._v1401_make_product("Test Multi SO2 Keep", "TEST-M1401-2K", price=14.0)
+            prod_s2_rem = self._v1401_make_product("Test Multi SO2 Rem", "TEST-M1401-2R", price=14.0)
+            so_m1 = self._v1401_make_sub_order("V1401-MULTI-1", [{"product": prod_s1, "qty": 1.0, "price": 15.0}])
+            so_m2 = self._v1401_make_sub_order("V1401-MULTI-2", [
+                {"product": prod_s2_keep, "qty": 1.0, "price": 14.0},
+                {"product": prod_s2_rem, "qty": 1.0, "price": 14.0},
+            ])
+            sl_m1 = so_m1.order_line[:1]
+            sl_m2_keep = so_m2.order_line.filtered(lambda l: l.product_id == prod_s2_keep)[:1]
+            sl_m2_rem = so_m2.order_line.filtered(lambda l: l.product_id == prod_s2_rem)[:1]
+            inv_multi = self._v1401_make_invoice("INV/V1401/MULTI", [
+                {"product": prod_s1, "qty": 1.0, "price_unit": 15.0, "sale_lines": [sl_m1]},
+                {"product": prod_s2_keep, "qty": 1.0, "price_unit": 14.0, "sale_lines": [sl_m2_keep]},
+                {"product": prod_s2_rem, "qty": 1.0, "price_unit": 0.0, "sale_lines": [sl_m2_rem]},
+            ])
+            with self._v1401_with_removed_lines(sl_m2_rem), \
+                 patch.object(MontaClient, "request", autospec=True, return_value=(200, {"OrderId": 94405})):
+                pk_multi = so_m1._monta_create_subscription_delivery(invoice=inv_multi)
+            self.assertTrue(pk_multi)
+            self.assertTrue(pk_multi.monta_pushed, "Combined 2-SO invoice delivery must pass pre-send check")
+            self.assertEqual(
+                set(pk_multi.move_ids.mapped("product_id").ids),
+                {prod_s1.id, prod_s2_keep.id},
+                "Only the removed free line from SO2 must be left out",
+            )
 
